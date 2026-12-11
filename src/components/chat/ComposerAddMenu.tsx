@@ -1,0 +1,339 @@
+import { useEffect, useRef, useState } from 'react'
+import { open } from '@tauri-apps/plugin-dialog'
+import {
+  BookIcon,
+  FileTextIcon,
+  FolderIcon,
+  ImageIcon,
+  PaperclipIcon,
+  SparklesIcon,
+  TrashIcon,
+  UserIcon,
+  ZapIcon,
+} from '../ui/icons'
+import { MenuItem, MenuLabel, MenuSeparator, Popover } from '../ui/Popover'
+import { useChatStore } from '../../stores/chat'
+import { useLibraryStore } from '../../stores/library'
+import { DEFAULT_QUICK_PROMPTS, useSettingsStore } from '../../stores/settings'
+import { useUiStore } from '../../stores/ui'
+import { ROLE_PRESETS } from '../../lib/roles'
+
+type View = 'root' | 'add' | 'files' | 'library' | 'roles' | 'modes' | 'skills'
+
+/** 体积显示：KB / MB / GB。 */
+function formatSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`
+  return `${(bytes / 1024 / 1024 / 1024).toFixed(2)} GB`
+}
+
+/**
+ * 输入框的「+」菜单：所有能往本轮对话里加东西的入口都收在这里。
+ *
+ * 结构对齐参考设计的一级分类：
+ * - 添加文件：本地文件 / 本地文件夹 / 资料库 / 图片；
+ * - 引用对话中的文件：已在会话里索引过的附件；
+ * - 截图提问；
+ * - 模式 / 专家 / 技能：分别对应行为模式、角色预设、快捷提示词。
+ *
+ * 二级内容用同一个浮层切换视图，不叠第二层浮层，避免贴边时定位跑偏。
+ */
+export function ComposerAddMenu({
+  onPickFile,
+  onPickFolder,
+  onPickImages,
+  onScreenshot,
+  onUsePrompt,
+}: {
+  onPickFile: () => void
+  onPickFolder: () => void
+  onPickImages: () => void
+  onScreenshot: () => void
+  /** 技能（快捷提示词）被选中：把内容填进输入框。 */
+  onUsePrompt: (text: string) => void
+}) {
+  const [open_, setOpen] = useState(false)
+  const [view, setView] = useState<View>('root')
+  const anchorRef = useRef<HTMLButtonElement>(null)
+
+  const attachments = useChatStore((s) => s.attachments)
+  const stagedIds = useChatStore((s) => s.stagedAttachmentIds)
+  const toggleStagedAttachment = useChatStore((s) => s.toggleStagedAttachment)
+  const sessionConfig = useChatStore((s) => s.sessionConfig)
+  const updateSessionConfig = useChatStore((s) => s.updateSessionConfig)
+
+  const libraryItems = useLibraryStore((s) => s.items)
+  const libraryLoad = useLibraryStore((s) => s.load)
+  const libraryImport = useLibraryStore((s) => s.importPaths)
+  const libraryRemove = useLibraryStore((s) => s.remove)
+  const libraryAttach = useLibraryStore((s) => s.attachToSession)
+
+  const toast = useUiStore((s) => s.toast)
+  const quickPrompts = useSettingsStore((s) => s.settings.quickPrompts)
+
+  const close = () => {
+    setOpen(false)
+    setView('root')
+  }
+
+  const roleId = ROLE_PRESETS.find((role) => role.prompt === (sessionConfig?.systemPrompt ?? ''))?.id ?? null
+  const behaviorMode = sessionConfig?.behaviorMode ?? ''
+  const prompts = quickPrompts?.length ? quickPrompts : DEFAULT_QUICK_PROMPTS
+
+  // 打开资料库视图时才拉列表：菜单不常开，不值得每次都读一遍磁盘。
+  useEffect(() => {
+    if (view === 'library') void libraryLoad()
+  }, [view, libraryLoad])
+
+  const importLibraryFiles = async () => {
+    try {
+      const selected = await open({
+        multiple: true,
+        directory: false,
+        filters: [
+          {
+            name: '可入库文件与图片',
+            extensions: [
+              'txt', 'md', 'markdown', 'json', 'csv', 'log', 'toml', 'yaml', 'yml',
+              'rs', 'ts', 'tsx', 'js', 'jsx', 'py', 'go', 'java', 'c', 'h', 'cpp', 'css', 'html',
+              'pdf', 'png', 'jpg', 'jpeg', 'gif', 'webp',
+            ],
+          },
+        ],
+      })
+      const paths = Array.isArray(selected) ? selected : selected ? [selected] : []
+      if (paths.length === 0) return
+      const count = await libraryImport(paths)
+      toast('success', count > 0 ? `已导入 ${count} 个文件到资料库` : '这些文件已在资料库里')
+    } catch (error) {
+      toast('error', `导入资料库失败：${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  const importLibraryFolder = async () => {
+    try {
+      const selected = await open({ multiple: false, directory: true })
+      if (typeof selected !== 'string') return
+      const count = await libraryImport([selected])
+      toast('success', count > 0 ? `已导入 ${count} 个文件到资料库` : '该文件夹里没有可入库的文件')
+    } catch (error) {
+      toast('error', `导入文件夹失败：${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  const attachLibraryItem = async (id: string, name: string) => {
+    try {
+      await libraryAttach(id)
+      toast('success', `已引用「${name}」到当前对话`)
+    } catch (error) {
+      toast('error', `引用失败：${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  const removeLibraryItem = async (id: string, name: string) => {
+    try {
+      await libraryRemove(id)
+      toast('success', `已从资料库移除「${name}」`)
+    } catch (error) {
+      toast('error', `移除失败：${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  return (
+    <>
+      <button
+        ref={anchorRef}
+        type="button"
+        className="composer__add"
+        aria-label="添加内容"
+        title="添加内容"
+        onClick={() => { setOpen((v) => !v); setView('root') }}
+      >
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round">
+          <path d="M8 3.5v9M3.5 8h9" />
+        </svg>
+      </button>
+
+      <Popover open={open_} anchorRef={anchorRef} onClose={close} width={272} className="popover--menu">
+        {view === 'root' ? (
+          <>
+            <MenuItem
+              icon={<PaperclipIcon size={14} />}
+              label="添加文件…"
+              hint="本地 / 资料库"
+              onClick={() => setView('add')}
+            />
+            <MenuItem
+              icon={<FileTextIcon size={14} />}
+              label="引用对话中的文件…"
+              hint={attachments.length > 0 ? `${attachments.length} 个` : '暂无'}
+              onClick={() => setView('files')}
+            />
+            <MenuItem icon={<ImageIcon size={14} />} label="截图提问" hint="粘贴截图" onClick={() => { close(); onScreenshot() }} />
+            <MenuSeparator />
+            <MenuItem
+              icon={<ZapIcon size={14} />}
+              label="模式…"
+              hint={behaviorMode === 'custom' ? '自定义参数' : behaviorMode === 'native' ? '原生默认' : '跟随全局'}
+              onClick={() => setView('modes')}
+            />
+            <MenuItem
+              icon={<UserIcon size={14} />}
+              label="专家…"
+              hint={roleId ? ROLE_PRESETS.find((r) => r.id === roleId)?.label : '未设置'}
+              onClick={() => setView('roles')}
+            />
+            <MenuItem icon={<SparklesIcon size={14} />} label="技能…" hint="快捷提示词" onClick={() => setView('skills')} />
+          </>
+        ) : null}
+
+        {view === 'add' ? (
+          <>
+            <MenuLabel>添加文件</MenuLabel>
+            <MenuItem icon={<PaperclipIcon size={14} />} label="本地文件…" hint="随消息发送" onClick={() => { close(); onPickFile() }} />
+            <MenuItem icon={<FolderIcon size={14} />} label="本地文件夹…" hint="批量索引" onClick={() => { close(); onPickFolder() }} />
+            <MenuItem icon={<BookIcon size={14} />} label="资料库…" hint="跨会话复用" onClick={() => setView('library')} />
+            <MenuItem icon={<ImageIcon size={14} />} label="图片…" hint="随消息发送" onClick={() => { close(); onPickImages() }} />
+            <MenuSeparator />
+            <MenuItem label="返回" onClick={() => setView('root')} />
+          </>
+        ) : null}
+
+        {view === 'files' ? (
+          <>
+            <MenuLabel>引用对话中的文件</MenuLabel>
+            {attachments.length === 0 ? (
+              <div className="popover__empty">本会话还没有索引过的文件。先用「本地文件」添加。</div>
+            ) : (
+              attachments.map((item) => {
+                const checked = stagedIds.includes(item.id)
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    role="menuitemcheckbox"
+                    aria-checked={checked}
+                    className={`popover__item${checked ? ' popover__item--active' : ''}`}
+                    onClick={() => toggleStagedAttachment(item.id)}
+                  >
+                    <span className="popover__check">{checked ? '✓' : ''}</span>
+                    <span className="popover__item-label">{item.name}</span>
+                    <span className="popover__item-hint">{item.chunkCount} 段</span>
+                  </button>
+                )
+              })
+            )}
+            <MenuSeparator />
+            <MenuItem label="返回" onClick={() => setView('root')} />
+          </>
+        ) : null}
+
+        {view === 'library' ? (
+          <>
+            <MenuLabel>资料库</MenuLabel>
+            <MenuItem icon={<PaperclipIcon size={14} />} label="导入文件…" onClick={() => void importLibraryFiles()} />
+            <MenuItem icon={<FolderIcon size={14} />} label="导入文件夹…" onClick={() => void importLibraryFolder()} />
+            <MenuSeparator />
+            {libraryItems.length === 0 ? (
+              <div className="popover__empty">资料库还是空的。导入后可在任意会话里直接引用。</div>
+            ) : (
+              libraryItems.map((item) => (
+                <div key={item.id} className="popover__row">
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="popover__item popover__item--grow"
+                    title={`引用到当前对话：${item.name}`}
+                    onClick={() => void attachLibraryItem(item.id, item.name)}
+                  >
+                    <span className="popover__item-icon"><FileTextIcon size={14} /></span>
+                    <span className="popover__item-label">{item.name}</span>
+                    <span className="popover__item-hint">{formatSize(item.sizeBytes)}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="popover__row-action"
+                    aria-label={`从资料库移除 ${item.name}`}
+                    title="从资料库移除"
+                    onClick={() => void removeLibraryItem(item.id, item.name)}
+                  >
+                    <TrashIcon size={13} />
+                  </button>
+                </div>
+              ))
+            )}
+            <MenuSeparator />
+            <MenuItem label="返回" onClick={() => setView('add')} />
+          </>
+        ) : null}
+
+        {view === 'roles' ? (
+          <>
+            <MenuLabel>专家</MenuLabel>
+            {ROLE_PRESETS.map((role) => (
+              <MenuItem
+                key={role.id}
+                icon={<UserIcon size={14} />}
+                label={role.label}
+                hint={role.tag}
+                active={role.id === roleId}
+                onClick={() => {
+                  void updateSessionConfig({ systemPrompt: role.prompt })
+                  close()
+                }}
+              />
+            ))}
+            <MenuSeparator />
+            <MenuItem label="返回" onClick={() => setView('root')} />
+          </>
+        ) : null}
+
+        {view === 'modes' ? (
+          <>
+            <MenuLabel>模式</MenuLabel>
+            <MenuItem
+              label="跟随全局"
+              active={behaviorMode === ''}
+              onClick={() => { void updateSessionConfig({ behaviorMode: '' }); close() }}
+            />
+            <MenuItem
+              label="原生默认"
+              hint="模型自适应"
+              active={behaviorMode === 'native'}
+              onClick={() => { void updateSessionConfig({ behaviorMode: 'native' }); close() }}
+            />
+            <MenuItem
+              label="自定义参数"
+              hint="手动调温度等"
+              active={behaviorMode === 'custom'}
+              onClick={() => { void updateSessionConfig({ behaviorMode: 'custom' }); close() }}
+            />
+            <MenuSeparator />
+            <MenuItem label="返回" onClick={() => setView('root')} />
+          </>
+        ) : null}
+
+        {view === 'skills' ? (
+          <>
+            <MenuLabel>技能 · 快捷提示词</MenuLabel>
+            {prompts.map((prompt) => (
+              <MenuItem
+                key={prompt.id}
+                icon={<SparklesIcon size={14} />}
+                label={prompt.label}
+                hint={prompt.prompt.slice(0, 18)}
+                onClick={() => {
+                  onUsePrompt(prompt.prompt)
+                  close()
+                }}
+              />
+            ))}
+            <MenuSeparator />
+            <MenuItem label="返回" onClick={() => setView('root')} />
+          </>
+        ) : null}
+      </Popover>
+    </>
+  )
+}

@@ -1,0 +1,78 @@
+[package]
+name = "app"
+version = "1.0.0"
+description = "A Tauri App"
+authors = ["you"]
+license = ""
+repository = ""
+edition = "2024"
+rust-version = "1.90"
+# 多个 bin（app / foru）时，让 `cargo run`（含 tauri dev）默认启动 GUI。
+default-run = "app"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[lib]
+name = "app_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+# GUI 二进制（默认由 src/main.rs 提供）。显式声明是为了与 CLI 二进制区分。
+[[bin]]
+name = "app"
+path = "src/main.rs"
+
+# CLI 二进制：foru serve / foru launch（对齐 ollama 心智模型）。
+[[bin]]
+name = "foru"
+path = "src/bin/foru.rs"
+
+# release 默认 `-C strip=debuginfo` 会破坏 proc-macro .dylib 的 Mach-O LINKEDIT，
+# 导致 tauri build 连锁报 "can't find crate for phf_macros / serde / thiserror"。
+# 关闭后实测 24 个 proc-macro 库全部正常；最终 .app 的瘦身由打包阶段处理。
+[profile.release]
+strip = false
+
+[build-dependencies]
+tauri-build = { version = "2.7.6", features = [] }
+
+[dependencies]
+serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+axum = "0.8"
+log = "0.4"
+tracing = "0.1"
+tauri = { version = "2.12.7", features = [] }
+tauri-plugin-log = "2"
+tauri-plugin-dialog = "^2"
+tauri-plugin-fs = "^2"
+tauri-plugin-store = "^2"
+tauri-plugin-updater = "^2"
+tauri-plugin-os = "^2"
+tauri-plugin-global-shortcut = "^2"
+tauri-plugin-single-instance = "^2"
+tokio = { version = "1", features = ["fs", "full", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"], default-features = false }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "stream", "rustls-tls", "http2", "json"] }
+tauri-plugin-shell = "^2"
+rusqlite = { version = "0.32", features = ["backup", "bundled", "functions"] }
+fs4 = { version = "0.6", features = ["sync"] }
+notify = "7"
+chrono = "0.4"
+semver = "1"
+urlencoding = "2"
+quick-xml = "0.42"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+thiserror = "2"
+async-trait = "0.1"
+futures-util = "0.3"
+sha2 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+dirs = "6"
+regex = "1"
+sysinfo = "0.38"
+uuid = { version = "1", features = ["v4"] }
+# 浏览器捕获引擎通过 Chrome DevTools Protocol 获取页面真实媒体请求。
+# CDP WebSocket 是本地明文 ws，不需要 TLS 特性。
+tokio-tungstenite = "0.29"
+# CLI REPL 的 raw 模式行编辑（方向键 / UTF-8 / 历史）需要 termios/ioctl。
+libc = "0.2"

@@ -1,0 +1,475 @@
+//! 应用共享状态（§M0.2 / §10）。
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex};
+
+use serde::Serialize;
+use tauri::{AppHandle, Manager};
+
+use crate::constants::{
+    APP_DIR_NAME, CACHE_DIR_NAME, DB_FILE_NAME, DIAGNOSTICS_DIR_NAME, DOWNLOAD_SEGMENTS,
+    ENGINE_PID_FILE, LEGACY_APP_IDENTIFIER, LOGS_DIR_NAME,
+};
+use crate::engine::adapter::CancelToken;
+use crate::engine::manager::EngineManager;
+use crate::engine::services::ServicePool;
+use crate::error::AppResult;
+use crate::infra::db::{self, Db};
+use crate::infra::downloader::DownloadPool;
+use crate::platform::{self, HardwareProfile};
+
+/// 单轮请求的诊断记录（内存环形缓冲，不落盘、不含聊天正文，避免泄露敏感信息）。
+/// 用途：让用户在诊断中心核对"软件实际发出的请求"与终端基准的差异。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestTrace {
+    pub id: String,
+    pub session_id: String,
+    pub model_id: String,
+    pub backend: String,
+    pub behavior_mode: String,
+    /// 实际写入请求体的采样参数描述（原生模式为 "model defaults"）。
+    pub options_summary: String,
+    /// 是否注入 system 消息（只记布尔，不记正文）。
+    pub has_system: bool,
+    /// 是否附带工具定义。
+    pub has_tools: bool,
+    pub message_count: usize,
+    pub started_at_ms: i64,
+    /// 首 token 延迟（毫秒）；后端以首个非空增量为准。
+    pub ttft_ms: Option<i64>,
+    pub duration_ms: i64,
+    pub prompt_tokens: Option<i64>,
+    pub completion_tokens: Option<i64>,
+    /// 后端实际返回的思考字符数；0 表示本轮没有思考输出。
+    pub thinking_chars: usize,
+    pub finished: String, // done | error | cancelled
+    pub error: Option<String>,
+}
+
+/// 请求诊断环形缓冲：只保留最近 N 条，防止内存无限增长。
+#[derive(Default)]
+pub struct RequestTraceLog {
+    traces: Mutex<VecDeque<RequestTrace>>,
+}
+
+impl RequestTraceLog {
+    const CAP: usize = 50;
+
+    pub fn push(&self, trace: RequestTrace) {
+        if let Ok(mut q) = self.traces.lock() {
+            if q.len() >= Self::CAP {
+                q.pop_front();
+            }
+            q.push_back(trace);
+        }
+    }
+
+    pub fn list(&self) -> Vec<RequestTrace> {
+        self.traces
+            .lock()
+            .map(|q| q.iter().rev().cloned().collect())
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AppPaths {
+    /// 应用数据目录（~/.foru）：数据库、模型、运行时、日志、诊断——全部统一管理。
+    pub data_dir: PathBuf,
+    pub db_path: PathBuf,
+    pub models_dir: PathBuf,
+    /// 「仅下载文件」落盘目录：与模型库隔离，扫描器不会把它当成可加载模型。
+    pub downloads_dir: PathBuf,
+    pub diagnostics_dir: PathBuf,
+    #[allow(dead_code)]
+    pub logs_dir: PathBuf,
+    pub engine_pid_file: PathBuf,
+}
+
+impl AppPaths {
+    pub fn resolve(app: &AppHandle) -> AppResult<Self> {
+        Self::from_data_dir(resolve_data_dir(app)?)
+    }
+
+    /// CLI headless 模式：不依赖 AppHandle，按同样的目录规则解析路径。
+    /// `resolve_data_dir` 本身忽略 app 参数（只用 `~/.foru`），因此这里行为一致。
+    pub fn resolve_headless() -> AppResult<Self> {
+        let home = dirs::home_dir()
+            .ok_or_else(|| crate::error::AppError::Config("无法定位用户主目录".into()))?;
+        let data_dir = home.join(APP_DIR_NAME);
+        // 复用迁移逻辑：CLI 首次单独启动时也要能把旧目录迁移过来。
+        if let Some(base) = dirs::data_dir() {
+            let legacy = base.join(LEGACY_APP_IDENTIFIER);
+            if !data_dir.join(DB_FILE_NAME).exists() && legacy.join(DB_FILE_NAME).exists() {
+                migrate_data_dir(&legacy, &data_dir)?;
+            }
+        }
+        Self::from_data_dir(data_dir)
+    }
+
+    fn from_data_dir(data_dir: PathBuf) -> AppResult<Self> {
+        std::fs::create_dir_all(&data_dir)?;
+
+        // 统一到 ~/.foru：若上一版本把 runtime/logs/diagnostics 拆到了
+        // ~/.cache/foru，这里把它们搬回来，保证所有应用数据只有一个根目录。
+        migrate_cache_back_to_data(&data_dir)?;
+
+        let models_dir = data_dir.join(crate::constants::MODELS_DIR_NAME);
+        let downloads_dir = data_dir.join(crate::constants::DOWNLOADS_DIR_NAME);
+        let diagnostics_dir = data_dir.join(DIAGNOSTICS_DIR_NAME);
+        let logs_dir = data_dir.join(LOGS_DIR_NAME);
+        for dir in [&models_dir, &downloads_dir, &diagnostics_dir, &logs_dir] {
+            std::fs::create_dir_all(dir)?;
+        }
+
+        Ok(Self {
+            db_path: data_dir.join(DB_FILE_NAME),
+            models_dir,
+            downloads_dir,
+            diagnostics_dir,
+            logs_dir,
+            engine_pid_file: data_dir.join(ENGINE_PID_FILE),
+            data_dir,
+        })
+    }
+}
+
+/// 把上一版本拆到 ~/.cache/foru 的 runtime / logs / diagnostics 搬回 ~/.foru。
+/// 目标不存在时原子 rename（同盘瞬时）；目标已存在时逐项复制，源目录改名保留备份。
+fn migrate_cache_back_to_data(data_dir: &Path) -> AppResult<()> {
+    let home = match dirs::home_dir() {
+        Some(h) => h,
+        None => return Ok(()),
+    };
+    migrate_cache_back(data_dir, &home.join(CACHE_DIR_NAME))
+}
+
+/// 实际的回归迁移逻辑，cache_dir 可注入，便于单测。
+fn migrate_cache_back(data_dir: &Path, cache_dir: &Path) -> AppResult<()> {
+    if !cache_dir.exists() {
+        return Ok(());
+    }
+    for name in ["runtime", LOGS_DIR_NAME, DIAGNOSTICS_DIR_NAME] {
+        let from = cache_dir.join(name);
+        if !from.exists() {
+            continue;
+        }
+        let to = data_dir.join(name);
+        if to.exists() {
+            // 目标已存在（用户可能已在 .foru 下重建），源目录留作备份，不覆盖。
+            continue;
+        }
+        log::info!("回归统一目录：{} -> {}", from.display(), to.display());
+        if let Err(e) = std::fs::rename(&from, &to) {
+            log::warn!("目录原子迁移失败（{}），回退复制", e);
+            copy_dir_recursive(&from, &to)?;
+            rename_as_backup(&from)?;
+        }
+    }
+    Ok(())
+}
+
+/// 解析数据目录：新版本统一放到用户主目录下的 `~/.foru`（对齐 ~/.ollama、~/.lmstudio）。
+///
+/// 注意：应用 identifier 已从 `com.localllm.desktop` 改为 `com.foru.desktop`，
+/// `app.path().app_data_dir()` 会指向新的位置，无法用它找到历史数据。
+/// 因此旧目录必须按旧 identifier 显式构造，并在首次启动时整体迁移过来。
+fn resolve_data_dir(_app: &AppHandle) -> AppResult<PathBuf> {
+    let home = dirs::home_dir()
+        .ok_or_else(|| crate::error::AppError::Config("无法定位用户主目录".into()))?;
+    let new_dir = home.join(APP_DIR_NAME);
+
+    // 旧目录：macOS ~/Library/Application Support/com.localllm.desktop，
+    // Windows %APPDATA%\com.localllm.desktop，Linux ~/.local/share/com.localllm.desktop。
+    if let Some(base) = dirs::data_dir() {
+        let legacy = base.join(LEGACY_APP_IDENTIFIER);
+        // 只有新目录还没有数据库、且旧目录确实有数据时才迁移，避免覆盖新数据。
+        if !new_dir.join(DB_FILE_NAME).exists() && legacy.join(DB_FILE_NAME).exists() {
+            migrate_data_dir(&legacy, &new_dir)?;
+        }
+    }
+    Ok(new_dir)
+}
+
+/// 把旧数据目录迁移到新位置。优先原子 rename（同盘、瞬时、WAL 文件一起搬走保证一致）；
+/// 目标已存在时回退为逐项复制，成功后把旧目录改名保留为 `.migrated` 备份，绝不直接删除。
+fn migrate_data_dir(from: &Path, to: &Path) -> AppResult<()> {
+    log::info!("迁移应用数据：{} -> {}", from.display(), to.display());
+
+    if !to.exists() {
+        if let Err(e) = std::fs::rename(from, to) {
+            log::warn!("原子迁移失败（{}），回退逐项复制", e);
+            copy_dir_recursive(from, to)?;
+            rename_as_backup(from)?;
+        }
+        return Ok(());
+    }
+
+    // 目标目录已存在但不完整：逐项复制，不覆盖已存在文件。
+    copy_dir_recursive(from, to)?;
+    rename_as_backup(from)?;
+    Ok(())
+}
+
+/// 递归复制目录内容；已存在的同名文件不覆盖，保证新目录数据优先。
+fn copy_dir_recursive(from: &Path, to: &Path) -> AppResult<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let src = entry.path();
+        let dst = to.join(entry.file_name());
+        if src.is_dir() {
+            copy_dir_recursive(&src, &dst)?;
+        } else if !dst.exists() {
+            std::fs::copy(&src, &dst)?;
+        }
+    }
+    Ok(())
+}
+
+/// 迁移成功后把旧目录改名保留为备份，便于回滚；改名失败不影响主流程。
+fn rename_as_backup(from: &Path) -> AppResult<()> {
+    let mut backup = from.to_path_buf();
+    backup.set_extension("migrated");
+    match std::fs::rename(from, &backup) {
+        Ok(()) => {
+            log::info!("旧数据目录已保留为备份：{}", backup.display());
+            Ok(())
+        }
+        Err(e) => {
+            log::warn!("旧目录备份改名失败（{}），原目录保留：{}", e, from.display());
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unique_dir(tag: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "foru_migrate_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&p);
+        p
+    }
+
+    #[test]
+    fn migrates_legacy_dir_atomically() {
+        let root = unique_dir("atomic");
+        let from = root.join("com.localllm.desktop");
+        let to = root.join(".foru");
+        std::fs::create_dir_all(from.join("models")).unwrap();
+        std::fs::write(from.join(DB_FILE_NAME), "db-bytes").unwrap();
+        std::fs::write(from.join("local.db-wal"), "wal-bytes").unwrap();
+        std::fs::write(from.join("models/weights.gguf"), "weights").unwrap();
+
+        migrate_data_dir(&from, &to).unwrap();
+
+        assert_eq!(std::fs::read(to.join(DB_FILE_NAME)).unwrap(), b"db-bytes");
+        assert_eq!(std::fs::read(to.join("local.db-wal")).unwrap(), b"wal-bytes");
+        assert_eq!(std::fs::read(to.join("models/weights.gguf")).unwrap(), b"weights");
+        assert!(!from.exists(), "原子迁移后旧目录应消失");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn migrates_cache_back_from_cache_to_data() {
+        let root = unique_dir("cache-back");
+        let data_dir = root.join(".foru");
+        let cache_dir = root.join(".cache/foru");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(cache_dir.join("runtime/mlx-venv")).unwrap();
+        std::fs::write(cache_dir.join("runtime/mlx-venv/mlx_lm.server"), "bin").unwrap();
+        std::fs::write(data_dir.join(DB_FILE_NAME), "db-bytes").unwrap();
+
+        migrate_cache_back(&data_dir, &cache_dir).unwrap();
+
+        assert_eq!(
+            std::fs::read(data_dir.join("runtime/mlx-venv/mlx_lm.server")).unwrap(),
+            b"bin"
+        );
+        assert!(!cache_dir.join("runtime").exists(), "旧缓存目录应已迁回");
+        assert_eq!(
+            std::fs::read(data_dir.join(DB_FILE_NAME)).unwrap(),
+            b"db-bytes",
+            "用户数据不应被迁移影响"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cache_back_migration_skips_when_target_exists() {
+        let root = unique_dir("cache-back-exists");
+        let data_dir = root.join(".foru");
+        let cache_dir = root.join(".cache/foru");
+        std::fs::create_dir_all(data_dir.join("logs")).unwrap();
+        std::fs::write(data_dir.join("logs/current.log"), "current").unwrap();
+        std::fs::create_dir_all(cache_dir.join("logs")).unwrap();
+        std::fs::write(cache_dir.join("logs/old.log"), "old").unwrap();
+
+        migrate_cache_back(&data_dir, &cache_dir).unwrap();
+
+        assert_eq!(std::fs::read(data_dir.join("logs/current.log")).unwrap(), b"current");
+        assert!(!data_dir.join("logs/old.log").exists(), "目标已存在时不应覆盖");
+        assert!(cache_dir.join("logs/old.log").exists(), "目标已存在时源目录保留作备份");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_migration_keeps_backup_and_does_not_overwrite() {
+        let root = unique_dir("copy");
+        let from = root.join("com.localllm.desktop");
+        let to = root.join(".foru");
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::create_dir_all(&to).unwrap();
+        std::fs::write(from.join(DB_FILE_NAME), "new-db").unwrap();
+        // 目标已存在同名文件时应保留目标版本，不被旧数据覆盖。
+        std::fs::write(to.join(DB_FILE_NAME), "existing-db").unwrap();
+        std::fs::write(from.join("extra.txt"), "extra").unwrap();
+
+        migrate_data_dir(&from, &to).unwrap();
+
+        assert_eq!(std::fs::read(to.join(DB_FILE_NAME)).unwrap(), b"existing-db");
+        assert_eq!(std::fs::read(to.join("extra.txt")).unwrap(), b"extra");
+        assert!(!from.exists(), "旧目录应改名为备份");
+        assert!(root.join("com.localllm.migrated").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+/// 当前生效的模型目录：设置页自定义路径优先，否则用默认目录。
+/// 路径必须是绝对路径；无效值静默回退，避免设置页写错导致全盘扫描失败。
+/// 独立成函数供 EngineManager（草稿模型发现）等无 AppState 的调用方复用。
+pub fn resolve_models_dir(db: &Db, default_dir: &Path) -> PathBuf {
+    let configured = db
+        .lock()
+        .ok()
+        .and_then(|conn| db::kv_get(&conn, super::commands::settings::SETTINGS_KEY).ok())
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<crate::types::AppSettings>(&raw).ok())
+        .map(|settings| settings.models_dir)
+        .filter(|dir| !dir.trim().is_empty());
+    match configured {
+        Some(dir) => {
+            let path = PathBuf::from(dir);
+            if path.is_absolute() {
+                path
+            } else {
+                default_dir.to_path_buf()
+            }
+        }
+        None => default_dir.to_path_buf(),
+    }
+}
+
+pub struct AppState {
+    pub db: Db,
+    pub engine: Arc<EngineManager>,
+    pub downloads: Arc<DownloadPool>,
+    pub hw: HardwareProfile,
+    pub paths: AppPaths,
+    pub http: reqwest::Client,
+    /// 当前生成取消令牌：无 turnId 的取消（全局停止）使用。
+    pub chat_cancel: Mutex<CancelToken>,
+    /// 按 turnId 登记的活跃取消令牌：带 turnId 的取消只作用于对应轮次，
+    /// 不会误杀其它会话/排队消息正在进行的生成。
+    pub chat_cancel_by_turn: Mutex<HashMap<String, CancelToken>>,
+    /// 早于后端登记本轮流就到达的取消请求，按 turnId 去重并设上限。
+    pub cancelled_chat_turns: Mutex<HashSet<String>>,
+    /// 全局停止的代次。chat_send 在入口记录快照，加载/排队窗口比对代次即可
+    /// 立即响应「停止」，不必等 CancelToken 注册（那发生在拿到单槽位之后）。
+    pub global_cancel_epoch: AtomicU64,
+    /// 由本应用启动的外部服务子进程（Ollama / LM Studio）。
+    pub services: Arc<ServicePool>,
+    /// 对外 OpenAI 兼容 API 服务（设置开关控制）。
+    pub api: Arc<crate::api_server::ApiServer>,
+    /// 最近 N 轮请求的诊断记录（内存、脱敏）。
+    pub traces: Arc<RequestTraceLog>,
+}
+
+impl AppState {
+    pub fn new(app: &AppHandle, db_conn: rusqlite::Connection, paths: AppPaths) -> AppResult<Self> {
+        // 让引擎查找能定位内置运行时（dev=src-tauri/resources，release=Contents/Resources）。
+        if let Ok(res) = app.path().resource_dir() {
+            log::info!("应用资源目录: {:?}", res);
+            crate::engine::registry::set_resource_dir(res);
+        }
+        // 运行时中心配置（镜像源 / 固定版本）在启动时载入内存缓存，
+        // 后续按需加载引擎时直接读取，不必每次查库。
+        let runtime_config = crate::engine::registry::load_runtime_config(&db_conn);
+        crate::engine::registry::set_runtime_config(runtime_config);
+        let db: Db = Arc::new(std::sync::Mutex::new(db_conn));
+        let http = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(15))
+            // HTTP/2 多路复用：同一主机多段请求共享连接，减少握手开销。
+            .http2_keep_alive_interval(std::time::Duration::from_secs(20))
+            .http2_keep_alive_timeout(std::time::Duration::from_secs(10))
+            // 分段下载会同时打开多条连接，放大空闲池。
+            .pool_max_idle_per_host(DOWNLOAD_SEGMENTS * 2)
+            .pool_idle_timeout(std::time::Duration::from_secs(90))
+            .tcp_keepalive(std::time::Duration::from_secs(30))
+            .user_agent(crate::constants::USER_AGENT)
+            .build()
+            .map_err(|e| crate::error::AppError::Http(format!("HTTP 客户端初始化失败: {e}")))?;
+        let hw = platform::probe();
+        let engine = EngineManager::new(
+            Some(app.clone()),
+            db.clone(),
+            http.clone(),
+            paths.clone(),
+            hw.clone(),
+        );
+        Ok(Self {
+            db,
+            engine,
+            downloads: Arc::new(DownloadPool::new()),
+            hw,
+            paths,
+            http,
+            chat_cancel: Mutex::new(CancelToken::new()),
+            chat_cancel_by_turn: Mutex::new(HashMap::new()),
+            cancelled_chat_turns: Mutex::new(HashSet::new()),
+            global_cancel_epoch: AtomicU64::new(0),
+            services: Arc::new(ServicePool::new()),
+            api: Arc::new(crate::api_server::ApiServer::new()),
+            traces: Arc::new(RequestTraceLog::default()),
+        })
+    }
+
+    /// 当前生效的模型目录：设置页自定义路径优先，否则用默认 ~/.foru/models。
+    /// 路径必须是绝对路径；无效值静默回退，避免设置页写错导致全盘扫描失败。
+    pub fn models_dir(&self) -> PathBuf {
+        resolve_models_dir(&self.db, &self.paths.models_dir)
+    }
+
+    /// 仅下载目录：固定放在应用数据目录下，不受用户自定义模型目录影响。
+    pub fn downloads_dir(&self) -> PathBuf {
+        self.paths.downloads_dir.clone()
+    }
+
+    pub fn kv(&self, key: &str) -> AppResult<Option<String>> {
+        let conn = self
+            .db
+            .lock()
+            .map_err(|_| crate::error::AppError::Db("数据库锁已中毒".into()))?;
+        db::kv_get(&conn, key)
+    }
+
+    pub fn kv_set(&self, key: &str, value: &str) -> AppResult<()> {
+        let conn = self
+            .db
+            .lock()
+            .map_err(|_| crate::error::AppError::Db("数据库锁已中毒".into()))?;
+        db::kv_set(&conn, key, value)
+    }
+}

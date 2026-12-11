@@ -1,0 +1,77 @@
+//! 模型服务商管理命令：预设列表、自定义配置、一键拉取模型、服务启停。
+
+use tauri::{AppHandle, State};
+
+use crate::engine::providers;
+use crate::error::AppResult;
+use crate::state::AppState;
+use crate::types::{ModelRecord, ProviderConfig, ProviderServiceStatus};
+
+#[tauri::command]
+pub async fn provider_list(state: State<'_, AppState>) -> AppResult<Vec<ProviderConfig>> {
+    providers::list(&state.db).await
+}
+
+#[tauri::command]
+pub async fn provider_save(
+    state: State<'_, AppState>,
+    config: ProviderConfig,
+) -> AppResult<Vec<ProviderConfig>> {
+    providers::save(&state.db, config).await
+}
+
+#[tauri::command]
+pub async fn provider_delete(
+    state: State<'_, AppState>,
+    id: String,
+) -> AppResult<Vec<ProviderConfig>> {
+    providers::delete(&state.db, &id).await
+}
+
+/// 一键拉取该服务商本地已部署的模型列表（不写库，仅返回供 UI 选择）。
+#[tauri::command]
+pub async fn provider_models(
+    state: State<'_, AppState>,
+    config: ProviderConfig,
+) -> AppResult<Vec<ModelRecord>> {
+    providers::fetch_models(&state.http, &config).await
+}
+
+#[tauri::command]
+pub async fn provider_service_status(
+    state: State<'_, AppState>,
+    config: ProviderConfig,
+) -> AppResult<ProviderServiceStatus> {
+    Ok(providers::service_status(&state.http, &state.services, &config).await)
+}
+
+#[tauri::command]
+pub async fn provider_service_start(
+    state: State<'_, AppState>,
+    app: AppHandle,
+    config: ProviderConfig,
+) -> AppResult<ProviderServiceStatus> {
+    providers::service_start(&state.http, &state.services, &app, &config).await
+}
+
+#[tauri::command]
+pub async fn provider_service_stop(
+    state: State<'_, AppState>,
+    config: ProviderConfig,
+) -> AppResult<ProviderServiceStatus> {
+    // 若当前引擎正绑定到这个服务商，先重置引擎状态，避免停止后界面仍显示已失效的加载模型。
+    let expected = format!("provider:{}", config.id);
+    let bound = state
+        .engine
+        .status()
+        .backend
+        .as_deref()
+        .map(|b| b == expected.as_str())
+        .unwrap_or(false);
+    if bound {
+        if let Err(error) = state.engine.stop().await {
+            log::warn!("停止服务商 {} 时重置引擎状态失败：{error}", config.id);
+        }
+    }
+    providers::service_stop(&state.http, &state.services, &config).await
+}

@@ -1,0 +1,713 @@
+import { memo, useEffect, useRef, useState } from 'react'
+import { useShallow } from 'zustand/react/shallow'
+import { open } from '@tauri-apps/plugin-dialog'
+import { errorMessage, ipc } from '../../lib/ipc'
+import {
+  displayTps,
+  EMPTY_THROUGHPUT,
+  formatDuration,
+  formatTps,
+} from '../../lib/throughput'
+import type { AttachmentRecord, MessageRecord, ToolCallEntry } from '../../lib/types'
+import { formatBytes, formatTime, MAX_MESSAGE_CHARS, shortModelName } from '../../lib/utils'
+import { fileKind, kindLabel } from '../../lib/fileKind'
+import { useChatStore } from '../../stores/chat'
+import { useModelsStore } from '../../stores/models'
+import { useUiStore } from '../../stores/ui'
+import {
+  BranchIcon,
+  CheckIcon,
+  CopyIcon,
+  FileTextIcon,
+  ImageIcon,
+  PaperclipIcon,
+  PencilIcon,
+  RefreshIcon,
+  SendIcon,
+  TrashIcon,
+  UserIcon,
+  XIcon,
+  ZapIcon,
+} from '../ui/icons'
+import { ImageLightbox, type LightboxImage } from './ImageLightbox'
+import { AttachmentPreview, type PreviewTarget } from './AttachmentPreview'
+import { Markdown } from './Markdown'
+import { THINKING_LABELS } from '../../lib/thinking'
+import { ThinkingBlock } from './ThinkingBlock'
+import { ToolCallCard } from './ToolCallCard'
+
+const NO_TOOL_CALLS: ToolCallEntry[] = []
+/** 消息被删除但父列表 id 尚未刷新的过渡帧使用的稳定占位，避免 undefined 访问。 */
+const EMPTY_MESSAGE: MessageRecord = {
+  id: '',
+  sessionId: '',
+  role: 'assistant',
+  content: '',
+  tokenCount: null,
+  createdAt: 0,
+  toolCallsJson: null,
+  thinking: null,
+}
+
+/** 纯图片消息的占位正文：界面上不显示它，只显示图片卡片。 */
+const IMAGE_ONLY_TEXT = '（图片）'
+
+/** 编辑态里可增删的图片。 */
+type EditImage = { id: string; name: string; dataUrl: string }
+
+/** 从剪贴板事件里取出图片文件（files 与 items 两条路径都尝试）。 */
+function imagesFromClipboard(event: React.ClipboardEvent): File[] {
+  const out: File[] = []
+  const data = event.clipboardData
+  if (!data) return out
+  for (const file of Array.from(data.files ?? [])) {
+    if (file.type.startsWith('image/')) out.push(file)
+  }
+  if (out.length === 0) {
+    for (const item of Array.from(data.items ?? [])) {
+      if (item.kind === 'file' && item.type.startsWith('image/')) {
+        const file = item.getAsFile()
+        if (file) out.push(file)
+      }
+    }
+  }
+  return out
+}
+
+/** 把本地 File 读成 data URL。 */
+function readAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result))
+    reader.onerror = () => reject(reader.error ?? new Error('读取文件失败'))
+    reader.readAsDataURL(file)
+  })
+}
+
+/**
+ * 首 token 到达前的等待计时：独立订阅 streamStartedAt，每秒只重渲染自己，
+ * 不污染父组件 memo。首字到达后气泡切到正文分支，组件自然卸载。
+ */
+function WaitElapsed() {
+  const startedAt = useChatStore((s) => s.streamStartedAt)
+  const [seconds, setSeconds] = useState(0)
+  useEffect(() => {
+    if (startedAt === null) return
+    const tick = () => setSeconds(Math.max(0, Math.round((Date.now() - startedAt) / 1000)))
+    tick()
+    const timer = window.setInterval(tick, 500)
+    return () => window.clearInterval(timer)
+  }, [startedAt])
+  if (startedAt === null || seconds < 1) return null
+  return (
+    <span className="stream-waiting__elapsed">
+      已等待 {seconds} 秒{seconds >= 15 ? '（首次生成或深度思考可能较慢）' : ''}
+    </span>
+  )
+}
+
+function parseStoredCalls(json: string | null): ToolCallEntry[] {
+  if (!json) return []
+  try {
+    const parsed: unknown = JSON.parse(json)
+    if (!Array.isArray(parsed)) return []
+    return parsed.map((raw, index) => {
+      const item = raw as Record<string, unknown>
+      // 兼容修复前入库的原始工具调用：字段名是 function.arguments（字符串），
+      // 没有 name/result。旧的搜索结果当时未落库，只能提示重新提问。
+      const fn = item.function as Record<string, unknown> | undefined
+      const name = typeof item.name === 'string'
+        ? item.name
+        : typeof fn?.name === 'string' ? fn.name : 'tool'
+      let args = item.arguments
+      if (args === undefined && typeof fn?.arguments === 'string') {
+        try {
+          args = JSON.parse(fn.arguments)
+        } catch {
+          args = fn.arguments
+        }
+      }
+      return {
+        id: String(item.id ?? `stored-${index}`),
+        name,
+        arguments: args,
+        result: item.result,
+      }
+    })
+  } catch {
+    return []
+  }
+}
+
+/** 解析消息里随附的附件 id 列表；旧消息/非法 JSON 一律当作没有附件。 */
+function parseAttachmentIds(json: string | null | undefined): string[] {
+  if (!json) return []
+  try {
+    const parsed: unknown = JSON.parse(json)
+    return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === 'string') : []
+  } catch {
+    return []
+  }
+}
+
+/** 图片缩略图缓存：同一路径只读一次，滚动/重渲染不重复走 IPC。 */
+const thumbCache = new Map<string, string>()
+
+/** 读取本地图片缩略图；非图片或读取失败返回 null。 */
+function useThumb(path: string | undefined, enabled: boolean): string | null {
+  const [src, setSrc] = useState<string | null>(null)
+  useEffect(() => {
+    if (!enabled || !path) return
+    let alive = true
+    void (async () => {
+      const cached = thumbCache.get(path)
+      const url = cached ?? (await ipc.imageDataUrl(path).catch(() => ''))
+      if (!url) return
+      thumbCache.set(path, url)
+      if (alive) setSrc(url)
+    })()
+    return () => { alive = false }
+  }, [path, enabled])
+  return src
+}
+
+/** 消息里的一张文件附件卡片：图片给缩略图，其余给类型图标；点开预览。 */
+function MessageFileChip({ file, onOpen }: { file: AttachmentRecord; onOpen: () => void }) {
+  const kind = fileKind(file.name)
+  const thumb = useThumb(file.path, kind === 'image')
+  return (
+    <button
+      type="button"
+      className="msg-file-chip"
+      title={`查看 ${file.name}`}
+      onClick={onOpen}
+    >
+      <span className={`msg-file-chip__thumb msg-file-chip__thumb--${kind}`}>
+        {thumb ? <img src={thumb} alt="" /> : kind === 'image' ? <ImageIcon size={14} /> : <FileTextIcon size={14} />}
+      </span>
+      <span className="msg-file-chip__body">
+        <span className="msg-file-chip__name">{file.name}</span>
+        <span className="msg-file-chip__meta">
+          {kindLabel(kind)}{file.sizeBytes > 0 ? ` · ${formatBytes(file.sizeBytes)}` : ''}
+        </span>
+      </span>
+    </button>
+  )
+}
+
+/** 复制到剪贴板的 HTML 必须转义，避免消息正文里的标签被当成结构。 */
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+}
+
+export const MessageBubble = memo(function MessageBubble({
+  messageId,
+  isLastAssistant = false,
+  waitingLabel,
+  onRegenerate,
+  onSkipThinking,
+  onEdit,
+  onResend,
+  onFork,
+  onDelete,
+}: {
+  messageId: string
+  isLastAssistant?: boolean
+  waitingLabel?: string
+  onRegenerate?: (messageId: string) => void
+  /** 思考中跳过本轮思考，关闭思考后重发。 */
+  onSkipThinking?: (messageId: string) => void
+  /** 返回是否成功：失败时保留编辑态与用户改动。 */
+  onEdit?: (messageId: string, newContent: string, images?: string[]) => Promise<boolean>
+  onResend?: (messageId: string) => void
+  onFork?: (messageId: string) => void
+  onDelete?: (messageId: string) => void
+}) {
+  // 流订阅下沉：每条气泡只按 id 订阅自己的消息与流状态。父列表只传 id，
+  // 因此每批 token 提交只重渲染「正在流式那一条」，其余气泡的 selector
+  // 返回同一引用，zustand 直接跳过——父列表对 token 更新零响应。
+  const found = useChatStore((s) => s.messages.find((m) => m.id === messageId))
+  const live = useChatStore(
+    useShallow((s) => ({
+      streaming: s.streamId === messageId,
+      thinking: s.streamId === messageId ? s.thinking : '',
+      toolCalls: s.streamId === messageId ? s.toolCalls : NO_TOOL_CALLS,
+    })),
+  )
+  const streaming = live.streaming
+  const thinking = live.thinking
+  const liveToolCalls = live.toolCalls
+  const throughput = useChatStore((s) =>
+    streaming || isLastAssistant ? s.throughput : EMPTY_THROUGHPUT,
+  )
+  const [copied, setCopied] = useState(false)
+  const [editing, setEditing] = useState(false)
+  const [editImages, setEditImages] = useState<EditImage[]>([])
+  const [lightboxIndex, setLightboxIndex] = useState<number | null>(null)
+  const [filePreview, setFilePreview] = useState<PreviewTarget | null>(null)
+  const composingRef = useRef(false)
+  const composedAtRef = useRef(0)
+  const toast = useUiStore((s) => s.toast)
+  // 提交编辑：只有真正成功才退出编辑态；失败时保留用户改动，避免
+  // 「图片超额 / IPC 失败 / 会话已切换」时原文与新内容一起消失。
+  const submitEdit = async () => {
+    const text = editText.trim()
+    const images = editImages.map((item) => item.dataUrl)
+    const sameText = text === message.content
+    const sameImages = images.length === userImages.length
+      && images.every((src, index) => src === userImages[index]?.src)
+    if (!text && images.length === 0) {
+      setEditing(false)
+      return
+    }
+    if (sameText && sameImages) {
+      setEditing(false)
+      return
+    }
+    const ok = await onEdit?.(message.id, text, images)
+    if (ok !== false) setEditing(false)
+  }
+  // 消息可能已被删除（父列表 id 尚未刷新的一帧）：安全降级为空消息，
+  // 避免访问 undefined 崩溃；下一帧父列表更新后组件自然卸载。
+  const message = found ?? EMPTY_MESSAGE
+  const [editText, setEditText] = useState(message.content)
+  const isUser = message.role === 'user'
+  // 流式期间助手消息是本地占位对象、还没有后端回传的 model。
+  // 用引擎当前加载的模型兜底，保证从第一个 token 起就能看到本条由哪个模型生成。
+  const streamModelName = useModelsStore((s) =>
+    streaming ? (s.engine.modelName ?? s.engine.modelId) : null,
+  )
+  const shownModel = message.model
+    ? shortModelName(message.model)
+    : streamModelName
+      ? shortModelName(streamModelName)
+      : null
+  const showRate = !isUser && throughput.elapsedMs > 0 && !!message.content
+
+  const exactTokens = message.tokenCount != null && message.tokenCount > 0 ? message.tokenCount : null
+  const estimatedTokens = Math.round(throughput.totalTokens)
+  const shownTokens = exactTokens ?? (throughput.exact ? estimatedTokens : null)
+  const tokenLabel = shownTokens === null
+    ? (estimatedTokens > 0 ? `~${estimatedTokens} tokens` : null)
+    : `${shownTokens} tokens`
+  const rateValue = displayTps(throughput, streaming)
+  const calls = liveToolCalls.length > 0 ? liveToolCalls : parseStoredCalls(message.toolCallsJson)
+  const thinkingText = message.thinking ?? (streaming ? thinking : '')
+  // 随消息发送的图片：正文里以卡片形式内联显示，可点击查看大图。
+  const userImages = (() => {
+    if (!message.imagesJson) return [] as LightboxImage[]
+    try {
+      const parsed: unknown = JSON.parse(message.imagesJson)
+      if (!Array.isArray(parsed)) return [] as LightboxImage[]
+      return parsed.map((raw, index) => ({
+        src: String(raw),
+        name: message.imageNames?.[index] ?? `图片 ${index + 1}`,
+      }))
+    } catch {
+      return [] as LightboxImage[]
+    }
+  })()
+  // 随消息发送的文件附件：按 id 从会话附件表里还原（历史消息同样适用）。
+  // 后端已把附件 id 落库，附件记录随会话加载进 store，所以刷新/重开仍能显示。
+  const userFiles = useChatStore(
+    useShallow((s) => {
+      const ids = parseAttachmentIds(message.attachmentIdsJson)
+      if (ids.length === 0) return [] as AttachmentRecord[]
+      const byId = new Map(s.attachments.map((item) => [item.id, item]))
+      // 按消息里记录的原始顺序还原，即用户发送时的顺序。
+      return ids.map((id) => byId.get(id)).filter(
+        (item): item is AttachmentRecord => !!item,
+      )
+    }),
+  )
+  // 纯图片消息没有正文可读：正文位换成图片卡片，不显示「（图片）」占位。
+  const hasBodyText = message.content.trim().length > 0 && message.content !== IMAGE_ONLY_TEXT
+
+  /** 编辑态：进入编辑时把原图搬进可增删的列表。 */
+  const startEdit = () => {
+    setEditText(message.content === IMAGE_ONLY_TEXT ? '' : message.content)
+    setEditImages(userImages.map((item, index) => ({
+      id: `edit-${index}-${crypto.randomUUID()}`,
+      name: item.name,
+      dataUrl: item.src,
+    })))
+    setEditing(true)
+  }
+
+  /** 编辑态：从本机选图加入消息。 */
+  const pickEditImages = async () => {
+    try {
+      const selected = await open({
+        multiple: true,
+        directory: false,
+        filters: [{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'heic'] }],
+      })
+      const paths = Array.isArray(selected) ? selected : selected ? [selected] : []
+      const items: EditImage[] = []
+      for (const path of paths) {
+        try {
+          items.push({
+            id: `edit-${crypto.randomUUID()}`,
+            name: path.split(/[\\/]/).pop() ?? '图片',
+            dataUrl: await ipc.imageDataUrl(path),
+          })
+        } catch (error) {
+          toast('error', `读取图片失败：${errorMessage(error)}`)
+        }
+      }
+      if (items.length > 0) setEditImages((prev) => [...prev, ...items])
+    } catch (error) {
+      toast('error', `选择图片失败：${errorMessage(error)}`)
+    }
+  }
+
+  /** 编辑态：粘贴图片直接进消息。 */
+  const onEditPaste = async (event: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const files = imagesFromClipboard(event)
+    if (files.length === 0) return
+    event.preventDefault()
+    const items: EditImage[] = []
+    for (const file of files) {
+      try {
+        items.push({
+          id: `edit-${crypto.randomUUID()}`,
+          name: file.name || `图片-${Date.now()}.png`,
+          dataUrl: await readAsDataUrl(file),
+        })
+      } catch (error) {
+        toast('error', `粘贴图片失败：${errorMessage(error)}`)
+      }
+    }
+    if (items.length > 0) setEditImages((prev) => [...prev, ...items])
+  }
+
+  const copy = async () => {
+    if (!message.content) {
+      useUiStore.getState().toast('info', '本条回复没有正文内容')
+      return
+    }
+    try {
+      await navigator.clipboard.writeText(message.content)
+      setCopied(true)
+      window.setTimeout(() => setCopied(false), 1500)
+    } catch {
+      setCopied(false)
+    }
+  }
+
+  /**
+   * 复制用户消息：文字 + 图片 + 附件一起写入剪贴板。
+   *
+   * - 纯文本：正文 + 每个附件的「名称：绝对路径」，任何编辑器都能粘贴。
+   * - text/html：图片直接内嵌（富文本应用粘贴后仍是图片），附件是 file:// 链接，
+   *   飞书/Word/浏览器等富文本目标可以保留图片与文件引用。
+   * - 浏览器不支持多格式剪贴板时退回纯文本，至少不丢文字与路径。
+   */
+  const copyUserMessage = async () => {
+    const ids = parseAttachmentIds(message.attachmentIdsJson)
+    const files = ids.length > 0
+      ? useChatStore.getState().attachments.filter((item) => ids.includes(item.id))
+      : []
+    const text = message.content.trim()
+    if (!text && userImages.length === 0 && files.length === 0) {
+      useUiStore.getState().toast('info', '这条消息没有可复制的内容')
+      return
+    }
+    const plain = [
+      text,
+      ...files.map((file) => `📎 ${file.name}：${file.path}`),
+    ].filter(Boolean).join('\n')
+    const html = [
+      text ? `<div>${escapeHtml(text).replace(/\n/g, '<br>')}</div>` : '',
+      ...userImages.map((img) => `<div><img src="${img.src}" alt="${escapeHtml(img.name)}"></div>`),
+      ...files.map((file) => (
+        `<div>📎 <a href="file://${encodeURI(file.path)}">${escapeHtml(file.name)}</a></div>`
+      )),
+    ].filter(Boolean).join('')
+    try {
+      if (typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write) {
+        const parts: Record<string, Blob> = {
+          'text/plain': new Blob([plain], { type: 'text/plain' }),
+        }
+        if (html) parts['text/html'] = new Blob([html], { type: 'text/html' })
+        await navigator.clipboard.write([new ClipboardItem(parts)])
+      } else {
+        await navigator.clipboard.writeText(plain)
+      }
+      setCopied(true)
+      useUiStore.getState().toast('success', files.length > 0 || userImages.length > 0
+        ? '已复制文字、图片与附件'
+        : '已复制')
+      window.setTimeout(() => setCopied(false), 1500)
+    } catch {
+      // 富文本写入被 WebView 拒绝时退回纯文本（仍包含附件路径）。
+      try {
+        await navigator.clipboard.writeText(plain)
+        setCopied(true)
+        window.setTimeout(() => setCopied(false), 1500)
+      } catch {
+        setCopied(false)
+        useUiStore.getState().toast('error', '复制失败，请手动选择文字')
+      }
+    }
+  }
+
+  return (
+    <article data-message-id={message.id} className={`msg msg--${message.role}${streaming ? ' msg--streaming' : ''}`}>
+      {!isUser ? (
+        <div className="msg__rail" aria-hidden>
+          <span className="msg__rail-mark"><img src="/foru-avatar.png" alt="" /></span>
+          <span className="msg__rail-line" />
+        </div>
+      ) : (
+        <div className="msg__rail" aria-hidden />
+      )}
+      <div className="msg__main">
+        <div className="msg__meta">
+          <span className="msg__author">
+            {isUser ? <UserIcon size={13} /> : null}
+            <span>{isUser ? '你' : 'ForU'}</span>
+          </span>
+          {/* 助手所用模型与作者、时间同一行紧凑展示；流式期间用引擎当前模型兜底 */}
+          {!isUser && shownModel ? (
+            <>
+              <span className="msg__meta-sep" aria-hidden>·</span>
+              <span className="msg__model" title={`本条回复由 ${shownModel} 生成`}>{shownModel}</span>
+            </>
+          ) : null}
+          {!isUser && message.thinkingLevel ? (
+            <>
+              <span className="msg__meta-sep" aria-hidden>·</span>
+              <span className="msg__thinking-level" title="本条回复使用的思考档位">
+                思考 {THINKING_LABELS[message.thinkingLevel]}
+              </span>
+            </>
+          ) : null}
+          <span className="msg__time">{formatTime(message.createdAt)}</span>
+          {streaming ? <span className="msg__streaming-label">生成中</span> : null}
+        </div>
+
+        {thinkingText ? (
+          <ThinkingBlock
+            text={thinkingText}
+            active={streaming && !message.content}
+            durationMs={message.thinkingDurationMs}
+            onSkip={onSkipThinking ? () => onSkipThinking(message.id) : undefined}
+          />
+        ) : null}
+
+        {calls.map((call) => <ToolCallCard key={call.id} call={call} />)}
+
+        {isUser ? (
+          <>
+            {editing ? (
+              <div className="message-edit">
+                <textarea
+                  className="message-edit__input"
+                  value={editText}
+                  autoFocus
+                  rows={Math.min(12, Math.max(2, editText.split('\n').length))}
+                  onChange={(e) => setEditText(e.target.value.slice(0, MAX_MESSAGE_CHARS))}
+                  onPaste={(e) => void onEditPaste(e)}
+                  onCompositionStart={() => { composingRef.current = true }}
+                  onCompositionEnd={() => {
+                    composingRef.current = false
+                    composedAtRef.current = Date.now()
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.shiftKey) {
+                      // 与主输入框同口径的中文 IME 三重保护：部分输入法在
+                      // keydown 时 isComposing 已为 false，必须靠组字时间窗兜底。
+                      if (
+                        e.nativeEvent.isComposing ||
+                        e.keyCode === 229 ||
+                        composingRef.current ||
+                        Date.now() - composedAtRef.current < 80
+                      ) return
+                      e.preventDefault()
+                      void submitEdit()
+                    } else if (e.key === 'Escape') {
+                      e.preventDefault()
+                      setEditing(false)
+                    }
+                  }}
+                />
+                {/* 图片随消息一起编辑：可删、可再加（选文件或直接粘贴）。 */}
+                <div className="message-edit__images">
+                  {editImages.map((img) => (
+                    <div key={img.id} className="message-edit__image" title={img.name}>
+                      <img src={img.dataUrl} alt={img.name} />
+                      <button
+                        type="button"
+                        aria-label={`移除图片 ${img.name}`}
+                        onClick={() => setEditImages((prev) => prev.filter((item) => item.id !== img.id))}
+                      >
+                        <XIcon size={11} />
+                      </button>
+                    </div>
+                  ))}
+                  <button type="button" className="message-edit__add" onClick={() => void pickEditImages()}>
+                    <PaperclipIcon size={13} />
+                    添加图片
+                  </button>
+                </div>
+                <div className="message-edit__actions">
+                  <button type="button" className="btn btn--primary btn--sm"
+                    disabled={(!editText.trim() && editImages.length === 0) || (editText.trim() === message.content && editImages.length === userImages.length)}
+                    onClick={() => void submitEdit()}>
+                    发送修改
+                  </button>
+                  <button type="button" className="btn btn--ghost btn--sm" onClick={() => setEditing(false)}>取消</button>
+                  <span className="muted">Enter 发送 · Shift+Enter 换行</span>
+                </div>
+              </div>
+            ) : (
+              /* 正文与图片同处一个行内流：文字照常排版，图片作为卡片嵌在文字之间，
+                 点一下即可查看大图（原先是图片单独一排、还带一句「（图片）」占位）。 */
+              <div className="msg__user-body">
+                {hasBodyText ? <span className="msg__user-text">{message.content}</span> : null}
+                {userImages.map((img, index) => (
+                  <button
+                    key={`${img.src.slice(-24)}-${index}`}
+                    type="button"
+                    className="msg-image-chip"
+                    title={`查看 ${img.name}`}
+                    onClick={() => setLightboxIndex(index)}
+                  >
+                    <span className="msg-image-chip__thumb">
+                      <img src={img.src} alt="" />
+                    </span>
+                    <span className="msg-image-chip__name">{img.name}</span>
+                  </button>
+                ))}
+                {userFiles.map((file) => (
+                  <MessageFileChip
+                    key={file.id}
+                    file={file}
+                    onOpen={() => setFilePreview({
+                      name: file.name,
+                      path: file.path,
+                      mime: file.mime,
+                      sizeBytes: file.sizeBytes,
+                    })}
+                  />
+                ))}
+              </div>
+            )}
+          </>
+        ) : message.content ? (
+          <>
+            <div className={`msg__body${streaming ? ' msg__body--streaming' : ''}`}>
+              <Markdown content={message.content} streaming={streaming} />
+            </div>
+          </>
+        ) : streaming ? (
+          <div className="stream-waiting">
+            <span className="spinner spinner--sm" role="status" aria-label="等待模型响应" />
+            <span>{waitingLabel || '正在等待模型响应…'}</span>
+            <WaitElapsed />
+          </div>
+        ) : thinkingText ? (
+          <div className="muted">（思考已结束，但未生成正文。可关闭思考或调高最大生成长度后重试）</div>
+        ) : (
+          <div className="muted">（模型未返回内容）</div>
+        )}
+
+        {showRate ? (
+          <div className={`rate-bar${streaming ? ' rate-bar--live' : ''}`}>
+            <span className="rate-bar__item rate-bar__item--primary" title="本次输出速率（tokens / 秒）">
+              <ZapIcon size={11} />
+              {formatTps(rateValue)} tok/s
+            </span>
+            {tokenLabel ? (
+              <>
+                <span className="rate-bar__sep" />
+                <span className="rate-bar__item" title="本次输出 token 数">{tokenLabel}</span>
+              </>
+            ) : null}
+            <span className="rate-bar__sep" />
+            <span className="rate-bar__item" title="解码耗时：首字到末字，不含首字延迟">{formatDuration(throughput.elapsedMs)}</span>
+            {streaming && throughput.peak > 0 ? (
+              <>
+                <span className="rate-bar__sep" />
+                <span className="rate-bar__item" title="本次峰值速率">峰值 {formatTps(throughput.peak)}</span>
+              </>
+            ) : null}
+          </div>
+        ) : null}
+
+            {!streaming && message.content ? (
+              <div className="msg__actions">
+                {isUser && !editing ? (
+              <button type="button" className="msg__action" title="编辑文字与图片后重新生成"
+                onClick={startEdit}>
+                <PencilIcon size={14} /><span>编辑</span>
+              </button>
+            ) : null}
+            {isUser ? (
+              <button type="button" className="msg__action" title="复制文字、图片与附件" onClick={copyUserMessage}>
+                {copied ? <CheckIcon size={14} /> : <CopyIcon size={14} />}
+                <span>{copied ? '已复制' : '复制'}</span>
+              </button>
+            ) : null}
+            {isUser ? (
+              <button type="button" className="msg__action" title="重新发送（保留原消息、图片与附件）"
+                onClick={() => onResend(message.id)}>
+                <SendIcon size={14} /><span>重新发送</span>
+              </button>
+            ) : null}
+            {!isUser ? (
+              <button type="button" className="msg__action" title="复制回答" onClick={copy}>
+                {copied ? <CheckIcon size={14} /> : <CopyIcon size={14} />}
+                <span>{copied ? '已复制' : '复制'}</span>
+              </button>
+            ) : null}
+            {!isUser ? (
+              <button type="button" className="msg__action" title="用相同输入重新生成"
+                onClick={() => onRegenerate?.(message.id)}>
+                <RefreshIcon size={14} /><span>重新生成</span>
+              </button>
+            ) : null}
+            {onFork ? (
+              <button type="button" className="msg__action" title="从这里派生新会话（原会话保留）"
+                onClick={() => onFork(message.id)}>
+                <BranchIcon size={14} /><span>分支</span>
+              </button>
+            ) : null}
+            {onDelete ? (
+              <button type="button" className="msg__action msg__action--danger" title="删除这条消息"
+                onClick={() => onDelete(message.id)}>
+                <TrashIcon size={14} /><span>删除</span>
+              </button>
+            ) : null}
+            {!showRate && exactTokens !== null ? (
+              <span className="msg__tokens">{exactTokens} tokens</span>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+      {lightboxIndex !== null ? (
+        <ImageLightbox
+          images={userImages}
+          index={lightboxIndex}
+          onClose={() => setLightboxIndex(null)}
+          onNavigate={setLightboxIndex}
+        />
+      ) : null}
+      <AttachmentPreview target={filePreview} onClose={() => setFilePreview(null)} />
+    </article>
+  )
+}, (prev, next) => (
+  prev.messageId === next.messageId &&
+  prev.isLastAssistant === next.isLastAssistant &&
+  prev.waitingLabel === next.waitingLabel &&
+  prev.onRegenerate === next.onRegenerate &&
+  prev.onEdit === next.onEdit &&
+  prev.onResend === next.onResend &&
+  prev.onFork === next.onFork &&
+  prev.onDelete === next.onDelete
+))

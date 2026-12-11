@@ -1,0 +1,13 @@
+pub mod adapter;
+pub mod catalog;
+pub mod compat;
+pub mod manager;
+pub mod ollama;
+pub mod openai_compat;
+pub mod providers;
+pub mod probe;
+pub mod reaper;
+pub mod registry;
+pub mod services;
+pub mod sidecar;
+pub mod stream_decode;

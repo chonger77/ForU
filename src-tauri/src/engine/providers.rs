@@ -1,0 +1,383 @@
+//! 模型服务商注册中心：内置预设 + 用户自定义（OpenAI 兼容 / Ollama 协议）。
+//!
+//! - 配置存于 KV（`providers`），无需新增数据库迁移。
+//! - 「一键拉取」通过各协议的模型列表接口在应用内读取本机已部署模型。
+//! - 服务启停复用 `ServicePool` 精确管理本应用 spawn 的进程，避免误杀外部服务。
+
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use reqwest::Client;
+use serde_json::Value;
+use tauri::{AppHandle, Emitter};
+
+use crate::error::{AppError, AppResult};
+use crate::infra::db::{self, Db};
+use crate::infra::fsutil::now_ms;
+use crate::types::{ModelRecord, ProviderConfig, ProviderServiceStatus};
+
+use super::services::ServicePool;
+
+pub const PROVIDERS_KEY: &str = "providers";
+
+/// 内置服务商预设。用户可在设置中覆盖其 base_url / api_key / 启动命令。
+pub fn presets() -> Vec<ProviderConfig> {
+    let now = now_ms();
+    let base = |id: &str, name: &str, preset: &str, protocol: &str, url: &str, models: &str, health: &str, start: &str| {
+        ProviderConfig {
+            id: id.into(),
+            name: name.into(),
+            preset: preset.into(),
+            protocol: protocol.into(),
+            base_url: url.into(),
+            api_key: String::new(),
+            models_path: models.into(),
+            health_path: health.into(),
+            start_cmd: start.into(),
+            stop_cmd: String::new(),
+            builtin: true,
+            configured: false,
+            created_at: now,
+        }
+    };
+    vec![
+        base("ollama", "Ollama", "ollama", "ollama", "http://127.0.0.1:11434", "/api/tags", "/api/tags", "ollama serve"),
+        base("lmstudio", "LM Studio", "lmstudio", "openai", "http://127.0.0.1:1234", "/v1/models", "/v1/models", "lms server start"),
+        base("vllm", "vLLM", "vllm", "openai", "http://127.0.0.1:8000", "/v1/models", "/health", "python -m vllm.entrypoints.openai.api_server --model <模型路径或ID>"),
+        base("llamacpp", "llama.cpp Server", "llamacpp", "openai", "http://127.0.0.1:8080", "/v1/models", "/health", "llama-server -m <GGUF 路径> --port 8080"),
+        base("localai", "LocalAI", "localai", "openai", "http://127.0.0.1:8081", "/v1/models", "/readyz", "local-ai"),
+        base("mlx", "MLX LM Studio", "mlx", "openai", "http://127.0.0.1:8082", "/v1/models", "/v1/models", "python -m mlx_lm.server --port 8082"),
+        base("jan", "Jan", "jan", "openai", "http://127.0.0.1:1337", "/v1/models", "/v1/models", ""),
+        base("gpt4all", "GPT4All", "gpt4all", "openai", "http://127.0.0.1:4891", "/v1/models", "/v1/models", ""),
+        // 说明：不再内置指向 11434/v1 的「OpenAI 兼容网关」预设——它与 Ollama 是同一
+        // 服务，启动时会被重复探测。需要 OpenAI 兼容端点时用「自定义服务商」按需添加。
+    ]
+}
+
+/// 读取用户自定义/覆盖的服务商配置。
+pub async fn load_custom(db: &Db) -> AppResult<Vec<ProviderConfig>> {
+    let raw: Option<String> = db::call(db, |conn| db::kv_get(conn, PROVIDERS_KEY)).await?;
+    match raw {
+        Some(text) => {
+            let mut parsed: Vec<ProviderConfig> = serde_json::from_str(&text).unwrap_or_default();
+            // 持久化中的每一项都是用户配置；兼容新增字段前的内置项覆盖记录。
+            for config in &mut parsed {
+                config.configured = true;
+            }
+            Ok(parsed)
+        }
+        None => Ok(Vec::new()),
+    }
+}
+
+async fn save_custom(db: &Db, items: &[ProviderConfig]) -> AppResult<()> {
+    let value = serde_json::to_string(items)?;
+    db::call(db, move |conn| db::kv_set(conn, PROVIDERS_KEY, &value)).await
+}
+
+/// 合并内置预设与用户配置：用户项按 id 覆盖内置项。
+pub async fn list(db: &Db) -> AppResult<Vec<ProviderConfig>> {
+    let custom = load_custom(db).await?;
+    let mut map: Vec<ProviderConfig> = presets();
+    for c in custom {
+        if let Some(existing) = map.iter_mut().find(|p| p.id == c.id) {
+            *existing = c;
+        } else {
+            map.push(c);
+        }
+    }
+    Ok(map)
+}
+
+/// 校验自定义 provider 的 base_url：只允许 http/https 且有主机名。
+/// 防止 file://、gopher:// 等被 reqwest 解析后外发到意外目标，
+/// 也避免缺少主机名导致运行期拼接出无效 URL。
+pub fn validate_base_url(raw: &str) -> AppResult<()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::Config("API 地址不能为空".into()));
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|_| AppError::Config(format!("API 地址不是合法 URL：{trimmed}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(AppError::Config(format!(
+            "API 地址仅支持 http/https，当前为 {}",
+            parsed.scheme()
+        )));
+    }
+    if parsed.host_str().map_or(true, str::is_empty) {
+        return Err(AppError::Config("API 地址缺少主机名".into()));
+    }
+    Ok(())
+}
+
+/// 保存（新增或更新）一个服务商配置。
+pub async fn save(db: &Db, config: ProviderConfig) -> AppResult<Vec<ProviderConfig>> {
+    if config.id.trim().is_empty() {
+        return Err(AppError::Config("服务商 ID 不能为空".into()));
+    }
+    validate_base_url(&config.base_url)?;
+    let mut custom = load_custom(db).await?;
+    let mut config = config;
+    config.configured = true;
+    if let Some(existing) = custom.iter_mut().find(|p| p.id == config.id) {
+        *existing = config;
+    } else {
+        custom.push(config);
+    }
+    save_custom(db, &custom).await?;
+    list(db).await
+}
+
+/// 删除服务商配置（内置项仅恢复默认，不真正删除）。
+pub async fn delete(db: &Db, id: &str) -> AppResult<Vec<ProviderConfig>> {
+    let mut custom = load_custom(db).await?;
+    custom.retain(|p| p.id != id);
+    save_custom(db, &custom).await?;
+    list(db).await
+}
+
+/// 按 id 查找服务商配置（含内置预设）。
+#[allow(dead_code)]
+pub async fn find(db: &Db, id: &str) -> AppResult<Option<ProviderConfig>> {
+    Ok(list(db).await?.into_iter().find(|p| p.id == id))
+}
+
+fn auth(client: &Client, url: &str, key: &str) -> reqwest::RequestBuilder {
+    let mut req = client.get(url);
+    if !key.trim().is_empty() {
+        req = req.bearer_auth(key.trim());
+    }
+    req
+}
+
+/// 一键拉取该服务商本地部署的模型列表。
+pub async fn fetch_models(http: &Client, config: &ProviderConfig) -> AppResult<Vec<ModelRecord>> {
+    let base = config.base_url.trim_end_matches('/');
+    let path = if config.models_path.starts_with('/') {
+        config.models_path.clone()
+    } else {
+        format!("/{}", config.models_path)
+    };
+    let url = format!("{base}{path}");
+    let resp = auth(http, &url, &config.api_key)
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await
+        .map_err(|e| AppError::Engine(format!("连接 {} 失败：{e}（请确认服务已启动且地址正确）", config.name)))?;
+    if !resp.status().is_success() {
+        return Err(AppError::Engine(format!(
+            "{} 返回 HTTP {}，请检查 API 地址与密钥",
+            config.name,
+            resp.status()
+        )));
+    }
+    let value: Value = resp.json().await.map_err(|e| AppError::Engine(format!("解析模型列表失败：{e}")))?;
+
+    let mut out: Vec<ModelRecord> = Vec::new();
+    if config.protocol == "ollama" {
+        if let Some(models) = value.get("models").and_then(|v| v.as_array()) {
+            for item in models {
+                let name = item
+                    .get("name")
+                    .or_else(|| item.get("model"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if name.is_empty() {
+                    continue;
+                }
+                let size = item.get("size").and_then(|v| v.as_u64());
+                let details = item.get("details");
+                let quant = details
+                    .and_then(|d| d.get("quantization_level"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                let params = details
+                    .and_then(|d| d.get("parameter_size"))
+                    .and_then(|v| v.as_str())
+                    .and_then(parse_params);
+                out.push(ModelRecord {
+                    id: format!("{}:{}", config.id, name),
+                    source: config.id.clone(),
+                    path: None,
+                    quant,
+                    params_b: params,
+                    format: "ollama".into(),
+                    size_bytes: size.map(|v| v as i64),
+                    sha256: None,
+                    added_at: now_ms(),
+                    has_projector: false,
+                    repo: None,
+                    origin_url: None,
+                    name,
+                });
+            }
+        }
+    } else if let Some(data) = value.get("data").and_then(|v| v.as_array()) {
+        for item in data {
+            let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if id.is_empty() {
+                continue;
+            }
+            out.push(ModelRecord {
+                id: format!("{}:{}", config.id, id),
+                source: config.id.clone(),
+                path: None,
+                quant: None,
+                params_b: None,
+                format: "openai".into(),
+                size_bytes: None,
+                sha256: None,
+                added_at: now_ms(),
+                has_projector: false,
+                repo: None,
+                origin_url: None,
+                name: id,
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn parse_params(text: &str) -> Option<f64> {
+    let lower = text.to_ascii_lowercase();
+    let num = lower.trim_end_matches('b').trim();
+    num.parse::<f64>().ok()
+}
+
+/// 健康检查：判断服务商本地服务是否在运行。
+pub async fn healthy(http: &Client, config: &ProviderConfig) -> bool {
+    let base = config.base_url.trim_end_matches('/');
+    let path = if config.health_path.starts_with('/') {
+        config.health_path.clone()
+    } else {
+        format!("/{}", config.health_path)
+    };
+    let url = format!("{base}{path}");
+    auth(http, &url, &config.api_key)
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await
+        .map(|r| r.status().is_success())
+        .unwrap_or(false)
+}
+
+pub async fn service_status(
+    http: &Client,
+    pool: &ServicePool,
+    config: &ProviderConfig,
+) -> ProviderServiceStatus {
+    let running = healthy(http, config).await;
+    let owned = pool.has(&config.id);
+    let can_start = !config.start_cmd.trim().is_empty();
+    let message = if running {
+        if owned {
+            "服务运行中（由本应用启动）".into()
+        } else {
+            "服务运行中（外部启动）".into()
+        }
+    } else if can_start {
+        "服务未运行，可在此一键启动".into()
+    } else {
+        "服务未运行；该服务商需在应用外自行启动".into()
+    };
+    let installed = super::services::is_installed(&config.id);
+    ProviderServiceStatus {
+        id: config.id.clone(),
+        running,
+        can_start,
+        owned,
+        installed,
+        models_loaded: false,
+        message,
+    }
+}
+
+/// 在应用内启动服务商服务。start_cmd 通过 shell 执行，进程由 ServicePool 持有。
+pub async fn service_start(
+    http: &Client,
+    pool: &ServicePool,
+    app: &AppHandle,
+    config: &ProviderConfig,
+) -> AppResult<ProviderServiceStatus> {
+    if healthy(http, config).await {
+        return Ok(service_status(http, pool, config).await);
+    }
+    if config.start_cmd.trim().is_empty() {
+        return Err(AppError::Config(format!(
+            "「{}」没有配置启动命令，请在模型库的配置中填写后再启动",
+            config.name
+        )));
+    }
+    let _ = app.emit(
+        "service:status",
+        serde_json::json!({ "kind": config.id, "phase": "starting" }),
+    );
+
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        let mut c = Command::new("cmd");
+        c.args(["/C", &config.start_cmd]);
+        c
+    };
+    #[cfg(not(target_os = "windows"))]
+    let mut command = {
+        let mut c = Command::new("/bin/sh");
+        c.arg("-c").arg(&config.start_cmd);
+        c
+    };
+    // 注入增强 PATH：GUI 启动时继承的 PATH 不含 Homebrew 等目录，
+    // 否则预设的 `ollama serve` / `lms server start` 会找不到 CLI。
+    let child = command
+        .env("PATH", super::services::augmented_path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| AppError::Engine(format!("启动命令执行失败：{e}")))?;
+    pool.insert(&config.id, child);
+
+    // 轮询健康检查，最多 12 秒。
+    let deadline = std::time::Instant::now() + Duration::from_secs(12);
+    loop {
+        if healthy(http, config).await {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(AppError::Engine(format!(
+                "「{}」已执行启动命令，但服务未在 12 秒内就绪。请检查命令与端口配置。",
+                config.name
+            )));
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+    Ok(service_status(http, pool, config).await)
+}
+
+/// 停止服务商服务：卸载驻留模型 → 终止本应用进程 → 停止外部（终端/GUI）服务进程。
+///
+/// 对内置 ollama/lmstudio 预设，即使服务由外部启动，用户主动点停止也视为授权，
+/// 会尝试终止进程；卸载模型始终先执行，确保内存/显存释放。
+pub async fn service_stop(
+    http: &Client,
+    pool: &ServicePool,
+    config: &ProviderConfig,
+) -> AppResult<ProviderServiceStatus> {
+    if config.protocol == "ollama" {
+        let base = config.base_url.trim_end_matches('/');
+        let _ = crate::engine::ollama::OllamaAdapter::unload_all(http, base).await;
+    }
+    // 内置服务：终止外部进程（终端启动 / GUI 守护进程）。
+    if matches!(config.id.as_str(), "ollama" | "lmstudio") {
+        let _ = super::services::terminate_external(&config.id);
+    }
+    // 自定义停止命令（可选）。
+    if !config.stop_cmd.trim().is_empty() {
+        #[cfg(target_os = "windows")]
+        let _ = Command::new("cmd").args(["/C", &config.stop_cmd]).env("PATH", super::services::augmented_path()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+        #[cfg(not(target_os = "windows"))]
+        let _ = Command::new("/bin/sh").arg("-c").arg(&config.stop_cmd).env("PATH", super::services::augmented_path()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    }
+    pool.stop(&config.id);
+    Ok(service_status(http, pool, config).await)
+}

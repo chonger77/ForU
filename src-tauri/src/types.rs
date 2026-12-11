@@ -1,0 +1,688 @@
+//! 前后端共享 DTO（字段与 `src/lib/types.ts` 严格对齐）。
+
+use serde::{Deserialize, Serialize};
+
+use crate::constants::DEFAULT_SYSTEM_PROMPT;
+use crate::engine::compat::FileRole;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionRecord {
+    pub id: String,
+    pub title: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub model_id: Option<String>,
+}
+
+/// 会话级模型配置：非空字段覆盖全局设置；use_global 表示整体跟随全局。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionConfig {
+    /// true = 生成参数跟随全局；false = 使用本会话的覆盖值。
+    pub use_global: bool,
+    pub temperature: f32,
+    pub top_p: f32,
+    pub max_tokens: u32,
+    /// 会话级 num_ctx；0 = 跟随全局。
+    #[serde(default)]
+    pub num_ctx: u32,
+    /// 会话级行为模式；空串 = 跟随全局。
+    #[serde(default)]
+    pub behavior_mode: String,
+    pub system_prompt: String,
+    /// 思考等级：off/low/medium/high（空串 = 跟随全局）。
+    #[serde(default)]
+    pub reasoning_effort: String,
+    /// 本会话偏好的模型 id（null = 跟随当前引擎模型）。
+    pub model_id: Option<String>,
+
+    // ---- 可拓展采样参数：None / 空 = 跟随全局；Some = 会话级覆盖 ----
+    #[serde(default)]
+    pub top_k: Option<u32>,
+    #[serde(default)]
+    pub presence_penalty: Option<f32>,
+    #[serde(default)]
+    pub frequency_penalty: Option<f32>,
+    #[serde(default)]
+    pub repeat_penalty: Option<f32>,
+    #[serde(default)]
+    pub seed: Option<i64>,
+    #[serde(default)]
+    pub stop: Vec<String>,
+    /// 可拓展逃生舱：任意额外请求体字段（JSON 对象字符串），会话级覆盖。
+    #[serde(default)]
+    pub extra_body_json: String,
+}
+
+impl Default for SessionConfig {
+    fn default() -> Self {
+        Self {
+            use_global: true,
+            temperature: 0.7,
+            top_p: 0.95,
+            max_tokens: 4096,
+            num_ctx: 0,
+            behavior_mode: String::new(),
+            system_prompt: String::new(),
+            reasoning_effort: String::new(),
+            model_id: None,
+            top_k: None,
+            presence_penalty: None,
+            frequency_penalty: None,
+            repeat_penalty: None,
+            seed: None,
+            stop: Vec::new(),
+            extra_body_json: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSummary {
+    #[serde(flatten)]
+    pub session: SessionRecord,
+    pub message_count: i64,
+    pub last_message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageRecord {
+    pub id: String,
+    pub session_id: String,
+    pub role: String,
+    pub content: String,
+    pub token_count: Option<i64>,
+    pub created_at: i64,
+    pub tool_calls_json: Option<String>,
+    pub thinking: Option<String>,
+    /// 随该消息发送的视觉图片（data URL）。用于历史会话回看。
+    #[serde(default)]
+    pub images_json: Option<String>,
+    /// 随该消息发送的文件/文件夹附件 id；旧消息为 None。
+    #[serde(default)]
+    pub attachment_ids_json: Option<String>,
+    /// 本条助手回复实际使用的模型显示名；用户消息为 None。
+    /// serde default 兼容旧记录（迁移前无此字段）。
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionDetail {
+    pub session: SessionRecord,
+    pub messages: Vec<MessageRecord>,
+}
+
+/// 会话上下文压缩摘要（存于 kv：`session.summary:<session_id>`）。
+///
+/// 非破坏性设计：数据库里的原始消息一条不删，只把 `cutoff_at` 之前的消息
+/// 从「发给模型的上下文」中换成这段摘要，用户回看会话仍是完整记录。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatSummaryRecord {
+    pub summary: String,
+    /// 摘要覆盖到的时间点（毫秒）；`created_at <= cutoff_at` 的消息不再发给模型。
+    pub cutoff_at: i64,
+    /// 被摘要覆盖的消息条数（仅用于 UI 展示）。
+    pub compressed_count: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelRecord {
+    pub id: String,
+    pub source: String,
+    pub path: Option<String>,
+    pub quant: Option<String>,
+    pub params_b: Option<f64>,
+    pub format: String,
+    pub size_bytes: Option<i64>,
+    pub sha256: Option<String>,
+    pub added_at: i64,
+    pub name: String,
+    /// 同目录存在配套 mmproj 投影文件。仅用于展示，不参与能力判定。
+    #[serde(default)]
+    pub has_projector: bool,
+    /// 完整仓库名（org/repo），用于让用户认出模型来自谁。
+    #[serde(default)]
+    pub repo: Option<String>,
+    /// 用户最初粘贴/点击下载的原始地址；缺失时 UI 可按仓库生成规范地址。
+    #[serde(default)]
+    pub origin_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentRecord {
+    pub id: String,
+    pub session_id: String,
+    pub name: String,
+    pub path: String,
+    pub mime: String,
+    pub size_bytes: i64,
+    pub created_at: i64,
+    pub chunk_count: i64,
+}
+
+/// 资料库条目：应用自己保存的一份文档副本，跨会话复用。
+///
+/// 与会话附件的区别：会话附件绑定某个会话（会话删除即消失），
+/// 资料库条目独立存在，只在「引用」时才把副本索引进当前会话。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryItem {
+    pub id: String,
+    /// 展示用文件名（导入时的原名）。
+    pub name: String,
+    /// 应用数据目录内的副本绝对路径。
+    pub path: String,
+    pub mime: String,
+    pub size_bytes: i64,
+    /// 导入前的原始路径，仅供追溯。
+    pub source: String,
+    pub created_at: i64,
+}
+
+/// 用户自定义快捷提示词：显示标签 + 点击后填入输入框的内容。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuickPrompt {
+    pub id: String,
+    pub label: String,
+    pub prompt: String,
+}
+
+/// 默认快捷提示词（首次启动 / 旧配置无该字段时使用）。
+fn default_quick_prompts() -> Vec<QuickPrompt> {
+    vec![
+        QuickPrompt {
+            id: "code-review".into(),
+            label: "代码审查".into(),
+            prompt: "请审查下面这段代码，指出潜在的 bug、性能问题和改进建议，并给出修改后的版本：\n\n".into(),
+        },
+        QuickPrompt {
+            id: "doc-summary".into(),
+            label: "文档总结".into(),
+            prompt: "请总结我添加的文档，用要点列出核心结论、关键数据和待办事项。".into(),
+        },
+        QuickPrompt {
+            id: "task-planning".into(),
+            label: "任务规划".into(),
+            prompt: "把下面的需求拆解成可执行的开发步骤，标注每步的产出、依赖和风险：\n\n".into(),
+        },
+        QuickPrompt {
+            id: "translate-polish".into(),
+            label: "翻译润色".into(),
+            prompt: "请把下面的内容翻译成自然流畅的中文，保持原意和语气：\n\n".into(),
+        },
+        QuickPrompt {
+            id: "explain-concept".into(),
+            label: "解释概念".into(),
+            prompt: "用一个生活化的类比解释下面的概念，然后给出精确定义和适用边界：\n\n".into(),
+        },
+    ]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    pub temperature: f32,
+    pub top_p: f32,
+    pub max_tokens: u32,
+    /// 上下文窗口长度（num_ctx）。0 = 不发送，沿用模型默认。
+    #[serde(default)]
+    pub num_ctx: u32,
+    /// 行为模式：native=原生默认（不注入、不覆盖），custom=自定义参数生效。
+    #[serde(default = "default_behavior_mode")]
+    pub behavior_mode: String,
+    pub system_prompt: String,
+    /// 思考等级：off / low / medium / high。
+    #[serde(default = "default_reasoning_effort")]
+    pub reasoning_effort: String,
+    pub launch_at_login: bool,
+    pub auto_recommend: bool,
+    pub rag_enabled: bool,
+    pub embedding_model: String,
+    pub active_model_id: Option<String>,
+    /// 引擎空闲多少分钟后自动卸载（0 = 永不）。
+    /// 自用默认 15 分钟：开箱即用即省内存；需要常驻可显式选「从不」。
+    #[serde(default = "default_idle_timeout_minutes")]
+    pub idle_timeout_minutes: u32,
+    /// 在线模型目录来源。
+    #[serde(default = "default_catalog_source")]
+    pub catalog_source: String,
+    /// 用户自定义快捷提示词（可增删改查、拖动排序）。
+    #[serde(default = "default_quick_prompts")]
+    pub quick_prompts: Vec<QuickPrompt>,
+    /// 自定义模型根目录（空串 = 使用默认的 ~/.foru/models）。
+    /// 下载与本地扫描都走这里；切换后无需移动文件，重新扫描即可。
+    #[serde(default)]
+    pub models_dir: String,
+    /// 思考总开关（对所有支持思考的模型生效，含原生模式）。
+    /// 关闭时无论行为模式/思考等级如何，都强制向后端发送关闭思考的参数。
+    #[serde(default = "default_thinking_enabled")]
+    pub thinking_enabled: bool,
+    /// 极速模式（实验性）：加大 llama.cpp 的 batch / ubatch 并尝试 --no-mmap，
+    /// 尽量压榨吐字速度。内存占用更高，加载失败会自动回退标准参数。
+    #[serde(default)]
+    pub turbo_mode: bool,
+    /// 内置联网搜索总开关。开启后向模型注入 web_search 工具，模型可自行决定是否调用。
+    #[serde(default)]
+    pub search_enabled: bool,
+    /// 搜索来源：bing（必应中国，默认，国内可直连）/ duckduckgo / baidu。
+    #[serde(default = "default_search_provider")]
+    pub search_provider: String,
+    /// 单次搜索注入的条数（1-10）。
+    #[serde(default = "default_search_result_count")]
+    pub search_result_count: u32,
+    /// 发送给模型的最近会话消息数。更短 = 更少 prefill、更低首字延迟。
+    /// 默认 20（原来硬编码 60）；仅在需要超长上下文时调高。
+    #[serde(default = "default_context_messages")]
+    pub context_messages: u32,
+    /// 对外 OpenAI 兼容 API 服务开关（仅监听 127.0.0.1）。
+    #[serde(default)]
+    pub api_enabled: bool,
+    /// API 监听端口。变更即重启监听。
+    #[serde(default = "default_api_port")]
+    pub api_port: u16,
+    /// Bearer 令牌。开启服务且为空时自动生成一次，之后保持稳定供外部客户端配置。
+    #[serde(default)]
+    pub api_key: String,
+    /// 点击窗口关闭按钮（红叉）的行为：
+    /// hide = 隐藏窗口到 Dock（进程保留，点 Dock 图标可恢复）；quit = 完全退出程序。
+    #[serde(default = "default_close_action")]
+    pub close_action: String,
+
+    // ---- 可拓展采样参数：0/None/空 = 不覆盖模型默认（由 behavior_mode 决定是否发送）----
+    /// top_k：每步从概率最高的 k 个候选中采样。0 = 不覆盖。
+    #[serde(default)]
+    pub top_k: u32,
+    /// presence_penalty：按"是否已出现过"惩罚重复主题（-2.0 ~ 2.0）。NaN/极值由 UI 约束。
+    /// 用 Option 与 0 区分：None = 不覆盖；Some(0) = 显式发送 0。
+    #[serde(default)]
+    pub presence_penalty: Option<f32>,
+    #[serde(default)]
+    pub frequency_penalty: Option<f32>,
+    /// repeat_penalty：Ollama 原生重复惩罚；0 = 不覆盖。
+    #[serde(default)]
+    pub repeat_penalty: Option<f32>,
+    /// 随机种子：0 = 不覆盖（让后端随机）。
+    #[serde(default)]
+    pub seed: u64,
+    /// 停止序列（命中即结束生成）。空 = 不覆盖。
+    #[serde(default)]
+    pub stop: Vec<String>,
+    /// 可拓展逃生舱：任意额外请求体字段（JSON 对象字符串），深合并进最终 body。
+    /// 用于透传本应用未内置的新参数，无需升级应用。非法 JSON 会被忽略并提示。
+    #[serde(default)]
+    pub extra_body_json: String,
+}
+
+fn default_catalog_source() -> String {
+    "both".to_string()
+}
+
+fn default_reasoning_effort() -> String {
+    "high".to_string()
+}
+
+/// 行为模式默认值为「原生默认」：
+/// 不改模型行为、不注入 system prompt、不覆盖采样参数、不注入工具，
+/// 让客户端与终端 `ollama run` 使用同一套模型/后端默认配置。
+fn default_behavior_mode() -> String {
+    "native".to_string()
+}
+
+fn default_idle_timeout_minutes() -> u32 {
+    0
+}
+
+/// 思考总开关默认开启，配合默认思考等级「高」。
+///
+/// 历史：曾默认关闭以换取快速首字（实测思考模型不发 think=false 时首字可达 44 秒）。
+/// 现在产品默认要走深度思考：出厂值与一次性迁移都改为开启，用户想要快响应可自行关闭。
+fn default_thinking_enabled() -> bool {
+    true
+}
+
+fn default_search_provider() -> String {
+    "bing".to_string()
+}
+
+fn default_search_result_count() -> u32 {
+    5
+}
+
+fn default_context_messages() -> u32 {
+    20
+}
+
+fn default_api_port() -> u16 {
+    crate::api_server::DEFAULT_API_PORT
+}
+
+/// 默认关闭行为：隐藏到 Dock。保持现有体验（点红叉不退出，Dock 图标保留）。
+fn default_close_action() -> String {
+    "hide".to_string()
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            // 注意：这些值仅在 behavior_mode=custom 时作为"用户自定义"发送到模型。
+            // 原生默认模式下它们是设置界面的备选值，不会写入请求体，
+            // 因此 UI 默认值 ≠ 实际请求默认值（修复质量差异的关键）。
+            temperature: 0.7,
+            top_p: 0.95,
+            max_tokens: 4096,
+            num_ctx: 0,
+            behavior_mode: default_behavior_mode(),
+            system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
+            auto_recommend: true,
+            reasoning_effort: "auto".to_string(),
+            launch_at_login: false,
+            rag_enabled: true,
+            embedding_model: "nomic-embed-text".to_string(),
+            active_model_id: None,
+            idle_timeout_minutes: 0,
+            catalog_source: "both".to_string(),
+            quick_prompts: default_quick_prompts(),
+            models_dir: String::new(),
+            thinking_enabled: default_thinking_enabled(),
+            turbo_mode: false,
+            search_enabled: false,
+            search_provider: default_search_provider(),
+            search_result_count: default_search_result_count(),
+            context_messages: default_context_messages(),
+            api_enabled: false,
+            api_port: default_api_port(),
+            api_key: String::new(),
+            close_action: default_close_action(),
+            top_k: 0,
+            presence_penalty: None,
+            frequency_penalty: None,
+            repeat_penalty: None,
+            seed: 0,
+            stop: Vec::new(),
+            extra_body_json: String::new(),
+        }
+    }
+}
+
+/// 在线目录搜索结果（Hugging Face / ModelScope 统一结构）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OnlineModel {
+    pub id: String,
+    pub name: String,
+    pub repo: String,
+    pub source: String,
+    pub params_b: Option<f64>,
+    pub likes: Option<i64>,
+    pub downloads: Option<i64>,
+    pub updated_at: Option<String>,
+    pub tags: Vec<String>,
+    pub file: Option<String>,
+}
+
+/// 模型在本机的运行难度评估（类似 LM Studio 的 Fits / Tight / Won't fit）。
+///
+/// 在解析阶段基于「模型权重体积 vs 本机内存」给出预估，只用于展示，
+/// 不替代加载时的 `platform::evaluate_load`（后者才是真正的准入判定）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FitAssessment {
+    /// easy / comfortable / tight / impossible / unknown。
+    pub level: String,
+    /// 简短标签，如「轻松运行」。
+    pub label: String,
+    /// 面向用户的说明，含内存估算数字。
+    pub detail: String,
+    /// 估算的运行时内存需求（字节）；未知为 0。
+    pub required_bytes: u64,
+    /// 参与估算的权重体积（字节）；未知为 0。
+    pub weight_bytes: u64,
+}
+
+/// 解析结果里单个仓库文件的说明：它是什么、做什么用、能不能单独运行。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoFileDetail {
+    pub path: String,
+    pub size_bytes: Option<u64>,
+    pub role: FileRole,
+    /// 角色标签（如「MTP / 草稿权重」），可直接展示。
+    pub label: String,
+    /// 这个文件是做什么用的，一句话说明。
+    pub detail: String,
+    /// 能否作为模型直接加载运行。
+    pub runnable: bool,
+    /// 是否为本软件推荐下载的文件（同类里通常只有一个）。
+    #[serde(default)]
+    pub recommended: bool,
+}
+
+/// 粘贴模型链接后的解析结果：来源、仓库、具体文件与下载格式。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedModel {
+    pub source: String,
+    pub repo: String,
+    pub revision: String,
+    /// 具体权重文件（tree 页面时为 None）。
+    pub file: Option<String>,
+    /// 该仓库检测到的文件列表（用于让用户在多个变体间选择）。
+    pub files: Vec<String>,
+    /// 与 files 一一对应的单文件体积（字节）；平台未提供时为 None。
+    #[serde(default)]
+    pub file_sizes: Vec<Option<u64>>,
+    /// 与 files 一一对应的运行难度评估；体积未知时为 unknown 等级。
+    #[serde(default)]
+    pub fitness: Vec<FitAssessment>,
+    /// 仓库全部文件及其用途说明：包含 MTP、配置、分词器等不会作为模型运行的文件。
+    #[serde(default)]
+    pub file_details: Vec<RepoFileDetail>,
+    /// gguf / mlx / unknown。
+    pub format: String,
+    /// 是否可加载：格式是否被本机引擎支持。
+    pub supported: bool,
+    /// 不支持或需要注意的原因（可直接展示）。
+    pub reason: String,
+    /// 下载建议：推荐哪个文件、为什么（可直接展示）；无建议时为 None。
+    #[serde(default)]
+    pub recommendation: Option<String>,
+    /// 未知平台的文件直链（含签名 query）。有值时下载直接走此 URL。
+    pub direct_url: Option<String>,
+    /// 用户粘贴的是 hf-mirror 链接：下载阶段优先镜像。
+    #[serde(default)]
+    pub prefer_mirror: bool,
+    /// 用户最初粘贴的原始地址，下载完成后随模型一起保存。
+    #[serde(default)]
+    pub origin_url: Option<String>,
+}
+
+/// 外部服务（Ollama / LM Studio）安装与运行状态。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceStatus {
+    pub kind: String,
+    pub installed: bool,
+    pub running: bool,
+    pub launch_hint: Option<String>,
+}
+
+/// 模型服务商配置：内置预设 + 用户自定义（OpenAI 兼容 / Ollama 协议）。
+/// 用户可一键拉取该服务商本地部署的模型，并可配置在应用内启动/停止服务。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderConfig {
+    pub id: String,
+    pub name: String,
+    /// 预设标识：ollama / lmstudio / vllm / llamacpp / localai / jan / custom …
+    pub preset: String,
+    /// 协议：openai（/v1/chat/completions）或 ollama（/api/chat）。
+    pub protocol: String,
+    pub base_url: String,
+    pub api_key: String,
+    /// 拉取模型列表的路径（相对 base_url）。
+    pub models_path: String,
+    /// 健康检查路径（相对 base_url）。
+    pub health_path: String,
+    /// 应用内启动服务的命令（如 `ollama serve`）；留空表示外部管理。
+    pub start_cmd: String,
+    /// 应用内停止服务的命令；留空表示只终止本应用启动的进程。
+    pub stop_cmd: String,
+    /// 是否为内置预设（内置项不可删除，但可覆盖配置）。
+    pub builtin: bool,
+    /// 用户是否实际添加或配置过；未使用的内置预设不应出现在模型库主列表。
+    #[serde(default)]
+    pub configured: bool,
+    pub created_at: i64,
+}
+
+/// 自定义服务商服务的运行状态。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderServiceStatus {
+    pub id: String,
+    pub running: bool,
+    /// 是否有可执行的启动命令（没有则说明需用户自行启动）。
+    pub can_start: bool,
+    /// 本应用是否持有该服务的进程（可精确停止）。
+    pub owned: bool,
+    /// 本机是否安装了该服务（CLI 或桌面 App），用于把「本地已有」置顶。
+    #[serde(default)]
+    pub installed: bool,
+    /// 该服务商是否已拉取到可加载的模型（前端维护，后端默认 false）。
+    #[serde(default)]
+    pub models_loaded: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BootState {
+    pub crash_recovered: bool,
+    pub recovered_message_count: i64,
+    pub recovered_draft: Option<String>,
+    pub onboarding_done: bool,
+    pub active_model_id: Option<String>,
+    pub open_session_id: Option<String>,
+}
+
+/// 运行时中心的网络与版本配置。存在 SQLite KV（key = `runtime.config`），
+/// 同时在 registry 里缓存一份，避免每次启动模型都读库。
+///
+/// 默认 `pipIndex = auto` 同时给官方 PyPI 与清华源，国内外都能装上；
+/// `githubProxy` 为空表示直连，填写后作为 GitHub 下载失败时的兜底前缀。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeConfig {
+    /// auto | official | tsinghua | aliyun | custom
+    #[serde(default = "default_pip_index")]
+    pub pip_index: String,
+    #[serde(default)]
+    pub pip_custom: String,
+    #[serde(default)]
+    pub github_proxy: String,
+    #[serde(default)]
+    pub hf_prefer_mirror: bool,
+    #[serde(default = "default_mistralrs_version")]
+    pub mistralrs_version: String,
+    #[serde(default)]
+    pub mlx_version: String,
+    /// mlx-vlm 版本锁定。留空表示跟随内置下限（`MLX_VLM_VERSION`）；
+    /// 填 GitHub 分支地址可安装尚未发版的新架构支持。
+    #[serde(default = "default_mlx_vlm_version")]
+    pub mlx_vlm_version: String,
+    #[serde(default = "default_onnx_version")]
+    pub onnx_version: String,
+    #[serde(default)]
+    pub auto_check: bool,
+    #[serde(default)]
+    pub last_check_at: String,
+}
+
+/// 某个模型架构（model_type）在本机 MLX 运行时里的支持情况。
+///
+/// 用途：让用户在「运行时中心」直接查「我这个模型能不能跑、用哪个后端」，
+/// 不必等到加载失败才看报错，也不必改代码。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchSupport {
+    /// config.json 里的 model_type（已按 mlx-lm 别名表归一后的模块名）。
+    pub model_type: String,
+    /// mlx-lm 是否实现了该架构。
+    pub mlx_lm: bool,
+    /// mlx-vlm 是否实现了该架构。
+    pub mlx_vlm: bool,
+    /// 实际承载该架构的后端：mlx-lm / mlx-vlm / 未支持。
+    pub backend: String,
+    /// 该架构只有 mlx-vlm 有实现（mlx-lm 缺），需要 mlx-vlm 0.8.4+ 才有。
+    pub vlm_only: bool,
+}
+
+fn default_pip_index() -> String {
+    "auto".into()
+}
+fn default_mistralrs_version() -> String {
+    crate::constants::MISTRALRS_VERSION.into()
+}
+fn default_onnx_version() -> String {
+    crate::constants::ONNX_GENAI_VERSION.into()
+}
+fn default_mlx_vlm_version() -> String {
+    crate::constants::MLX_VLM_VERSION.into()
+}
+
+impl Default for RuntimeConfig {
+    fn default() -> Self {
+        Self {
+            pip_index: default_pip_index(),
+            pip_custom: String::new(),
+            github_proxy: String::new(),
+            hf_prefer_mirror: false,
+            mistralrs_version: default_mistralrs_version(),
+            mlx_version: String::new(),
+            mlx_vlm_version: default_mlx_vlm_version(),
+            onnx_version: default_onnx_version(),
+            auto_check: false,
+            last_check_at: String::new(),
+        }
+    }
+}
+
+/// 单个运行时在界面上的展示状态。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeInfo {
+    /// llamacpp | mlx | mlx-vlm | mistralrs | onnx | ollama
+    pub id: String,
+    pub name: String,
+    /// bundled（随应用内置） | python（自动安装到数据目录） | external（外部服务）
+    pub kind: String,
+    pub installed: bool,
+    pub version: String,
+    pub latest: String,
+    pub path: String,
+    pub size_bytes: u64,
+    /// 安装失败、版本不兼容等需要用户知道的信息。
+    pub note: String,
+    /// 是否可以由应用内一键安装/更新（llama.cpp 需外部安装）。
+    pub can_install: bool,
+}
+
+/// 外部服务连通性探测结果。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceProbeResult {
+    pub id: String,
+    pub reachable: bool,
+    pub model_count: i64,
+    pub message: String,
+}

@@ -1,0 +1,1929 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { open } from '@tauri-apps/plugin-dialog'
+import { errorMessage, ipc } from '../lib/ipc'
+import type { CatalogModel, FileRole, FitAssessment, ModelRecord, ProviderConfig, ResolvedModel } from '../lib/types'
+import { basenameOf, canonicalRepoUrl, downloadOriginUrl, etaText, formatBytes, formatCompact, modelOriginUrl, quantLabel, speedText } from '../lib/utils'
+import { useModelsStore } from '../stores/models'
+import { useRuntimeStore } from '../stores/runtime'
+import type { DownloadItem } from '../stores/models'
+import { useUiStore } from '../stores/ui'
+import {
+  AlertIcon,
+  BoxIcon,
+  DownloadIcon,
+  FolderIcon,
+  PlusIcon,
+  RefreshIcon,
+  SearchIcon,
+  ServerIcon,
+  SparklesIcon,
+  TrashIcon,
+  ChevronDownIcon,
+  PlayIcon,
+  StopIcon,
+  PauseIcon,
+  CheckIcon,
+  CpuIcon,
+  WrenchIcon,
+  CopyIcon,
+} from '../components/ui/icons'
+import { Badge, Button, EmptyState, Field, ProgressBar, Spinner } from '../components/ui/primitives'
+
+/** 长得像权重、但不能单独当模型运行的附属文件：选中后只能「仅下载」。 */
+const SPECIAL_ROLES: FileRole[] = ['draft', 'adapter', 'imatrix']
+import { ConfirmDialog, Dialog } from '../components/ui/Dialog'
+
+type Tab = 'providers' | 'local' | 'download'
+
+/** 稳定的空引用：zustand v5 选择器必须返回稳定引用，否则 useSyncExternalStore 会无限重渲染。 */
+const EMPTY_MODELS: ModelRecord[] = []
+
+/** 上下文窗口预设档位：与后端自动档位保持一致，便于用户对照。 */
+const CTX_PRESETS = [4096, 8192, 16384, 32768, 65536] as const
+/** 每个模型上次手动选择的窗口（仅前端记忆；加载时随 SwitchTarget 传给后端）。 */
+const MODEL_CTX_KEY = 'foru.modelCtx.v1'
+
+function loadModelCtxMap(): Record<string, number> {
+  try {
+    const raw = localStorage.getItem(MODEL_CTX_KEY)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw) as Record<string, unknown>
+    const out: Record<string, number> = {}
+    for (const [key, value] of Object.entries(parsed)) {
+      if (typeof value === 'number' && value >= 512) out[key] = value
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
+
+function saveModelCtx(modelId: string, ctx: number | null) {
+  try {
+    const map = loadModelCtxMap()
+    if (ctx === null) delete map[modelId]
+    else map[modelId] = ctx
+    localStorage.setItem(MODEL_CTX_KEY, JSON.stringify(map))
+  } catch {
+    // 非浏览器环境或配额不足时忽略：只是记忆偏好，不影响加载。
+  }
+}
+
+function formatCtxLabel(ctx: number): string {
+  return ctx >= 1024 ? `${Math.round(ctx / 1024)}K` : String(ctx)
+}
+
+
+/** 新建自定义服务商的默认配置（小白友好：地址 + 协议 + 名称即可用）。 */
+function blankProvider(): ProviderConfig {
+  return {
+    id: '',
+    name: '',
+    preset: 'custom',
+    protocol: 'openai',
+    baseUrl: 'http://127.0.0.1:8000/v1',
+    apiKey: '',
+    modelsPath: '/models',
+    healthPath: '/models',
+    startCmd: '',
+    stopCmd: '',
+    builtin: false,
+    configured: true,
+    createdAt: Date.now(),
+  }
+}
+
+export function ModelsView() {
+  const local = useModelsStore((s) => s.local)
+  const catalog = useModelsStore((s) => s.catalog)
+  const recommendedId = useModelsStore((s) => s.recommendedId)
+  const usableGb = useModelsStore((s) => s.usableGb)
+  const activeId = useModelsStore((s) => s.activeId)
+  /** 当前引擎实际采用的窗口，用于在「使用中」模型卡片上显示。 */
+  const activeCtx = useModelsStore((s) => s.engine.activeCtx)
+  /** MLX 等运行时的对话上下文软上限（0 = 未设置）。 */
+  const activeCtxLimit = useModelsStore((s) => s.engine.ctxLimit)
+  const busyId = useModelsStore((s) => s.busyId)
+  const downloads = useModelsStore((s) => s.downloads)
+  const loading = useModelsStore((s) => s.loading)
+  const refreshLocal = useModelsStore((s) => s.refreshLocal)
+  const loadCatalog = useModelsStore((s) => s.loadCatalog)
+  const switchTo = useModelsStore((s) => s.switchTo)
+  const startDownload = useModelsStore((s) => s.startDownload)
+  const hfPreferMirror = useRuntimeStore((s) => s.config.hfPreferMirror)
+  const cancelDownload = useModelsStore((s) => s.cancelDownload)
+  const pauseDownload = useModelsStore((s) => s.pauseDownload)
+  const resumeDownload = useModelsStore((s) => s.resumeDownload)
+  const removeDownload = useModelsStore((s) => s.removeDownload)
+  const scan = useModelsStore((s) => s.scan)
+  const removeModel = useModelsStore((s) => s.removeModel)
+  const providers = useModelsStore((s) => s.providers)
+  const loadProviders = useModelsStore((s) => s.loadProviders)
+  const providerModelsById = useModelsStore((s) => s.providerModelsById)
+  const providerStatusById = useModelsStore((s) => s.providerStatusById)
+  const toast = useUiStore((s) => s.toast)
+
+  const [tab, setTab] = useState<Tab>('providers')
+  const [pendingDelete, setPendingDelete] = useState<ModelRecord | null>(null)
+  const [editorOpen, setEditorOpen] = useState(false)
+  const [editing, setEditing] = useState<ProviderConfig>(blankProvider())
+  const [expandedProviderId, setExpandedProviderId] = useState<string | null>(null)
+  const autoExpanded = useRef(false)
+  const [providerQuery, setProviderQuery] = useState('')
+  const [localModelQuery, setLocalModelQuery] = useState('')
+  const [importMenuOpen, setImportMenuOpen] = useState(false)
+  // 加载本机模型前的上下文设置弹窗。GGUF 设置真实窗口，MLX 设置软上限。
+  const [loadTarget, setLoadTarget] = useState<ModelRecord | null>(null)
+  const [ctxChoice, setCtxChoice] = useState('auto')
+  const [customCtx, setCustomCtx] = useState('8192')
+  /** 非 GGUF 模型由 config.json 决定的真实窗口；null = 读取中/读不到。 */
+  const [modelMaxCtx, setModelMaxCtx] = useState<number | null>(null)
+  const linkInputRef = useRef<HTMLInputElement | null>(null)
+  const linkCardRef = useRef<HTMLDivElement | null>(null)
+
+  /** 点「加载」：GGUF 设置真实窗口；MLX 等设置软上限；其它格式直接加载。 */
+  const openLoad = (model: ModelRecord) => {
+    const configurable = model.format === 'gguf'
+      || model.format === 'mlx'
+      || model.format === 'safetensors'
+    if (!configurable || !model.path) {
+      void switchTo(model, model.id === activeId)
+      return
+    }
+    const saved = loadModelCtxMap()[model.id]
+    if (saved === undefined) {
+      setCtxChoice('auto')
+      setCustomCtx('8192')
+    } else if (CTX_PRESETS.some((preset) => preset === saved)) {
+      setCtxChoice(String(saved))
+      setCustomCtx(String(saved))
+    } else {
+      setCtxChoice('custom')
+      setCustomCtx(String(saved))
+    }
+    setModelMaxCtx(null)
+    setLoadTarget(model)
+    // MLX / ONNX 的窗口由模型 config 决定：读出来展示，并限制软上限不超过它。
+    if (model.format !== 'gguf') {
+      const modelPath = model.path
+      void ipc.modelMaxContext(modelPath)
+        .then((value) => {
+          if (typeof value === 'number' && value > 0) setModelMaxCtx(value)
+        })
+        .catch(() => undefined)
+    }
+  }
+
+  const confirmLoad = () => {
+    if (!loadTarget) return
+    let ctx: number | null = null
+    if (ctxChoice !== 'auto') {
+      const parsed = Number(ctxChoice === 'custom' ? customCtx : ctxChoice)
+      // 自定义输入为空/非法时回退到 8192，避免误传 0 让后端走自动档。
+      ctx = Number.isFinite(parsed) && parsed > 0
+        ? Math.min(1_048_576, Math.max(512, Math.floor(parsed)))
+        : 8192
+    }
+    // 软上限不能超过模型真实窗口（模型自身的上限无法突破）。
+    if (ctx !== null && loadTarget.format !== 'gguf' && modelMaxCtx && ctx > modelMaxCtx) {
+      ctx = modelMaxCtx
+    }
+    saveModelCtx(loadTarget.id, ctx)
+    void switchTo(loadTarget, loadTarget.id === activeId, ctx)
+    setLoadTarget(null)
+  }
+
+  const visibleProviders = useMemo(() => providers.filter((provider) => (
+    provider.configured
+    || !provider.builtin
+    || providerStatusById[provider.id]?.installed
+    || providerStatusById[provider.id]?.running
+    || (providerModelsById[provider.id]?.length ?? 0) > 0
+  )), [providers, providerStatusById, providerModelsById])
+
+  const filteredProviders = useMemo(() => {
+    const query = providerQuery.trim().toLowerCase()
+    if (!query) return visibleProviders
+    return visibleProviders.filter((provider) => (
+      provider.name.toLowerCase().includes(query)
+      || provider.baseUrl.toLowerCase().includes(query)
+    ))
+  }, [visibleProviders, providerQuery])
+
+  useEffect(() => {
+    if (autoExpanded.current || visibleProviders.length === 0 || Object.keys(providerStatusById).length === 0) return
+    const active = visibleProviders.find((provider) => (
+      provider.id === activeId || activeId?.startsWith(`${provider.id}:`)
+    ))
+    const running = visibleProviders.find((provider) => providerStatusById[provider.id]?.running)
+    // 有模型的服务才值得展开；全都没连上时保持全部折叠，
+    // 否则会把一个空服务展开成大块留白（视觉基准截图确认的空旷根因）。
+    const withModels = visibleProviders.find((provider) => (providerModelsById[provider.id]?.length ?? 0) > 0)
+    const target = active ?? running ?? withModels
+    setExpandedProviderId(target ? target.id : null)
+    autoExpanded.current = true
+  }, [visibleProviders, activeId, providerStatusById, providerModelsById])
+
+  useEffect(() => {
+    // 进入模型库时同步磁盘 → 库 → 列表，兜底下载完成后 done 事件丢失导致的
+    // 新模型（尤其 MLX 多文件目录）不显示问题。
+    void useModelsStore.getState().syncAndRefreshLocal()
+    void loadCatalog()
+    void loadProviders()
+  }, [refreshLocal, loadCatalog, loadProviders])
+
+  // 是否有未结束的下载任务。作为轮询定时器的依赖：进入页面时通常没有任务，
+  // 若只靠挂载时的一次判断，之后点下载就再也不会启动轮询（定时器永远是 null）。
+  // 订阅 downloads 后，false→true 时这里重跑并启动定时器，任务全部结束再停。
+  const hasActiveDownload = useModelsStore((s) => Object.values(s.downloads)
+    .some((item) => item.status !== 'done' && item.status !== 'error' && item.status !== 'cancelled'))
+  useEffect(() => {
+    // Channel 的 Progress 事件可能在传输/重挂载中丢失，导致进度永远停在 0。
+    // 每秒轮询后端真实进度作为兜底（含 Started 事件丢失时重建任务条目）。
+    // 空闲时不启动定时器，避免白白发 IPC。
+    let timer: number | null = null
+    // 每次进入（含任务从无到有）先探一次：Started 事件丢失时靠它重建任务条目。
+    void useModelsStore.getState().pollDownloads()
+    if (hasActiveDownload) {
+      timer = window.setInterval(() => {
+        void useModelsStore.getState().pollDownloads()
+      }, 1000)
+    }
+    return () => {
+      if (timer !== null) window.clearInterval(timer)
+    }
+  }, [hasActiveDownload])
+
+  const online = useModelsStore((s) => s.online)
+  const onlineLoading = useModelsStore((s) => s.onlineLoading)
+  const onlineSource = useModelsStore((s) => s.onlineSource)
+  const onlineQuery = useModelsStore((s) => s.onlineQuery)
+  const onlineError = useModelsStore((s) => s.onlineError)
+  const searchOnline = useModelsStore((s) => s.searchOnline)
+  const setOnlineSource = useModelsStore((s) => s.setOnlineSource)
+  const [onlineInput, setOnlineInput] = useState('')
+
+  // 粘贴模型链接 → 解析 → 选择变体下载。已知平台（HF/hf-mirror/ModelScope）走目录 API，
+  // 其它平台粘贴文件直链（.gguf/.safetensors 等）也能解析下载。
+  const [linkInput, setLinkInput] = useState('')
+  const [resolved, setResolved] = useState<ResolvedModel | null>(null)
+  const [resolving, setResolving] = useState(false)
+  const [resolveError, setResolveError] = useState<string | null>(null)
+  const [selectedFiles, setSelectedFiles] = useState<string[]>([])
+  const [preparingResolved, setPreparingResolved] = useState(false)
+  /** 链接下载的语义：放入模型库（可运行） / 仅下载原始文件（不在本软件运行）。 */
+  const [linkMode, setLinkMode] = useState<'library' | 'files'>('library')
+
+  /** 从顶部「链接下载」入口进入：切到发现页并把焦点直接放到输入框。 */
+  const openLinkDownload = () => {
+    setTab('download')
+    window.requestAnimationFrame(() => {
+      linkCardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      linkInputRef.current?.focus()
+    })
+  }
+
+  const resolveLink = async () => {
+    const url = linkInput.trim()
+    if (!url) return
+    setResolving(true)
+    setResolveError(null)
+    setResolved(null)
+    setSelectedFiles([])
+    try {
+      const result = await ipc.catalogResolve(url)
+      setResolved(result)
+      // 不能加载的仓库默认进入「仅下载」语义，并预选全部原始文件；
+      // 用户仍可取消勾选，只拿自己需要的权重/配置。
+      if (!result.supported && result.files.length > 0) {
+        setLinkMode('files')
+        setSelectedFiles(result.files)
+      } else {
+        setLinkMode('library')
+        setSelectedFiles(result.file ? [result.file] : [])
+      }
+    } catch (error) {
+      setResolveError(errorMessage(error))
+    } finally {
+      setResolving(false)
+    }
+  }
+
+  const isBundleFormat = (format: string) => ['mlx', 'safetensors', 'onnx'].includes(format)
+  /** 与后端 scanner::is_mmproj_name 对齐：投影权重不能单独聊天，只能配套主模型。 */
+  const isProjectorFile = (name: string) => /\.gguf$/i.test(name) && /(mmproj|projector)/i.test(name)
+
+  const copyLink = (url: string | null | undefined, what: string) => {
+    const value = url?.trim()
+    if (!value) return
+    void navigator.clipboard.writeText(value)
+      .then(() => toast('success', `${what}已复制`))
+      .catch(() => toast('error', '复制失败，请手动复制链接'))
+  }
+
+  // 运行难度：按当前选中的变体取评估结果（bundle 的所有分片评估结果相同）。
+  const fitTone: Record<string, 'success' | 'accent' | 'warning' | 'danger' | 'neutral'> = {
+    easy: 'success',
+    comfortable: 'accent',
+    tight: 'warning',
+    impossible: 'danger',
+    unknown: 'neutral',
+  }
+  const selectedSet = new Set(selectedFiles)
+  const toggleFile = (file: string) => {
+    setSelectedFiles((current) => current.includes(file)
+      ? current.filter((item) => item !== file)
+      : [...current, file])
+  }
+  const selectedFitIndex = resolved ? Math.max(0, resolved.files.findIndex((file) => selectedSet.has(file))) : 0
+  const activeFit = resolved?.fitness?.[selectedFitIndex]
+  const mainFiles = resolved?.files.filter((file) => !isProjectorFile(file)) ?? []
+  const projectorFiles = resolved?.files.filter(isProjectorFile) ?? []
+  const selectedMainFiles = mainFiles.filter((file) => selectedSet.has(file))
+  const selectedProjectorFiles = projectorFiles.filter((file) => selectedSet.has(file))
+  /** 后端给出的逐文件用途说明；解析结果里没有时退化为「主模型 / 投影」两分法。 */
+  const fileDetails = resolved?.fileDetails ?? []
+  const detailByPath = new Map(fileDetails.map((detail) => [detail.path, detail]))
+  const roleOf = (file: string): FileRole =>
+    detailByPath.get(file)?.role ?? (isProjectorFile(file) ? 'projector' : 'main')
+  /** MTP / LoRA / imatrix：不能作为模型运行，选中后只会「仅下载」。 */
+  const isSpecialFile = (file: string) => SPECIAL_ROLES.includes(roleOf(file))
+  /** 后端已把它们从可选模型里摘掉，这里单独成组，让用户能看见并按需下载。 */
+  const specialFiles = fileDetails.filter(
+    (detail) => SPECIAL_ROLES.includes(detail.role) && !resolved?.files.includes(detail.path),
+  )
+
+  const fileSize = (file: string) => {
+    const index = resolved?.files.indexOf(file) ?? -1
+    if (index >= 0) return resolved?.fileSizes?.[index] ?? null
+    return detailByPath.get(file)?.sizeBytes ?? null
+  }
+  const selectedBytes = selectedFiles.reduce((sum, file) => sum + (fileSize(file) ?? 0), 0)
+  const projectorBytes = projectorFiles.reduce((sum, file) => sum + (fileSize(file) ?? 0), 0)
+
+  /**
+   * 解析结果里的单个文件行：一排一个，不再把所有变体挤成横排胶囊。
+   * 同一模型的不同量化文件名前缀完全相同，旧版从中间省略后看不出差别；
+   * 这里把量化（Q4_K_M / BF16 等）提为主标题、完整文件名作副标题，并显式显示适配度文字。
+   */
+  const variantRow = (
+    file: string,
+    opts: {
+      selected: boolean
+      fit?: FitAssessment | null
+      downloaded?: boolean
+      projector?: boolean
+      readOnly?: boolean
+      /** 角色的用途说明（如 MTP 为什么不能单独运行），显示在文件名下方。 */
+      note?: string
+      /** 后端给出的推荐文件：在行内显示「推荐」标记。 */
+      recommended?: boolean
+    },
+  ) => {
+    const quant = quantLabel(file)
+    const name = basenameOf(file)
+    const size = fileSize(file)
+    const title = quant ?? name
+    const subtitle = quant ? name : null
+    const { selected, fit, downloaded: isDownloaded, projector, readOnly, note, recommended } = opts
+    const classes = [
+      'link-resolve__row',
+      selected ? 'link-resolve__row--active' : '',
+      projector ? 'link-resolve__row--projector' : '',
+      readOnly ? 'link-resolve__row--static' : '',
+    ].filter(Boolean).join(' ')
+    const content = (
+      <>
+        <span className="link-resolve__row__check" aria-hidden="true">
+          {selected && !readOnly ? <CheckIcon size={12} /> : null}
+        </span>
+        <span className="link-resolve__row__text">
+          <span className="link-resolve__row__title">{title}</span>
+          {subtitle ? <span className="link-resolve__row__subtitle">{subtitle}</span> : null}
+          {note ? <span className="link-resolve__row__note">{note}</span> : null}
+        </span>
+        <span className="link-resolve__row__meta">
+          {recommended ? <Badge tone="success">推荐</Badge> : null}
+          {fit ? (
+            <span
+              className={`link-resolve__row__fit link-resolve__row__fit--${fit.level}`}
+              title={fit.detail}
+            >
+              <span className={`link-resolve__fit-dot link-resolve__fit-dot--${fit.level}`} />
+              {fit.label}
+            </span>
+          ) : null}
+          {isDownloaded ? (
+            <Badge tone="success">已下载</Badge>
+          ) : size != null ? (
+            <span className="link-resolve__row__size">{formatBytes(size)}</span>
+          ) : null}
+        </span>
+      </>
+    )
+    if (readOnly) return <div key={file} className={classes}>{content}</div>
+    return (
+      <button
+        key={file}
+        type="button"
+        aria-pressed={selected}
+        title={`${file}${size != null ? ` · ${formatBytes(size)}` : ''}`}
+        className={classes}
+        onClick={() => toggleFile(file)}
+      >
+        {content}
+      </button>
+    )
+  }
+
+  /** 把一个仓库的多个文件按顺序加入下载队列；已下载/在队列里的跳过。 */
+  const startRepoFiles = async (
+    repo: string,
+    source: string,
+    files: string[],
+    preferMirror: boolean,
+    downloadOnly: boolean,
+    originUrl?: string | null,
+  ) => {
+    for (const file of files) {
+      if (!downloadOnly && (downloaded(file) || activeDownloadFor(file))) continue
+      if (source === 'hf') {
+        await startDownload({ repo, file, preferMirror, downloadOnly, originUrl })
+      } else {
+        const encodedRepo = repo.split('/').map(encodeURIComponent).join('/')
+        await startDownload({
+          url: `https://www.modelscope.cn/models/${encodedRepo}/resolve/master/${file}`,
+          fileName: file,
+          downloadOnly,
+          originUrl,
+        })
+      }
+    }
+  }
+
+  const bundleNameFor = (file: string) => (file.split('/').pop() ?? file).replace(/\.gguf$/i, '')
+  /**
+   * 多文件合并下载的目录名：只有一个主模型时用它的文件名（与视觉模型包一致），
+   * 多个主模型时用仓库名，避免把两个量化塞进以其中一个命名的目录里。
+   */
+  const bundleDirName = (files: string[]) => {
+    const mains = files.filter((file) => !isProjectorFile(file) && !isSpecialFile(file))
+    if (mains.length === 1) return bundleNameFor(mains[0])
+    return resolved?.repo.split('/').filter(Boolean).pop() ?? bundleNameFor(files[0])
+  }
+  /** 主模型 + 投影必须是一个下载任务、一个模型目录；不能再拆成两张卡片。 */
+  const startVisionBundles = async (
+    repo: string,
+    source: string,
+    revision: string | undefined,
+    mains: string[],
+    projectors: string[],
+    preferMirror: boolean,
+    downloadOnly: boolean,
+    expectedSha256ByFile?: Record<string, string>,
+    originUrl?: string | null,
+  ) => {
+    const uniqueProjectors = [...new Set(projectors)]
+    if (uniqueProjectors.length === 0) return 0
+    let started = 0
+    if (source !== 'hf' && source !== 'modelscope') {
+      // 直链没有仓库相对路径，无法安全拼出投影文件地址；调用方不会走到这里。
+      return 0
+    }
+    for (const main of mains) {
+      const files = [main, ...uniqueProjectors.filter((file) => file !== main)]
+      await startDownload({
+        repo,
+        files,
+        bundleName: bundleNameFor(main),
+        source,
+        revision,
+        preferMirror,
+        downloadOnly,
+        expectedSha256ByFile,
+        originUrl,
+      })
+      started += 1
+    }
+    return started
+  }
+
+  const downloadResolved = async (withVision = false, forceDownloadOnly = false) => {
+    if (!resolved || preparingResolved) return
+    const downloadOnly = forceDownloadOnly || linkMode === 'files' || !resolved.supported
+    if (!resolved.supported && resolved.files.length === 0) {
+      toast('error', resolved.reason)
+      return
+    }
+    if (selectedFiles.length === 0) {
+      toast('error', '请先勾选要下载的文件')
+      return
+    }
+    const bundleFormat = isBundleFormat(resolved.format)
+    const isBundle = bundleFormat && !downloadOnly
+    setPreparingResolved(true)
+    try {
+      // 多文件目录 + 仅下载：仍按 bundle 整目录落地到独立子目录，
+      // 避免不同子目录里的同名配置/分片互相覆盖。
+      if (downloadOnly && bundleFormat) {
+        // 尊重用户对文件的勾选：只下载选中的文件，不擅自把取消勾选的分片也下下来。
+        await startDownload({
+          repo: resolved.repo,
+          files: selectedFiles,
+          source: resolved.source,
+          revision: resolved.revision,
+          preferMirror: resolved.source === 'hf' && (resolved.preferMirror || hfPreferMirror),
+          downloadOnly: true,
+          originUrl: resolved.originUrl,
+        })
+        toast('info', `已开始仅下载所选 ${selectedFiles.length} 个文件，不会加入模型库`)
+        return
+      }
+      // 通用直链（未知平台）：直接把 URL 交给下载器，不依赖 repo/tree API。
+      if (resolved.source === 'direct' && resolved.directUrl) {
+        await startDownload({
+          url: resolved.directUrl,
+          fileName: selectedFiles[0] ?? resolved.file ?? undefined,
+          downloadOnly,
+          originUrl: resolved.originUrl,
+        })
+      } else if (isBundle) {
+        await startDownload({
+          repo: resolved.repo,
+          files: resolved.files,
+          source: resolved.source,
+          revision: resolved.revision,
+          preferMirror: resolved.source === 'hf' && (resolved.preferMirror || hfPreferMirror),
+          downloadOnly,
+          originUrl: resolved.originUrl,
+        })
+      } else {
+        const preferMirror = resolved.source === 'hf' && (resolved.preferMirror || hfPreferMirror)
+        // MTP / LoRA / imatrix 不能单独作为模型运行，但可以跟主模型放在同一个目录里。
+        const specialSelected = selectedFiles.filter(isSpecialFile)
+        const modelFiles = selectedFiles.filter((file) => !isSpecialFile(file))
+        const pending = downloadOnly
+          ? modelFiles
+          : modelFiles.filter((file) => !downloaded(file) && !activeDownloadFor(file))
+        if (pending.length === 0 && specialSelected.length === 0) {
+          toast('info', '所选文件已在本地或队列中，重新加载模型即可生效')
+          return
+        }
+        // 没有任何可运行的主模型时，附属文件只能「仅下载」到独立目录。
+        const filesOnly = downloadOnly || pending.length === 0
+        const all = [...pending, ...specialSelected]
+        const repoSource = resolved.source === 'hf' || resolved.source === 'modelscope'
+        if (repoSource && all.length > 1) {
+          // 勾选多个文件 = 一个模型目录：主模型 / 视觉投影 / MTP 一起下载、一起扫描，
+          // 不再各自平铺到 models 根目录变成几条互不相干的记录。
+          await startDownload({
+            repo: resolved.repo,
+            files: all,
+            bundleName: bundleDirName(all),
+            source: resolved.source,
+            revision: resolved.revision,
+            preferMirror,
+            downloadOnly: filesOnly,
+            originUrl: resolved.originUrl,
+          })
+          toast('info', filesOnly
+            ? `已开始仅下载 ${all.length} 个文件到同一个目录，不加入模型库 · 进度见下载任务`
+            : `已开始下载 ${all.length} 个文件到同一个模型目录（含${all.some(isProjectorFile) ? '视觉投影' : '附属权重'}），进度见下载任务`)
+          return
+        }
+        if (withVision && selectedMainFiles.length > 0 && selectedProjectorFiles.length > 0) {
+          // 一个主模型 = 一个 bundle 任务；投影作为附属文件进入同一子目录，
+          // 不再出现「主模型卡片 + mmproj 卡片」或两个独立下载项。
+          // 只用用户勾选的投影，不把取消勾选的文件也下载下来。
+          const started = await startVisionBundles(
+            resolved.repo,
+            resolved.source,
+            resolved.revision,
+            selectedMainFiles,
+            selectedProjectorFiles,
+            preferMirror,
+            downloadOnly,
+            undefined,
+            resolved.originUrl,
+          )
+          if (started === 0 && specialSelected.length === 0) {
+            toast('info', '所选主模型已在本地或队列中，重新加载模型即可生效')
+            return
+          }
+          if (specialSelected.length > 0) {
+            await startRepoFiles(resolved.repo, resolved.source, specialSelected, preferMirror, true, resolved.originUrl)
+          }
+          toast('info', downloadOnly
+            ? `已开始仅下载 ${started} 组模型文件（含视觉投影），不加入模型库 · 进度见下载任务`
+            : `已开始下载 ${started} 组模型文件（主模型 + 视觉投影在同一目录），完成后重新加载模型即可传图`)
+          return
+        }
+        if (pending.length > 0) {
+          await startRepoFiles(resolved.repo, resolved.source, pending, preferMirror, downloadOnly, resolved.originUrl)
+        }
+        if (specialSelected.length > 0) {
+          await startRepoFiles(resolved.repo, resolved.source, specialSelected, preferMirror, true, resolved.originUrl)
+        }
+        const hasProjector = pending.some(isProjectorFile)
+        toast('info', downloadOnly
+          ? `已开始仅下载 ${pending.length + specialSelected.length} 个文件，不加入模型库 · 进度见下载任务`
+          : hasProjector
+            ? `已开始下载 ${pending.length} 个文件（含视觉投影），完成后重新加载模型即可传图`
+            : specialSelected.length > 0
+              ? `已开始下载 ${pending.length} 个模型文件；另有 ${specialSelected.length} 个附属文件仅下载到本地 · 进度见下载任务`
+              : `已开始下载 ${pending.length} 个文件，进度见下载任务`)
+        return
+      }
+      toast('info', downloadOnly
+        ? '已开始仅下载，不会加入模型库 · 进度见下载任务'
+        : isBundle ? '已开始下载完整模型目录，进度见下载任务' : '已开始下载，进度见下载任务')
+    } catch (error) {
+      toast('error', `启动下载失败：${errorMessage(error)}`)
+    } finally {
+      setPreparingResolved(false)
+    }
+  }
+
+  const downloadList = Object.values(downloads)
+  const activeDownloadFiles = new Set(
+    downloadList.filter((d) => d.status === 'downloading' || d.status === 'paused' || d.status === 'verifying' || d.status === 'starting').map((d) => d.fileName),
+  )
+  // 「已下载」判定：预建文件名索引（O(n) 一次），避免每张卡片线性扫描本地模型
+  // 造成 O(卡片数²)。命中规则与 isDownloadedFileName 一致（精确名 / 路径末段）。
+  const downloadedNameSet = useMemo(() => {
+    const set = new Set<string>()
+    for (const m of local) {
+      const name = (m.name ?? '').toLowerCase()
+      if (name) {
+        set.add(name)
+        // 完整仓库名 org/repo 的末段也要加入：bundle 落地后 name 是完整 repo，
+        // 而「下载完整模型目录」按钮用 repo 末段判断，不加会误显示可重复下载。
+        const repoTail = name.split('/').filter(Boolean).pop()
+        if (repoTail) set.add(repoTail)
+      }
+      const path = (m.path ?? '').toLowerCase()
+      if (path) {
+        set.add(path)
+        const tail = path.split('/').pop()
+        if (tail) set.add(tail)
+      }
+    }
+    for (const d of Object.values(downloads)) {
+      // 仅下载的文件落在独立目录，不应把模型库里的同名文件误标成「已下载」。
+      if (d.status === 'done' && d.fileName && !d.req.downloadOnly) set.add(d.fileName.toLowerCase())
+    }
+    return set
+  }, [local, downloads])
+  const downloaded = (fileName: string | null | undefined) => {
+    if (!fileName) return false
+    const base = fileName.split('/').pop()?.toLowerCase()
+    if (!base) return false
+    return downloadedNameSet.has(base) || downloadedNameSet.has(fileName.toLowerCase())
+  }
+  // 主模型已下载时可以只补下投影文件；否则必须先选一个主模型。
+  const hasDownloadedMain = mainFiles.some((file) => downloaded(file))
+  const canDownloadSelected = selectedFiles.length > 0
+    && (linkMode === 'files' || !resolved?.supported || isBundleFormat(resolved?.format ?? '')
+      || selectedMainFiles.length > 0 || (hasDownloadedMain && selectedProjectorFiles.length > 0))
+  const activeDownloadFor = (fileName: string | null | undefined) => {
+    if (!fileName) return undefined
+    // 后端事件里的 fileName 是去掉路径段的安全文件名，仓库里的 file 可能带子目录。
+    const base = fileName.split('/').pop()
+    return downloadList.find((item) => (
+      (item.fileName === fileName || item.fileName === base)
+      && !['done', 'error', 'cancelled'].includes(item.status)
+    ))
+  }
+  /** bundle 任务的任务名是主模型文件名去掉扩展名，需要单独识别，防止重复下载。 */
+  const activeBundleFor = (mainFile: string) => {
+    const name = bundleNameFor(mainFile)
+    return downloadList.find((item) => (
+      item.fileName === name && !['done', 'error', 'cancelled'].includes(item.status)
+    ))
+  }
+  const retryDownload = (item: DownloadItem) => {
+    // 轮询重建的任务拿不到原始请求（req 里 url 只是文件名），重试必然失败。
+    if (item.reqReliable === false && !item.recovered) {
+      toast('error', '该任务的原始下载信息已丢失，请重新解析链接后再下载')
+      return
+    }
+    // 已完成任务的目标文件还在磁盘上，必须显式授权覆盖，否则后端会直接报错。
+    void startDownload(item.status === 'done'
+      ? { ...item.req, overwriteExisting: true }
+      : item.req)
+  }
+
+  const recommended = catalog.find((model) => model.id === recommendedId)
+  const filteredLocal = local.filter((model) => model.name.toLowerCase().includes(localModelQuery.trim().toLowerCase()))
+
+  const importGguf = async () => {
+    try {
+      const selected = await open({ multiple: false, directory: false, filters: [{ name: 'GGUF 模型', extensions: ['gguf'] }] })
+      if (typeof selected !== 'string') return
+      const record = await ipc.importModel(selected)
+      toast('success', `已导入 ${record.name}`)
+      await refreshLocal()
+    } catch (error) {
+      toast('error', `导入失败：${errorMessage(error)}`)
+    }
+  }
+
+  const importMlx = async () => {
+    try {
+      const selected = await open({ multiple: false, directory: true })
+      if (typeof selected !== 'string') return
+      const record = await ipc.importModel(selected)
+      toast('success', `已导入 ${record.name}`)
+      await refreshLocal()
+    } catch (error) {
+      toast('error', `导入失败：${errorMessage(error)}`)
+    }
+  }
+
+  const downloadCatalog = (model: CatalogModel) => {
+    void (async () => {
+      try {
+        const files = await ipc.catalogGgufFiles(model.repo, 'hf')
+        const projector = files.find(isProjectorFile)
+        if (projector && !activeBundleFor(model.file)) {
+          // 精选目录的视觉投影与主模型合成一个 bundle：同一子目录、单一任务，
+          // sha256 仍只校验主模型，避免把投影文件的哈希错配到主权重上。
+          await startVisionBundles(
+            model.repo,
+            'hf',
+            undefined,
+            [model.file],
+            [projector],
+            hfPreferMirror,
+            false,
+            model.expectedSha256 ? { [model.file]: model.expectedSha256 } : undefined,
+            canonicalRepoUrl(model.repo, 'hf'),
+          )
+          toast('info', '已开始下载主模型 + 视觉投影（同一模型目录），完成后重新加载即可传图')
+          return
+        }
+      } catch {
+        // 仓库列表读取失败时退回主模型单文件下载，不阻断用户。
+      }
+      await startDownload({
+        repo: model.repo,
+        file: model.file,
+        expectedSha256: model.expectedSha256,
+        preferMirror: hfPreferMirror,
+        originUrl: canonicalRepoUrl(model.repo, 'hf'),
+      })
+    })()
+  }
+
+  // 在线搜索卡片只有一个下载按钮：先读仓库文件列表，把配套视觉投影合成一个
+  // 模型包下载，避免用户下载后才发现发图失败，也避免根目录出现两个 GGUF。
+  const downloadOnline = (model: import('../lib/types').OnlineModel) => {
+    void (async () => {
+      try {
+        const files = await ipc.catalogGgufFiles(model.repo, model.source)
+        const projector = files.find(isProjectorFile)
+        const main = model.file && !isProjectorFile(model.file)
+          ? model.file
+          : files.find((file) => !isProjectorFile(file)) ?? files[0]
+        if (!main) {
+          toast('error', '未找到该仓库的 GGUF 文件，请到模型页面确认')
+          return
+        }
+        if (projector && !activeBundleFor(main)) {
+          await startVisionBundles(
+            model.repo,
+            model.source,
+            undefined,
+            [main],
+            [projector],
+            model.source === 'hf' && hfPreferMirror,
+            false,
+            undefined,
+            canonicalRepoUrl(model.repo, model.source),
+          )
+          toast('info', '已开始下载主模型 + 视觉投影（同一模型目录），完成后重新加载即可传图')
+          return
+        }
+        if (!downloaded(main) && !activeDownloadFor(main)) {
+          await startRepoFiles(model.repo, model.source, [main], model.source === 'hf' && hfPreferMirror, false, canonicalRepoUrl(model.repo, model.source))
+        }
+        toast('info', '已开始下载，进度见顶部下载队列')
+      } catch (error) {
+        const file = model.file
+        if (!file) {
+          toast('error', `读取仓库文件失败：${errorMessage(error)}`)
+          return
+        }
+        await startRepoFiles(model.repo, model.source, [file], model.source === 'hf' && hfPreferMirror, false, canonicalRepoUrl(model.repo, model.source))
+        toast('info', '已开始下载，进度见顶部下载队列')
+      }
+    })()
+  }
+
+  const openEditor = (config?: ProviderConfig) => {
+    setEditing(config ? { ...config } : blankProvider())
+    setEditorOpen(true)
+  }
+
+  return (
+    <div className="view">
+      <div className="view__inner view__inner--wide">
+        <div className="view__header models-view__header">
+          <div>
+            <div className="view__title">模型库</div>
+            <div className="view__desc">连接正在使用的服务，或把新模型下载、导入到本机。</div>
+          </div>
+          <div className="models-add">
+            <Button variant="primary" onClick={() => openEditor()}>
+              <PlusIcon size={14} />
+              添加服务
+            </Button>
+            <Button variant="outline" title="粘贴 HF / ModelScope 链接，借内置解析与并行加速下载文件（可选择不加入模型库）" onClick={openLinkDownload}>
+              <DownloadIcon size={14} />
+              链接下载
+            </Button>
+            <Button variant="outline" aria-label="导入" aria-expanded={importMenuOpen} onClick={() => setImportMenuOpen((open) => !open)}>
+              导入
+              <ChevronDownIcon size={12} />
+            </Button>
+            {importMenuOpen ? (
+              <>
+                <button type="button" className="menu-dismiss" aria-label="关闭导入菜单" onClick={() => setImportMenuOpen(false)} />
+                <div className="import-menu">
+                  <button type="button" onClick={() => { setImportMenuOpen(false); void importGguf() }}>
+                    <BoxIcon size={15} />
+                    <span><strong>GGUF 文件</strong><small>选择单个 .gguf 模型</small></span>
+                  </button>
+                  <button type="button" onClick={() => { setImportMenuOpen(false); void importMlx() }}>
+                    <FolderIcon size={15} />
+                    <span><strong>MLX 目录</strong><small>选择完整模型文件夹</small></span>
+                  </button>
+                </div>
+              </>
+            ) : null}
+          </div>
+        </div>
+
+        <div className="models-nav" role="tablist" aria-label="模型来源">
+          <button type="button" role="tab" aria-selected={tab === 'providers'} className={`models-nav__tab${tab === 'providers' ? ' models-nav__tab--active' : ''}`} onClick={() => setTab('providers')}>
+            <ServerIcon size={15} />
+            <span>服务模型</span>
+            {visibleProviders.length > 0 ? <small>{visibleProviders.length}</small> : null}
+          </button>
+          <button type="button" role="tab" aria-selected={tab === 'local'} className={`models-nav__tab${tab === 'local' ? ' models-nav__tab--active' : ''}`} onClick={() => setTab('local')}>
+            <BoxIcon size={15} />
+            <span>本地文件</span>
+            {local.length > 0 ? <small>{local.length}</small> : null}
+          </button>
+          <button type="button" role="tab" aria-selected={tab === 'download'} className={`models-nav__tab${tab === 'download' ? ' models-nav__tab--active' : ''}`} onClick={() => setTab('download')}>
+            <DownloadIcon size={15} />
+            <span>发现 / 下载</span>
+            {downloadList.some((d) => d.status === 'downloading' || d.status === 'paused' || d.status === 'starting' || d.status === 'verifying')
+              ? <small>{downloadList.filter((d) => d.status === 'downloading' || d.status === 'paused' || d.status === 'starting' || d.status === 'verifying').length}</small>
+              : null}
+          </button>
+        </div>
+
+        {tab === 'download' && downloadList.length > 0 ? (
+          <div className="view__section">
+            <div className="view__section-title">
+              <span>下载任务</span>
+              {downloadList.some((d) => d.status === 'done' || d.status === 'error' || d.status === 'cancelled') ? (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="download-clear"
+                  onClick={() => {
+                    downloadList
+                      .filter((d) => d.status === 'done' || d.status === 'error' || d.status === 'cancelled')
+                      .forEach((d) => void removeDownload(d.taskId))
+                  }}
+                >
+                  <TrashIcon size={12} />清空已结束
+                </Button>
+              ) : null}
+            </div>
+            <div className="choice-list">
+              {downloadList.map((item) => {
+                const running = item.status === 'downloading' || item.status === 'starting' || item.status === 'verifying'
+                const stoppable = running || item.status === 'paused'
+                // 校验中不能暂停（哈希要重算），只给取消。
+                const pausable = item.status === 'downloading' || item.status === 'starting'
+                const retryable = item.status === 'cancelled' || item.status === 'error' || item.status === 'done'
+                return (
+                  <div key={item.taskId} className={`download-row${item.status === 'paused' ? ' download-row--paused' : ''}`}>
+                    <div className="download-row__head">
+                      <span className="truncate" title={item.req.repo || item.fileName}>
+                        {item.req.repo || item.fileName}
+                      </span>
+                      {item.req.downloadOnly ? <Badge tone="neutral">仅下载</Badge> : null}
+                      {item.status === 'done' ? <Badge tone="success">已下载</Badge>
+                        : item.status === 'error' ? <Badge tone="danger">失败</Badge>
+                        : item.status === 'cancelled' ? <Badge tone="warning">已取消</Badge>
+                        : item.status === 'paused' ? <Badge tone="warning">已暂停</Badge>
+                        : item.status === 'verifying' ? <Badge tone="accent">校验中</Badge>
+                        : <Badge tone="accent">{item.percent.toFixed(0)}%</Badge>}
+                    </div>
+                    <ProgressBar
+                      value={item.percent}
+                      tone={item.status === 'error' ? 'danger' : item.status === 'done' ? 'success' : item.status === 'paused' ? 'warning' : 'accent'}
+                    />
+                    <div className="download-row__head">
+                      <div className="download-row__meta">
+                        {item.req.repo ? <span title={item.fileName}>{item.fileName}</span> : null}
+                        <span>{formatBytes(item.received)}{item.total ? ` / ${formatBytes(item.total)}` : ''}</span>
+                        {item.status === 'downloading' ? (
+                          <><span>{speedText(item.speedBps)}</span><span>剩余 {etaText(item.etaSecs)}</span></>
+                        ) : null}
+                        {item.message ? <span>{item.message}</span> : null}
+                      </div>
+                      <div className="download-row__actions">
+                        {pausable ? (
+                          <Button size="sm" variant="ghost" onClick={() => void pauseDownload(item.taskId)}>
+                            <PauseIcon size={12} />暂停
+                          </Button>
+                        ) : null}
+                        {item.status === 'paused' ? (
+                          <Button size="sm" variant="outline" onClick={() => void resumeDownload(item.taskId)}>
+                            <PlayIcon size={12} />继续
+                          </Button>
+                        ) : null}
+                        {stoppable ? (
+                          <Button size="sm" variant="ghost" onClick={() => void cancelDownload(item.taskId)}>取消</Button>
+                        ) : null}
+                        {downloadOriginUrl(item.req) ? (
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            title={`复制来源链接：${downloadOriginUrl(item.req)}`}
+                            onClick={() => copyLink(downloadOriginUrl(item.req), '来源链接')}
+                          >
+                            <CopyIcon size={12} />复制链接
+                          </Button>
+                        ) : null}
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          title="打开该任务的下载文件夹"
+                          onClick={() => void ipc.openDownloadDir(item.fileName, item.req.downloadOnly).catch((e) => {
+                            toast('error', `打开文件夹失败：${errorMessage(e)}`)
+                          })}
+                        >
+                          <FolderIcon size={12} />文件夹
+                        </Button>
+                        {retryable ? (
+                          <Button size="sm" variant="ghost" onClick={() => retryDownload(item)}>
+                            <RefreshIcon size={12} />{item.status === 'done' ? '重新下载' : '继续下载'}
+                          </Button>
+                        ) : null}
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          title="删除该任务，并清理它留下的未完成文件"
+                          onClick={() => void removeDownload(item.taskId)}
+                        >
+                          <TrashIcon size={12} />
+                        </Button>
+                      </div>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          </div>
+        ) : null}
+
+        {tab === 'providers' ? (
+          <section className="models-section" aria-labelledby="provider-section-title">
+            <div className="models-section__head">
+              <div>
+                <h2 id="provider-section-title">我的服务</h2>
+                <p>只显示已添加、已安装或正在运行的服务。</p>
+              </div>
+              <div className="models-section__tools">
+                <label className="search-field models-search">
+                  <SearchIcon size={13} />
+                  <input value={providerQuery} onChange={(event) => setProviderQuery(event.target.value)} placeholder="查找服务" aria-label="查找服务" />
+                </label>
+                <Button size="sm" variant="ghost" onClick={() => openEditor()}><PlusIcon size={13} />添加</Button>
+              </div>
+            </div>
+
+            {filteredProviders.length === 0 ? (
+              <EmptyState
+                icon={<ServerIcon size={20} />}
+                title={providerQuery ? '没有匹配的服务' : '从一个服务开始'}
+                description={providerQuery ? '换个名称或地址再试试。' : '添加 Ollama、LM Studio 或任意兼容接口，即可读取服务中已部署的模型。未使用的预设不会显示在这里。'}
+                action={providerQuery ? <Button variant="outline" onClick={() => setProviderQuery('')}>清除搜索</Button> : <Button variant="primary" onClick={() => openEditor()}><PlusIcon size={14} />添加服务</Button>}
+              />
+            ) : (
+              <div className="provider-list">
+                {filteredProviders.map((provider) => (
+                  <ProviderCard
+                    key={provider.id}
+                    config={provider}
+                    expanded={expandedProviderId === provider.id}
+                    onToggle={() => setExpandedProviderId((current) => current === provider.id ? null : provider.id)}
+                    onEdit={() => openEditor(provider)}
+                  />
+                ))}
+              </div>
+            )}
+
+            {/* 没有任何服务在运行时，页面下半部会完全空着。此时给出可执行的三条下一步，
+                而不是让用户面对空白（对标成熟产品的空态引导）。 */}
+            {!providerQuery && filteredProviders.length > 0 && !visibleProviders.some((provider) => providerStatusById[provider.id]?.running) ? (
+              <section className="models-guide" aria-labelledby="models-guide-title">
+                <h3 id="models-guide-title">还没有服务在运行</h3>
+                <p>连接一个服务后即可读取并加载其中的模型。三种方式任选其一：</p>
+                <div className="models-guide__grid">
+                  <button type="button" className="models-guide__card" onClick={() => openEditor()}>
+                    <span className="models-guide__icon"><PlusIcon size={16} /></span>
+                    <strong>添加服务</strong>
+                    <small>接入 Ollama、LM Studio 或任意 OpenAI 兼容接口。</small>
+                  </button>
+                  <button type="button" className="models-guide__card" onClick={() => setTab('local')}>
+                    <span className="models-guide__icon"><FolderIcon size={16} /></span>
+                    <strong>导入本机模型</strong>
+                    <small>已有 GGUF / MLX 文件？扫描或导入即可直接加载。</small>
+                  </button>
+                  <button type="button" className="models-guide__card" onClick={() => setTab('download')}>
+                    <span className="models-guide__icon"><DownloadIcon size={16} /></span>
+                    <strong>浏览并下载模型</strong>
+                    <small>从模型仓库直接下载到本机，无需先连接服务。</small>
+                  </button>
+                </div>
+              </section>
+            ) : null}
+          </section>
+        ) : null}
+
+        {tab === 'local' ? (
+          <section className="models-section" aria-labelledby="local-section-title">
+            <div className="models-section__head">
+              <div>
+                <h2 id="local-section-title">本机模型</h2>
+                <p>{local.length > 0 ? `${local.length} 个模型可用 · 可用内存约 ${usableGb.toFixed(1)} GB` : '扫描模型目录，或直接导入已有文件。'}</p>
+              </div>
+              <div className="models-section__tools">
+                {local.length > 0 ? (
+                  <label className="search-field models-search">
+                    <SearchIcon size={13} />
+                    <input value={localModelQuery} onChange={(event) => setLocalModelQuery(event.target.value)} placeholder="筛选模型" aria-label="筛选本地模型" />
+                  </label>
+                ) : null}
+                <Button size="sm" variant="ghost" onClick={() => void scan()} loading={loading}><RefreshIcon size={13} />扫描</Button>
+              </div>
+            </div>
+            {local.length === 0 ? (
+              <EmptyState
+                icon={<BoxIcon size={20} />}
+                title="还没有本地模型文件"
+                description="扫描会查找常见模型目录；你也可以直接导入 GGUF 文件或 MLX 文件夹。"
+                action={<Button variant="primary" onClick={() => void scan()} loading={loading}><RefreshIcon size={14} />扫描本地</Button>}
+              />
+            ) : filteredLocal.length === 0 ? (
+              <EmptyState icon={<SearchIcon size={20} />} title="没有匹配的模型" description="换个关键词再试试。" action={<Button variant="outline" onClick={() => setLocalModelQuery('')}>清除筛选</Button>} />
+            ) : (
+              <div className="model-grid">
+                {filteredLocal.map((model) => (
+                  <div key={model.id} className={`model-card-item${model.id === activeId ? ' model-card-item--active' : ''}`}>
+                    <div className="model-card-item__head">
+                      <div className="model-card-item__name" title={model.name}>{model.name}</div>
+                      {model.id === activeId ? <Badge tone="success">使用中</Badge> : null}
+                    </div>
+                    <div className="model-card-item__meta">
+                      <Badge>{model.format.toUpperCase()}</Badge>
+                      {model.quant ? <Badge>{model.quant}</Badge> : null}
+                      {model.paramsB ? <Badge>{model.paramsB}B</Badge> : null}
+                      {model.hasProjector ? <Badge tone="accent">含视觉投影</Badge> : null}
+                      {model.id === activeId && activeCtx ? (
+                        <Badge tone="accent">上下文 {formatCtxLabel(activeCtx)}</Badge>
+                      ) : null}
+                      {model.id === activeId && activeCtxLimit ? (
+                        <Badge tone="accent">上限 {formatCtxLabel(activeCtxLimit)}</Badge>
+                      ) : null}
+                      <Badge>{formatBytes(model.sizeBytes)}</Badge>
+                    </div>
+                    <div className="model-card-item__path" title={model.path ?? ''}>{model.path ?? '—'}</div>
+                    <div className="model-card-item__actions">
+                      <Button
+                        size="sm"
+                        variant={model.id === activeId ? 'subtle' : 'primary'}
+                        loading={busyId === model.id}
+                        /* 加载中禁用一切模型按钮：既防同一模型二次点击，也防抢占式连点 */
+                        disabled={busyId !== null}
+                        onClick={() => openLoad(model)}
+                      >
+                        {model.id === activeId ? '重新加载' : '加载'}
+                      </Button>
+                      {modelOriginUrl(model) ? (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          title={`复制来源链接：${modelOriginUrl(model)}`}
+                          onClick={() => copyLink(modelOriginUrl(model), '来源链接')}
+                        >
+                          <CopyIcon size={12} />复制链接
+                        </Button>
+                      ) : null}
+                      <Button size="sm" variant="ghost" onClick={() => void ipc.revealModel(model.id).catch((error) => toast('error', errorMessage(error)))}>
+                        <FolderIcon size={12} />定位
+                      </Button>
+                      <Button size="sm" variant="ghost" aria-label={`删除 ${model.name}`} onClick={() => setPendingDelete(model)}><TrashIcon size={12} /></Button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        ) : null}
+
+        {tab === 'download' ? (
+          <div className="download-center">
+            {recommended ? (
+              <div className="recommend-banner">
+                <SparklesIcon size={20} />
+                <div className="recommend-banner__main">
+                  <div className="recommend-banner__title">
+                    推荐：{recommended.name}
+                    <Badge tone="accent">适配 {recommended.tierGb}GB 档</Badge>
+                  </div>
+                  <div className="recommend-banner__desc">
+                    {recommended.description} · {recommended.quant} · 约 {recommended.sizeGb.toFixed(1)} GB
+                  </div>
+                </div>
+                {downloaded(recommended.file) ? (
+                  <Button variant="subtle" disabled><CheckIcon size={14} />已下载</Button>
+                ) : (
+                  <Button variant="primary" loading={activeDownloadFiles.has(recommended.file)} onClick={() => downloadCatalog(recommended)}>
+                    <DownloadIcon size={14} />下载
+                  </Button>
+                )}
+              </div>
+            ) : null}
+
+            <div className="online-search">
+              <div className="online-search__bar">
+                <label className="search-field">
+                  <SearchIcon size={13} />
+                  <input
+                    value={onlineInput}
+                    placeholder="搜索模型，例如 Qwen2.5 7B、Llama、Gemma…"
+                    aria-label="在线搜索模型"
+                    onChange={(event) => setOnlineInput(event.target.value)}
+                    onKeyDown={(event) => { if (event.key === 'Enter') void searchOnline(onlineInput) }}
+                  />
+                </label>
+                <Button variant="primary" loading={onlineLoading} onClick={() => void searchOnline(onlineInput)}>
+                  <SearchIcon size={14} />搜索
+                </Button>
+              </div>
+              <div className="online-search__filters">
+                <span className="muted">来源：</span>
+                {([
+                  { id: 'both', label: '全部' },
+                  { id: 'hf', label: 'Hugging Face' },
+                  { id: 'modelscope', label: 'ModelScope' },
+                ] as const).map((s) => (
+                  <button key={s.id} type="button" className={`tab${onlineSource === s.id ? ' tab--active' : ''}`} onClick={() => {
+                    setOnlineSource(s.id)
+                    if (onlineQuery) void searchOnline(onlineQuery, s.id)
+                  }}>{s.label}</button>
+                ))}
+              </div>
+            </div>
+
+            <div className="link-resolve" ref={linkCardRef}>
+              <div className="link-resolve__title">已有模型链接？直接粘贴</div>
+              <div className="link-resolve__modes" role="group" aria-label="下载用途">
+                <button
+                  type="button"
+                  className={`link-resolve__mode${linkMode === 'library' ? ' link-resolve__mode--active' : ''}`}
+                  aria-pressed={linkMode === 'library'}
+                  onClick={() => setLinkMode('library')}
+                  title="下载后加入本地模型库，可在本软件直接运行"
+                >
+                  下载并加入模型库
+                </button>
+                <button
+                  type="button"
+                  className={`link-resolve__mode${linkMode === 'files' ? ' link-resolve__mode--active' : ''}`}
+                  aria-pressed={linkMode === 'files'}
+                  onClick={() => setLinkMode('files')}
+                  title="只把文件下载到本地，不加入模型库、不在本软件运行"
+                >
+                  仅下载文件
+                </button>
+                <span className="link-resolve__mode-hint">
+                  {linkMode === 'files' ? '文件保存在 ~/.foru/downloads，不会出现在模型列表' : '支持 GGUF / MLX / Safetensors / ONNX 等可运行格式'}
+                </span>
+              </div>
+              <div className="online-search__bar">
+                <label className="search-field">
+                  <BoxIcon size={13} />
+                  <input
+                    ref={linkInputRef}
+                    value={linkInput}
+                    placeholder="粘贴模型链接或文件直链（HF / ModelScope / 任意直链）"
+                    aria-label="粘贴模型链接"
+                    onChange={(event) => setLinkInput(event.target.value)}
+                    onKeyDown={(event) => { if (event.key === 'Enter') void resolveLink() }}
+                  />
+                </label>
+                <Button variant="primary" loading={resolving} onClick={() => void resolveLink()}>
+                  {resolving ? '解析中…' : '解析'}
+                </Button>
+              </div>
+
+              {resolving ? (
+                <div className="link-resolve__hint" role="status" aria-live="polite">
+                  <Spinner size={14} /> 正在读取仓库文件列表与模型配置（直连 / 镜像竞速），完成后立即显示是否可加载与运行难度…
+                </div>
+              ) : null}
+
+              {resolveError ? (
+                <div className="online-error">
+                  <AlertIcon size={15} />
+                  <span>{resolveError}</span>
+                </div>
+              ) : null}
+
+              {resolved ? (
+                <div className="link-resolve__result">
+                  <div className="link-resolve__head">
+                    <span className="link-resolve__repo" title={resolved.repo}>{resolved.repo}</span>
+                    <Badge tone={resolved.source === 'hf' ? 'accent' : 'success'}>
+                      {resolved.source === 'hf' ? 'HF' : 'MS'}
+                    </Badge>
+                    <Badge tone={resolved.supported ? 'success' : 'danger'}>
+                      {resolved.format.toUpperCase()}
+                    </Badge>
+                    <Badge tone={resolved.supported ? 'success' : 'danger'}>
+                      {resolved.supported ? '可加载' : '不可加载'}
+                    </Badge>
+                    {resolved.supported && activeFit ? (
+                      <Badge tone={fitTone[activeFit.level] ?? 'neutral'} title={activeFit.detail}>
+                        {activeFit.label}
+                      </Badge>
+                    ) : null}
+                  </div>
+                  <div className={`link-resolve__reason${resolved.supported ? '' : ' link-resolve__reason--warn'}`}>
+                    {!resolved.supported ? <AlertIcon size={14} /> : null}
+                    <span>{resolved.reason}</span>
+                  </div>
+                  {resolved.recommendation ? (
+                    <div className="link-resolve__recommend">
+                      <SparklesIcon size={14} />
+                      <span>{resolved.recommendation}</span>
+                    </div>
+                  ) : null}
+                  {resolved.supported && activeFit && activeFit.level !== 'unknown' ? (
+                    <div className={`link-resolve__fit-detail link-resolve__fit-detail--${activeFit.level}`}>
+                      <CpuIcon size={14} />
+                      <span>{activeFit.detail}</span>
+                    </div>
+                  ) : null}
+                  {resolved.supported && projectorFiles.length > 0 && !isBundleFormat(resolved.format) ? (
+                    <div className="vision-note">
+                      <SparklesIcon size={16} />
+                      <div>
+                        <strong>这个模型可以传图，但需要配套的视觉投影文件</strong>
+                        <span>只下载主模型时发图会失败。点「下载主模型 + 视觉投影」一次下载，完成后重新加载模型即可传图。</span>
+                      </div>
+                    </div>
+                  ) : null}
+                  {!resolved.supported && resolved.files.length > 0 ? (
+                    <div className="link-resolve__file-group link-resolve__file-group--raw">
+                      <div className="link-resolve__file-group__title">
+                        仓库原始文件 · 仅下载 <span>可多选，点击切换勾选；不加入模型库</span>
+                      </div>
+                      <div className="link-resolve__variants">
+                        {resolved.files.map((file) => variantRow(file, { selected: selectedSet.has(file) }))}
+                      </div>
+                      <div className="link-resolve__summary">
+                        已选 {selectedFiles.length} 项 · {formatBytes(selectedBytes)} · 文件将保存到 ~/.foru/downloads
+                      </div>
+                    </div>
+                  ) : resolved.files.length > 1 ? (
+                    isBundleFormat(resolved.format) ? (
+                      <div className="link-resolve__variants">
+                        {resolved.files.map((file) => variantRow(file, { selected: false, readOnly: true }))}
+                      </div>
+                    ) : (
+                      <>
+                        <div className="link-resolve__file-group">
+                          <div className="link-resolve__file-group__title">
+                            主模型 · 可单独聊天 <span>可多选不同量化；勾选多个文件会下载到同一个模型目录</span>
+                          </div>
+                          <div className="link-resolve__variants">
+                            {mainFiles.map((file) => {
+                              const fileIndex = resolved.files.indexOf(file)
+                              const detail = detailByPath.get(file)
+                              return variantRow(file, {
+                                selected: selectedSet.has(file),
+                                fit: resolved.fitness?.[fileIndex] ?? null,
+                                downloaded: downloaded(file),
+                                note: detail?.detail,
+                                recommended: detail?.recommended,
+                              })
+                            })}
+                          </div>
+                        </div>
+                        {projectorFiles.length > 0 ? (
+                          <div className="link-resolve__file-group link-resolve__file-group--vision">
+                            <div className="link-resolve__file-group__title">
+                              视觉投影 · 仅传图需要 <span>不能单独聊天，需与主模型放在同一目录</span>
+                            </div>
+                            <div className="link-resolve__variants">
+                              {projectorFiles.map((file) => variantRow(file, {
+                                selected: selectedSet.has(file),
+                                downloaded: downloaded(file),
+                                projector: true,
+                                note: detailByPath.get(file)?.detail,
+                                recommended: detailByPath.get(file)?.recommended,
+                              }))}
+                            </div>
+                          </div>
+                        ) : null}
+                        {specialFiles.length > 0 ? (
+                          <div className="link-resolve__file-group link-resolve__file-group--special">
+                            <div className="link-resolve__file-group__title">
+                              加速 / 附属权重 · 需搭配主模型 <span>与主模型一起勾选会放进同一个模型目录，MTP 加载时自动尝试启用；单独勾选则仅下载到本地</span>
+                            </div>
+                            <div className="link-resolve__variants">
+                              {specialFiles.map((detail) => variantRow(detail.path, {
+                                selected: selectedSet.has(detail.path),
+                                note: `${detail.label}：${detail.detail}`,
+                                recommended: detail.recommended,
+                              }))}
+                            </div>
+                          </div>
+                        ) : null}
+                        {resolved.fileSizes?.some((size) => size != null) ? (
+                          <div className="link-resolve__summary">
+                            共 {resolved.files.length} 个文件 · 仓库合计{' '}
+                            {formatBytes(
+                              resolved.fileSizes.reduce((sum, size) => sum + (size ?? 0), 0),
+                            )}
+                            {selectedFiles.length > 0 ? ` · 已选 ${selectedFiles.length} 项 ${formatBytes(selectedBytes)}` : ''}
+                          </div>
+                        ) : null}
+                      </>
+                    )
+                  ) : null}
+                  {fileDetails.length > 0 ? (
+                    <div className="link-resolve__details">
+                      <div className="link-resolve__file-group__title">
+                        仓库文件明细 · 共 {fileDetails.length} 个 <span>逐个说明这个文件是做什么的</span>
+                      </div>
+                      <div className="link-resolve__details-list">
+                        {fileDetails.map((detail) => (
+                          <div key={detail.path} className="link-resolve__detail">
+                            <span className="link-resolve__detail__name" title={detail.path}>{detail.path}</span>
+                            {detail.recommended ? <Badge tone="success">推荐</Badge> : null}
+                            <Badge tone={detail.runnable ? 'success' : SPECIAL_ROLES.includes(detail.role) ? 'warning' : detail.role === 'projector' ? 'accent' : 'neutral'}>
+                              {detail.label}
+                            </Badge>
+                            <span className="link-resolve__detail__text">{detail.detail}</span>
+                            {detail.sizeBytes != null ? (
+                              <span className="link-resolve__detail__size">{formatBytes(detail.sizeBytes)}</span>
+                            ) : null}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  ) : null}
+                  {!resolved.supported && resolved.files.length > 0 ? (
+                    <div className="link-resolve__actions">
+                      <Button
+                        variant="primary"
+                        loading={preparingResolved}
+                        disabled={!canDownloadSelected}
+                        onClick={() => void downloadResolved(false, true)}
+                      >
+                        <DownloadIcon size={14} />
+                        {preparingResolved
+                          ? '正在创建下载任务…'
+                          : `仅下载所选${selectedFiles.length > 0 ? `（${selectedFiles.length} 项）` : ''}`}
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        onClick={() => void ipc.openDownloadDir('', true).catch((e) => {
+                          toast('error', `打开下载目录失败：${errorMessage(e)}`)
+                        })}
+                      >
+                        <FolderIcon size={14} />打开存放目录
+                      </Button>
+                    </div>
+                  ) : isBundleFormat(resolved.format) ? (
+                    <div className="link-resolve__actions">
+                      {downloaded(resolved.repo.split('/').filter(Boolean).pop()) ? (
+                        <Button variant="subtle" disabled><CheckIcon size={14} />已下载到本地</Button>
+                      ) : (
+                        <Button
+                          variant="primary"
+                          loading={preparingResolved}
+                          disabled={!resolved.supported}
+                          onClick={() => void downloadResolved()}
+                        >
+                          <DownloadIcon size={14} />
+                          {preparingResolved ? '正在创建下载任务…' : '下载完整模型目录'}
+                        </Button>
+                      )}
+                      <Button
+                        variant="ghost"
+                        loading={linkMode === 'files' && preparingResolved}
+                        onClick={() => void downloadResolved(false, true)}
+                      >
+                        <DownloadIcon size={14} />仅下载文件，不入库
+                      </Button>
+                    </div>
+                  ) : (
+                    <div className="link-resolve__actions">
+                      {resolved.supported && projectorFiles.length > 0 ? (
+                        <Button
+                          variant="primary"
+                          loading={preparingResolved}
+                          disabled={selectedMainFiles.length === 0}
+                          onClick={() => void downloadResolved(true)}
+                        >
+                          <DownloadIcon size={14} />
+                          {preparingResolved
+                            ? '正在创建下载任务…'
+                            : `下载主模型 + 视觉投影${projectorBytes > 0 ? `（+${formatBytes(projectorBytes)}）` : ''}`}
+                        </Button>
+                      ) : null}
+                      <Button
+                        variant={resolved.supported && projectorFiles.length > 0 ? 'outline' : 'primary'}
+                        loading={resolved.supported && projectorFiles.length === 0 && preparingResolved}
+                        disabled={!canDownloadSelected}
+                        onClick={() => void downloadResolved(false)}
+                      >
+                        <DownloadIcon size={14} />
+                        {preparingResolved && projectorFiles.length === 0
+                          ? '正在创建下载任务…'
+                          : !resolved.supported || linkMode === 'files' || (resolved.supported && projectorFiles.length > 0)
+                            ? `仅下载所选${selectedFiles.length > 1 ? `（${selectedFiles.length} 项）` : ''}`
+                            : `下载所选${selectedFiles.length > 1 ? `（${selectedFiles.length} 项）` : ''}`}
+                      </Button>
+                      {resolved.supported ? (
+                        <Button
+                          variant="ghost"
+                          loading={linkMode === 'files' && preparingResolved}
+                          onClick={() => void downloadResolved(false, true)}
+                        >
+                          <DownloadIcon size={14} />仅下载文件，不入库
+                        </Button>
+                      ) : null}
+                    </div>
+                  )}
+                  {preparingResolved ? (
+                    <div className="link-resolve__hint" role="status" aria-live="polite">
+                      <Spinner size={14} /> 正在准备下载任务并探测文件体积，进度稍后显示在顶部下载队列…
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+
+            {onlineError ? (
+              <div className="online-error">
+                <AlertIcon size={15} />
+                <span>{onlineError}</span>
+                {onlineQuery ? <Button size="sm" variant="ghost" onClick={() => void searchOnline(onlineQuery)}><RefreshIcon size={13} />重试</Button> : null}
+              </div>
+            ) : online.length === 0 ? (
+              <EmptyState
+                icon={<SearchIcon size={18} />}
+                title={onlineLoading ? '正在搜索…' : onlineQuery ? '没有找到匹配的模型' : '在线搜索 GGUF 模型'}
+                description="从 Hugging Face 与 ModelScope 公开目录实时搜索，可一键下载到本地。不需要账号，网络不通时自动尝试镜像。"
+              />
+            ) : (
+              <div className="model-grid">
+                {online.map((model) => (
+                  <div key={model.id} className="catalog-card">
+                    <div className="catalog-card__head">
+                      <div className="catalog-card__name truncate" title={model.repo}>{model.name}</div>
+                      <Badge tone={model.source === 'hf' ? 'accent' : 'success'}>{model.source === 'hf' ? 'HF' : 'MS'}</Badge>
+                    </div>
+                    <div className="catalog-card__desc truncate" title={model.repo}>{model.repo}</div>
+                    <div className="model-card-item__meta">
+                      {model.paramsB ? <Badge>{model.paramsB}B</Badge> : null}
+                      {model.likes !== null ? <Badge>♥ {model.likes}</Badge> : null}
+                      {model.downloads !== null ? <Badge>↓ {formatCompact(model.downloads)}</Badge> : null}
+                    </div>
+                    <div className="catalog-card__foot">
+                      <span className="muted mono truncate">{model.file ?? 'GGUF'}</span>
+                      {downloaded(model.file) ? (
+                        <Badge tone="success"><CheckIcon size={11} />已下载</Badge>
+                      ) : activeDownloadFor(model.file) ? (
+                        <Badge tone="accent">{activeDownloadFor(model.file)?.status === 'paused' ? '已暂停' : activeDownloadFor(model.file)?.status === 'verifying' ? '校验中' : activeDownloadFor(model.file)?.status === 'starting' ? '排队中' : '下载中'}</Badge>
+                      ) : (
+                        <Button size="sm" variant="primary" onClick={() => void downloadOnline(model)}><DownloadIcon size={12} />下载</Button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {catalog.length > 0 ? (
+              <div className="view__section">
+                <div className="view__section-title">精选目录</div>
+                <div className="model-grid">
+                  {catalog.map((model) => (
+                    <div key={model.id} className={`catalog-card${model.id === recommendedId ? ' catalog-card--recommended' : ''}`}>
+                      <div className="catalog-card__head">
+                        <div className="catalog-card__name">{model.name}</div>
+                        {model.id === recommendedId ? <Badge tone="accent">推荐</Badge> : null}
+                      </div>
+                      <div className="catalog-card__desc">{model.description}</div>
+                      <div className="model-card-item__meta">
+                        <Badge>{model.quant}</Badge><Badge>{model.paramsB}B</Badge><Badge>{model.sizeGb.toFixed(1)} GB</Badge>
+                      </div>
+                      <div className="catalog-card__foot">
+                        <span className="muted mono truncate" title={`${model.repo}/${model.file}`}>{model.file}</span>
+                        {downloaded(model.file) ? (
+                          <Badge tone="success"><CheckIcon size={11} />已下载</Badge>
+                        ) : (
+                          <Button size="sm" variant="primary" loading={activeDownloadFiles.has(model.file)} onClick={() => downloadCatalog(model)}><DownloadIcon size={12} />下载</Button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+
+      <Dialog
+        open={loadTarget !== null}
+        onOpenChange={(open) => { if (!open) setLoadTarget(null) }}
+        title={loadTarget ? `${loadTarget.id === activeId ? '重新加载' : '加载'} ${loadTarget.name}` : '加载模型'}
+        description="选择本次加载的上下文窗口。窗口越大能记住的对话越长，占用的内存也越多。"
+        width={480}
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setLoadTarget(null)}>取消</Button>
+            <Button variant="primary" onClick={confirmLoad}>
+              {loadTarget?.id === activeId ? '重新加载' : '加载'}
+            </Button>
+          </>
+        }
+      >
+        <Field
+          label={loadTarget?.format === 'gguf' ? '上下文窗口' : '对话上下文上限（软上限）'}
+          hint={ctxChoice === 'auto'
+            ? (loadTarget?.format === 'gguf'
+                ? '按模型大小与可用内存自动选择最高档位'
+                : modelMaxCtx
+                  ? `模型窗口 ${formatCtxLabel(modelMaxCtx)}，不额外限制`
+                  : '使用模型自身窗口，不额外限制')
+            : ctxChoice === 'custom'
+              ? `${Number(customCtx) || 0} tokens`
+              : `${formatCtxLabel(Number(ctxChoice))} · ${Number(ctxChoice).toLocaleString()} tokens`}
+        >
+          <select className="input" value={ctxChoice} onChange={(event) => setCtxChoice(event.target.value)}>
+            <option value="auto">{loadTarget?.format === 'gguf' ? '自动（推荐）' : '不限制（用模型窗口）'}</option>
+            {CTX_PRESETS
+              .filter((preset) => loadTarget?.format === 'gguf' || !modelMaxCtx || preset <= modelMaxCtx)
+              .map((preset) => (
+                <option key={preset} value={preset}>
+                  {formatCtxLabel(preset)}（{preset.toLocaleString()} tokens）
+                </option>
+              ))}
+            <option value="custom">自定义…</option>
+          </select>
+        </Field>
+        {ctxChoice === 'custom' ? (
+          <Field
+            label="自定义窗口（tokens）"
+            hint={modelMaxCtx && loadTarget?.format !== 'gguf'
+              ? `512 – ${modelMaxCtx.toLocaleString()}（不能超过模型窗口）`
+              : '512 – 1,048,576；超过模型训练窗口时可能变慢或报错'}
+          >
+            <input
+              className="input mono"
+              type="number"
+              min={512}
+              max={loadTarget?.format !== 'gguf' && modelMaxCtx ? modelMaxCtx : 1048576}
+              step={1024}
+              value={customCtx}
+              onChange={(event) => setCustomCtx(event.target.value)}
+            />
+          </Field>
+        ) : null}
+        {loadTarget?.format !== 'gguf' && modelMaxCtx ? (
+          <p className="provider-form__note">
+            该模型窗口由模型配置固定为 {modelMaxCtx.toLocaleString()} tokens，无法调大；
+            这里设置的上限只会减少发送给模型的历史长度。
+          </p>
+        ) : null}
+        <p className="provider-form__note">
+          {loadTarget?.format === 'gguf'
+            ? '仅对 GGUF 模型（内置 llama.cpp）生效。窗口越大 KV 缓存越占内存，放不下时加载会失败，可调小后重试；修改窗口需要重新加载模型。'
+            : 'MLX 等运行时没有上下文参数，此项是应用侧软上限：按估算 tokens 裁剪历史并收紧输出预算，不改变模型自身窗口；估算有少量误差。'}
+        </p>
+      </Dialog>
+
+      <ProviderEditor
+        open={editorOpen}
+        value={editing}
+        onChange={setEditing}
+        onClose={() => setEditorOpen(false)}
+      />
+
+      <ConfirmDialog
+        open={pendingDelete !== null}
+        onOpenChange={(open) => { if (!open) setPendingDelete(null) }}
+        title="删除模型"
+        description={pendingDelete?.path ? `将删除记录及模型文件：${pendingDelete.path}` : '将删除该模型记录。'}
+        confirmText="删除"
+        onConfirm={() => { if (pendingDelete) void removeModel(pendingDelete) }}
+      />
+    </div>
+  )
+}
+
+/** 单个服务商折叠行：默认只展示身份与状态，展开后再操作。 */
+function ProviderCard({
+  config,
+  expanded,
+  onToggle,
+  onEdit,
+}: {
+  config: ProviderConfig
+  expanded: boolean
+  onToggle: () => void
+  onEdit: () => void
+}) {
+  const status = useModelsStore((s) => s.providerStatusById[config.id] ?? null)
+  const models = useModelsStore((s) => s.providerModelsById[config.id] ?? EMPTY_MODELS)
+  const busy = useModelsStore((s) => s.providerBusy === config.id)
+  const activeId = useModelsStore((s) => s.activeId)
+  const busyId = useModelsStore((s) => s.busyId)
+  const pull = useModelsStore((s) => s.pullProviderModels)
+  const refreshStatus = useModelsStore((s) => s.refreshProviderStatus)
+  const start = useModelsStore((s) => s.providerStart)
+  const stop = useModelsStore((s) => s.providerStop)
+  const switchToModel = useModelsStore((s) => s.switchToProviderModel)
+  const deleteProvider = useModelsStore((s) => s.deleteProvider)
+  const [confirmDelete, setConfirmDelete] = useState(false)
+  const [modelQuery, setModelQuery] = useState('')
+
+  const filteredModels = models.filter((model) => model.name.toLowerCase().includes(modelQuery.trim().toLowerCase()))
+  const panelId = `provider-panel-${config.id}`
+  const statusText = status?.running ? '运行中' : status?.installed ? '已安装' : '未连接'
+
+  return (
+    <article className={`provider-row${expanded ? ' provider-row--expanded' : ''}`} data-provider={config.id}>
+      <div className="provider-row__summary">
+        <button type="button" className="provider-row__toggle" aria-expanded={expanded} aria-controls={panelId} onClick={onToggle}>
+          <span className="provider-row__icon"><ServerIcon size={17} /></span>
+          <span className="provider-row__identity">
+            <strong>{config.name}</strong>
+            <small>{models.length > 0 ? `${models.length} 个模型` : config.protocol === 'ollama' ? 'Ollama 协议' : 'OpenAI 兼容'}</small>
+          </span>
+          <span className={`provider-state provider-state--${status?.running ? 'running' : status?.installed ? 'installed' : 'idle'}`}>
+            <span className="status-dot" />{statusText}
+          </span>
+          <ChevronDownIcon className="provider-row__chevron" size={15} />
+        </button>
+        {status?.running ? (
+          <Button size="sm" variant="ghost" loading={busy} onClick={() => void stop(config)}><StopIcon size={12} />停止</Button>
+        ) : status?.canStart ? (
+          <Button size="sm" variant="outline" loading={busy} onClick={() => void start(config)}><PlayIcon size={12} />启动</Button>
+        ) : null}
+      </div>
+
+      {expanded ? (
+        <div className="provider-row__body" id={panelId}>
+          <div className="provider-row__details">
+            <span className="mono" title={config.baseUrl}>{config.baseUrl}</span>
+            <Badge>{config.protocol === 'ollama' ? 'Ollama' : 'OpenAI'}</Badge>
+            {status?.owned ? <Badge tone="success">本应用启动</Badge> : null}
+          </div>
+          <div className="provider-row__toolbar">
+            <Button size="sm" variant={models.length > 0 ? 'outline' : 'primary'} loading={busy} disabled={!status?.running} onClick={() => void pull(config)}>
+              <RefreshIcon size={12} />{models.length > 0 ? '刷新模型' : '获取模型'}
+            </Button>
+            <Button size="sm" variant="ghost" loading={busy} onClick={() => void refreshStatus(config)} title="刷新服务状态"><RefreshIcon size={12} />检测状态</Button>
+            <span className="provider-row__spacer" />
+            <Button size="sm" variant="ghost" onClick={onEdit}><WrenchIcon size={12} />配置</Button>
+            {config.configured ? <Button size="sm" variant="ghost" aria-label={`删除 ${config.name}`} onClick={() => setConfirmDelete(true)}><TrashIcon size={12} /></Button> : null}
+          </div>
+          {status?.message ? <div className="provider-row__hint">{status.message}</div> : null}
+
+          <div className="provider-models">
+            <div className="provider-models__head">
+              <strong>可用模型</strong>
+              {models.length > 0 ? (
+                <label className="search-field">
+                  <SearchIcon size={12} />
+                  <input value={modelQuery} onChange={(event) => setModelQuery(event.target.value)} placeholder="筛选模型" aria-label={`筛选 ${config.name} 的模型`} />
+                </label>
+              ) : null}
+            </div>
+            {models.length === 0 ? (
+              <div className="provider-models__empty">
+                <BoxIcon size={18} />
+                <span>{status?.running ? '服务已就绪，获取模型后即可加载。' : '启动服务并保持连接，然后获取已部署的模型。'}</span>
+                {/* 空状态必须可操作：把下一步动作直接放在这里，
+                    而不是让用户回头去工具栏找按钮。 */}
+                {status?.running ? (
+                  <Button size="sm" variant="primary" loading={busy} onClick={() => void pull(config)}>
+                    <RefreshIcon size={12} />获取模型
+                  </Button>
+                ) : status?.canStart ? (
+                  <Button size="sm" variant="primary" loading={busy} onClick={() => void start(config)}>
+                    <PlayIcon size={12} />启动服务
+                  </Button>
+                ) : (
+                  <Button size="sm" variant="outline" loading={busy} onClick={() => void refreshStatus(config)}>
+                    <RefreshIcon size={12} />重新检测
+                  </Button>
+                )}
+              </div>
+            ) : filteredModels.length === 0 ? (
+              <div className="provider-models__empty"><SearchIcon size={16} /><span>没有匹配的模型</span></div>
+            ) : (
+              <div className="provider-models__list">
+                {filteredModels.map((model) => (
+                  <div key={model.id} className="provider-model">
+                    <span className="provider-model__mark"><BoxIcon size={14} /></span>
+                    <span className="provider-model__identity">
+                      <strong title={model.name}>{model.name}</strong>
+                      <small>{model.quant ?? model.format.toUpperCase()}{model.sizeBytes ? ` · ${formatBytes(model.sizeBytes)}` : ''}</small>
+                    </span>
+                    {model.id === activeId ? <Badge tone="success">使用中</Badge> : null}
+                    <Button
+                      size="sm"
+                      variant={model.id === activeId ? 'subtle' : 'outline'}
+                      loading={busyId === model.id}
+                      disabled={busyId !== null}
+                      onClick={() => void switchToModel(config, model, model.id === activeId)}
+                    >
+                      {model.id === activeId ? '重新加载' : '加载'}
+                    </Button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      ) : null}
+
+      <ConfirmDialog
+        open={confirmDelete}
+        onOpenChange={setConfirmDelete}
+        title="删除服务"
+        description={`将删除「${config.name}」的配置，不会卸载服务或删除模型文件。`}
+        confirmText="删除"
+        onConfirm={() => { void deleteProvider(config.id).then((saved) => { if (saved) setConfirmDelete(false) }) }}
+      />
+    </article>
+  )
+}
+
+/** 服务商配置编辑器：每个字段都有小白能懂的说明。 */
+function ProviderEditor({
+  open,
+  value,
+  onChange,
+  onClose,
+}: {
+  open: boolean
+  value: ProviderConfig
+  onChange: (v: ProviderConfig) => void
+  onClose: () => void
+}) {
+  const providers = useModelsStore((s) => s.providers)
+  const save = useModelsStore((s) => s.saveProvider)
+  const busy = useModelsStore((s) => s.providerBusy !== null)
+  const [testing, setTesting] = useState(false)
+  const [testResult, setTestResult] = useState<string | null>(null)
+
+  const presets = useMemo(() => providers.filter((p) => p.builtin), [providers])
+  const set = (patch: Partial<ProviderConfig>) => onChange({ ...value, ...patch })
+
+  const applyPreset = (id: string) => {
+    const preset = presets.find((p) => p.id === id)
+    if (!preset) return
+    onChange({
+      ...preset,
+      id: value.id || '',
+      name: preset.name,
+      builtin: false,
+      configured: true,
+      createdAt: value.createdAt || Date.now(),
+    })
+    setTestResult(null)
+  }
+
+  const testPull = async () => {
+    setTesting(true)
+    setTestResult(null)
+    try {
+      const models = await ipc.providerModels(value)
+      setTestResult(models.length > 0
+        ? `连接成功，发现 ${models.length} 个模型：${models.slice(0, 5).map((m) => m.name).join('、')}${models.length > 5 ? '…' : ''}`
+        : '连接成功，但该服务暂时没有已部署的模型。')
+    } catch (error) {
+      setTestResult(`连接失败：${errorMessage(error)}`)
+    } finally {
+      setTesting(false)
+    }
+  }
+
+  const submit = () => {
+    if (!value.id.trim() || !value.name.trim() || !value.baseUrl.trim()) {
+      setTestResult('请填写服务商 ID、显示名称和 API 地址。')
+      return
+    }
+    void save(value).then((saved) => { if (saved) onClose() })
+  }
+
+  return (
+    <Dialog
+      open={open}
+      onOpenChange={(o) => { if (!o) onClose() }}
+      title={value.builtin ? '配置服务商' : '添加模型服务商'}
+      description="按下方的说明填写即可。带示例的字段可以直接照抄修改。"
+      width={620}
+      footer={
+        <>
+          <Button variant="ghost" onClick={onClose}>取消</Button>
+          <Button variant="primary" disabled={busy} onClick={submit}>保存</Button>
+        </>
+      }
+    >
+      <div className="provider-form">
+        <Field label="从预设快速开始" hint="选一个常见服务，会自动填好大部分内容">
+          <select
+            className="input"
+            value={presets.some((p) => p.preset === value.preset) ? value.preset : 'custom'}
+            onChange={(e) => applyPreset(e.target.value)}
+          >
+            <option value="custom">自定义（新出或冷门接口）</option>
+            {presets.map((p) => <option key={p.id} value={p.preset}>{p.name}</option>)}
+          </select>
+        </Field>
+
+        <Field label="服务商 ID" hint="英文小写标识，不能和已有的重复，例如 my-ollama">
+          <input className="input" value={value.id} disabled={value.builtin} placeholder="my-ollama" onChange={(e) => set({ id: e.target.value.trim().toLowerCase() })} />
+        </Field>
+
+        <Field label="显示名称" hint="在列表中显示的名字，随便起，方便你辨认">
+          <input className="input" value={value.name} placeholder="我的 Ollama" onChange={(e) => set({ name: e.target.value })} />
+        </Field>
+
+        <Field label="API 地址" hint="服务监听的地址。本机服务通常以 http://127.0.0.1 开头；末尾是否带 /v1 取决于服务商">
+          <input className="input mono" value={value.baseUrl} placeholder="http://127.0.0.1:11434" onChange={(e) => set({ baseUrl: e.target.value.trim() })} />
+        </Field>
+
+        <Field label="API 协议" hint="不确定时选 OpenAI 兼容，绝大多数新服务都支持；Ollama 原生服务选 Ollama">
+          <select className="input" value={value.protocol} onChange={(e) => set({ protocol: e.target.value })}>
+            <option value="openai">OpenAI Chat Completions（/v1/chat/completions）</option>
+            <option value="ollama">Ollama 原生（/api/chat、/api/tags）</option>
+          </select>
+        </Field>
+
+        <Field label="模型列表路径" hint="用于一键拉取模型。OpenAI 兼容一般是 /v1/models 或 /models；Ollama 是 /api/tags">
+          <input className="input mono" value={value.modelsPath} onChange={(e) => set({ modelsPath: e.target.value.trim() })} />
+        </Field>
+
+        <Field label="健康检查路径" hint="用于判断服务是否已启动。留空则跳过检查；一般和模型列表路径相同即可">
+          <input className="input mono" value={value.healthPath} onChange={(e) => set({ healthPath: e.target.value.trim() })} />
+        </Field>
+
+        <Field label="API 密钥（可选）" hint="本机服务通常不需要，留空即可；远程或带鉴权的网关才需要填写">
+          <input className="input mono" type="password" value={value.apiKey} placeholder="留空表示不需要" onChange={(e) => set({ apiKey: e.target.value })} />
+        </Field>
+
+        <div className="provider-form__section">
+          <div className="provider-form__section-title">在应用内启动 / 停止服务（可选）</div>
+          <p className="provider-form__note">
+            如果你希望像 Ollama 一样在这个软件里直接点按钮启动服务，就填写启动命令。
+            命令就是你平时在终端里敲的那一行；留空表示这个服务需要你自己在外面启动，软件只负责连接和对话。
+          </p>
+          <Field label="启动命令" hint="例如 ollama serve、lms server start、python -m vllm.entrypoints.openai.api_server --model 模型路径">
+            <input className="input mono" value={value.startCmd} placeholder="留空 = 自行在外部启动" onChange={(e) => set({ startCmd: e.target.value })} />
+          </Field>
+          <Field label="停止命令（可选）" hint="一般留空即可，软件会自动结束自己启动的进程；有特殊清理需求时才填">
+            <input className="input mono" value={value.stopCmd} placeholder="留空 = 自动结束进程" onChange={(e) => set({ stopCmd: e.target.value })} />
+          </Field>
+        </div>
+
+        <div className="provider-form__test">
+          <Button size="sm" variant="outline" loading={testing} onClick={() => void testPull()}>
+            <RefreshIcon size={12} />测试连接并拉取模型
+          </Button>
+          {testResult ? <span className={`provider-form__result${testResult.startsWith('连接失败') ? ' provider-form__result--error' : ''}`}>{testResult}</span> : null}
+        </div>
+      </div>
+    </Dialog>
+  )
+}

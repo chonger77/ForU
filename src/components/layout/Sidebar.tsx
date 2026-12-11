@@ -1,0 +1,522 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useVirtualizer } from '@tanstack/react-virtual'
+import { save } from '@tauri-apps/plugin-dialog'
+import { errorMessage, ipc, startWindowDrag } from '../../lib/ipc'
+import { timeAgo } from '../../lib/utils'
+import { useChatStore } from '../../stores/chat'
+import { useUiStore } from '../../stores/ui'
+import {
+  ActivityIcon,
+  BoxIcon,
+  CheckIcon,
+  ChevronDownIcon,
+  ChevronRightIcon,
+  DownloadIcon,
+  FolderIcon,
+  GlobeIcon,
+  MoreIcon,
+  PlusIcon,
+  SearchIcon,
+  SettingsIcon,
+  TrashIcon,
+  WrenchIcon,
+  XIcon,
+} from '../ui/icons'
+import { Button, IconButton } from '../ui/primitives'
+import { ConfirmDialog, Dialog } from '../ui/Dialog'
+import { SessionContextMenu } from './SessionContextMenu'
+import { Tooltip } from '../ui/Tooltip'
+
+/** 最近会话默认只展示前 N 条，其余折叠在「查看更多」里。 */
+const RECENT_LIMIT = 6
+
+/** 会话行高估算：模块级常量函数，保持虚拟器选项引用稳定。 */
+const estimateRowSize = () => 36
+
+const MULTI_ICON = (
+  <svg width={14} height={14} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4">
+    <path d="M2.5 4l1.3 1.3L6 3M2.5 10l1.3 1.3L6 9M8.5 4.5h5M8.5 10.5h5" />
+  </svg>
+)
+
+/**
+ * V6 会话侧栏：顶部内嵌红绿灯与工具，最近与文件夹分组会话，底部用户弹层
+ * 只承载模型库 / 运行时中心 / 诊断中心 / 偏好设置四处导航；多选由对话区上方开关，
+ * 状态与批量操作条共享。点击会话始终切回对话视图。
+ */
+export function Sidebar({ flyout = false }: { flyout?: boolean }) {
+  const sessions = useChatStore((s) => s.sessions)
+  const folderTags = useChatStore((s) => s.folderTags)
+  const currentId = useChatStore((s) => s.currentId)
+  const selectSession = useChatStore((s) => s.selectSession)
+  const createSession = useChatStore((s) => s.createSession)
+  const forkSession = useChatStore((s) => s.forkSession)
+  const renameSession = useChatStore((s) => s.renameSession)
+  const deleteSession = useChatStore((s) => s.deleteSession)
+  const deleteSessions = useChatStore((s) => s.deleteSessions)
+  const loadSessions = useChatStore((s) => s.loadSessions)
+  const tagSessionFolder = useChatStore((s) => s.tagSessionFolder)
+  const untagSessionFolder = useChatStore((s) => s.untagSessionFolder)
+
+  const setSidebarHover = useUiStore((s) => s.setSidebarHover)
+  const toggleSidebar = useUiStore((s) => s.toggleSidebar)
+  const setView = useUiStore((s) => s.setView)
+  const view = useUiStore((s) => s.view)
+  const toast = useUiStore((s) => s.toast)
+  const searchFocusTick = useUiStore((s) => s.searchFocusTick)
+  const selectMode = useUiStore((s) => s.selectMode)
+  const setSelectMode = useUiStore((s) => s.setSelectMode)
+  const searchRef = useRef<HTMLInputElement>(null)
+
+  const [menuOpen, setMenuOpen] = useState(false)
+  const menuRef = useRef<HTMLDivElement>(null)
+  const [searchOpen, setSearchOpen] = useState(false)
+  const [query, setQuery] = useState('')
+  const [recentOpen, setRecentOpen] = useState(true)
+  const [showAllRecent, setShowAllRecent] = useState(false)
+  // 分组默认折叠、按需展开：避免分组内成百上千条会话一次性渲染（P1-14）。
+  const [expandedGroups, setExpandedGroups] = useState<Set<string>>(() => new Set())
+  const [asc, setAsc] = useState(false)
+  const [renameId, setRenameId] = useState<string | null>(null)
+  const [renameText, setRenameText] = useState('')
+  const [deleteId, setDeleteId] = useState<string | null>(null)
+  const [selected, setSelected] = useState<Set<string>>(new Set())
+  const [batchDeleteOpen, setBatchDeleteOpen] = useState(false)
+  // 会话操作菜单：右击会话行或点「⋯」都会打开同一份菜单。
+  const [menu, setMenu] = useState<{
+    session: (typeof sessions)[number]
+    at: { x: number; y: number } | null
+  } | null>(null)
+  const menuAnchorRef = useRef<HTMLElement | null>(null)
+
+  useEffect(() => {
+    if (searchFocusTick > 0) {
+      setSearchOpen(true)
+      window.setTimeout(() => searchRef.current?.focus(), 0)
+    }
+  }, [searchFocusTick])
+
+  useEffect(() => {
+    if (!menuOpen) return
+    const onDown = (event: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(event.target as Node)) setMenuOpen(false)
+    }
+    window.addEventListener('mousedown', onDown)
+    return () => window.removeEventListener('mousedown', onDown)
+  }, [menuOpen])
+
+  // 搜索交给后端 FTS：本地只保留最近 300 条，第 301 条之后的会话必须靠后端检索。
+  // query 变化时防抖请求后端；结果直接就是过滤后的集合，这里只做排序。
+  useEffect(() => {
+    const keyword = query.trim()
+    const timer = window.setTimeout(() => {
+      // 传空串表示显式清空搜索；无参调用用于保持当前搜索态。
+      void loadSessions(keyword)
+    }, keyword ? 220 : 0)
+    return () => window.clearTimeout(timer)
+  }, [query, loadSessions])
+
+  const ordered = useMemo(() => {
+    return [...sessions].sort((a, b) => (asc ? a.updatedAt - b.updatedAt : b.updatedAt - a.updatedAt))
+  }, [sessions, asc])
+
+  const recent = showAllRecent || query ? ordered : ordered.slice(0, RECENT_LIMIT)
+  const hiddenCount = Math.max(0, ordered.length - recent.length)
+
+  const grouped = useMemo(() => {
+    const map = new Map<string, typeof ordered>()
+    for (const session of ordered) {
+      const folder = folderTags[session.id]
+      if (!folder) continue
+      const bucket = map.get(folder) ?? []
+      bucket.push(session)
+      map.set(folder, bucket)
+    }
+    return [...map.entries()]
+      .map(([name, items]) => ({ name, items }))
+      .sort((a, b) => (b.items[0]?.updatedAt ?? 0) - (a.items[0]?.updatedAt ?? 0))
+  }, [ordered, folderTags])
+
+  const visibleIds = ordered.map((s) => s.id)
+  const allSelected = visibleIds.length > 0 && visibleIds.every((id) => selected.has(id))
+
+  /** 已有分组名：会话右键菜单里的「移动到分组」用。 */
+  const groupNames = useMemo(
+    () => [...new Set(Object.values(folderTags).filter(Boolean))],
+    [folderTags],
+  )
+
+  type Row = { kind: 'session'; session: (typeof sessions)[number] }
+  const rows = useMemo<Row[]>(() => recent.map((session) => ({ kind: 'session' as const, session })), [recent])
+  const virtualize = rows.length > 60
+  const listRef = useRef<HTMLDivElement>(null)
+  // key 用会话 id（不能用下标）：会话删除/插入时下标会整体位移。
+  // 用 useCallback 固定引用，避免每次渲染都让虚拟器的测量缓存失效。
+  const getItemKey = useCallback((index: number) => rows[index]?.session.id ?? index, [rows])
+  // eslint-disable-next-line react-hooks/incompatible-library -- TanStack Virtual 返回的稳定实例不会造成 stale UI
+  const rowVirtualizer = useVirtualizer({
+    count: rows.length,
+    getScrollElement: () => listRef.current,
+    estimateSize: estimateRowSize,
+    overscan: 10,
+    getItemKey,
+  })
+
+  /** 收起态下点击任意条目：执行动作后立即收起悬浮侧栏，并关闭头像菜单。 */
+  const dismiss = () => { if (flyout) setSidebarHover(false) }
+  const navigate = <T extends () => void>(action: T) => { setMenuOpen(false); action(); dismiss() }
+
+  // 修复：点击历史会话必须切回对话视图，否则停留在模型/设置/诊断页。
+  const pickSession = (id: string) => navigate(() => { setView('chat'); void selectSession(id) })
+  const startNew = () => navigate(() => { setView('chat'); void createSession() })
+
+  const exitSelectMode = () => { setSelectMode(false); setSelected(new Set()) }
+
+  const toggleSelected = (id: string) => {
+    setSelected((prev) => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+
+  const toggleSelectAll = () => setSelected(allSelected ? new Set() : new Set(visibleIds))
+
+  const exportOne = async (id: string) => {
+    const session = sessions.find((s) => s.id === id)
+    try {
+      const target = await save({
+        defaultPath: `${(session?.title ?? '对话').replace(/[\\/:*?"<>|]/g, '_')}.md`,
+        filters: [{ name: 'Markdown', extensions: ['md'] }],
+      })
+      if (target) {
+        await ipc.exportSessionSave(id, target)
+        toast('success', '对话已导出')
+      }
+    } catch (error) {
+      toast('error', `导出失败：${errorMessage(error)}`)
+    }
+  }
+
+  const openRename = (id: string, title: string) => { setRenameId(id); setRenameText(title) }
+
+  const renderSession = (session: (typeof sessions)[number], nested = false) => (
+    <div
+      key={`${nested ? 'g' : 'r'}-${session.id}`}
+      className={`side-session${session.id === currentId ? ' side-session--active' : ''}${selectMode && selected.has(session.id) ? ' side-session--selected' : ''}${nested ? ' side-session--nested' : ''}`}
+      role="button"
+      tabIndex={0}
+      aria-current={session.id === currentId ? 'true' : undefined}
+      aria-pressed={selectMode ? selected.has(session.id) : undefined}
+      title={`${session.title}${session.lastMessage ? ` — ${session.lastMessage}` : ''}`}
+      onClick={() => { if (selectMode) toggleSelected(session.id); else pickSession(session.id) }}
+      onContextMenu={(event) => {
+        // 右击会话 = 打开操作菜单：这是参考设计里的主交互。
+        if (selectMode) return
+        event.preventDefault()
+        menuAnchorRef.current = event.currentTarget
+        setMenu({ session, at: { x: event.clientX, y: event.clientY } })
+      }}
+      onKeyDown={(event) => {
+        if (event.target instanceof HTMLElement && event.target.closest('button, input, textarea, select, a')) return
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault()
+          if (selectMode) toggleSelected(session.id)
+          else pickSession(session.id)
+        }
+      }}
+    >
+      {selectMode ? (
+        <span className={`checkbox${selected.has(session.id) ? ' checkbox--checked' : ''}`}>
+          {selected.has(session.id) ? <CheckIcon size={11} /> : null}
+        </span>
+      ) : null}
+      <span className="side-session__title">{session.title}</span>
+      <span className="side-session__time">{timeAgo(session.updatedAt)}</span>
+      {/* 行内图标收进右键菜单了：四个图标（尤其删除）贴在一起太容易误触。
+          这里只留一个中性的「⋯」入口——点开就是同一份菜单，右击会话行也一样。 */}
+      {!selectMode ? (
+        <button
+          type="button"
+          className="side-session__more"
+          aria-label={`${session.title} 的更多操作`}
+          title="更多操作（也可直接右击会话）"
+          onClick={(event) => {
+            event.stopPropagation()
+            menuAnchorRef.current = event.currentTarget
+            setMenu({ session, at: null })
+          }}
+        >
+          <MoreIcon size={13} />
+        </button>
+      ) : null}
+    </div>
+  )
+
+  return (
+    <aside
+      className={`sidebar sidebar--flyout-safe${flyout ? ' sidebar--flyout' : ''}`}
+    >
+      <div className="sb-chrome" data-tauri-drag-region onMouseDown={startWindowDrag}>
+        <div className="sb-chrome__drag" aria-hidden />
+        {/* flyout 悬浮态不显示工具图标：保持与收起态细条同一位置，
+            只有点击固定展开后工具才出现在侧栏右上角（视觉上向右移动） */}
+        {!flyout ? (
+          <div className="sb-chrome__tools">
+            <Tooltip label="收起侧栏">
+              <IconButton label="收起侧栏" onClick={toggleSidebar}>
+                <ChevronRightIcon size={20} />
+              </IconButton>
+            </Tooltip>
+            <Tooltip label="搜索会话">
+              <IconButton label="搜索" active={searchOpen} onClick={() => { setSearchOpen((v) => !v); window.setTimeout(() => searchRef.current?.focus(), 0) }}>
+                <SearchIcon size={20} />
+              </IconButton>
+            </Tooltip>
+          </div>
+        ) : null}
+      </div>
+
+      <div className="sb-brand">
+        <span className="sb-brand__name">ForU <span>1.0.0</span></span>
+      </div>
+
+      {searchOpen ? (
+        <label className="sidebar__search">
+          <SearchIcon size={13} />
+          <input
+            ref={searchRef}
+            value={query}
+            placeholder="搜索会话…"
+            aria-label="搜索会话"
+            onChange={(event) => setQuery(event.target.value)}
+            onKeyDown={(event) => { if (event.key === 'Escape') { setQuery(''); setSearchOpen(false) } }}
+          />
+        </label>
+      ) : null}
+
+      <div className="sidebar__scroll">
+        {/* 多选态直接占用「最近」标题行：原先多选条与标题行上下叠成两排，
+            控件重复、视线被切碎。现在同一行里完成「全选 / 已选 / 批量操作 / 退出」。 */}
+        <div className={`side-recent-head${selectMode ? ' side-recent-head--select' : ''}`}>
+          {selectMode ? (
+            <>
+              <button type="button" className="selectbar__check" onClick={toggleSelectAll}>
+                <span className={`checkbox${allSelected ? ' checkbox--checked' : ''}`}>
+                  {allSelected ? <CheckIcon size={11} /> : null}
+                </span>
+                {allSelected ? '取消全选' : '全选'}（{visibleIds.length}）
+              </button>
+              <span className="selectbar__count">已选 {selected.size}</span>
+            </>
+          ) : (
+            <button type="button" className="side-recent-head__toggle" onClick={() => setRecentOpen((v) => !v)}>
+              {recentOpen ? <ChevronDownIcon size={12} /> : <ChevronRightIcon size={12} />}
+              <span>最近</span>
+            </button>
+          )}
+          <div className="side-recent-head__tools">
+            {selectMode ? (
+              <>
+                <Tooltip label="导出所选">
+                  <IconButton label="导出所选" disabled={selected.size === 0} onClick={() => {
+                    void (async () => { for (const id of selected) await exportOne(id) })()
+                  }}><DownloadIcon size={13} /></IconButton>
+                </Tooltip>
+                <Tooltip label="删除所选">
+                  <IconButton label="删除所选" disabled={selected.size === 0} onClick={() => setBatchDeleteOpen(true)}><TrashIcon size={14} /></IconButton>
+                </Tooltip>
+                <Tooltip label="退出多选">
+                  <IconButton label="退出多选" onClick={exitSelectMode}><XIcon size={13} /></IconButton>
+                </Tooltip>
+              </>
+            ) : (
+              <>
+                <Tooltip label="多选会话">
+                  <IconButton label="多选会话" active={selectMode} onClick={() => { setSelectMode(!selectMode); setSelected(new Set()) }}>
+                    {MULTI_ICON}
+                  </IconButton>
+                </Tooltip>
+                <Tooltip label={asc ? '最新的在前' : '最早的在前'}>
+                  <IconButton label="切换排序" onClick={() => setAsc((v) => !v)}>
+                    <svg width={13} height={13} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4"><path d="M4 3v10m0 0l-2-2m2 2l2-2M10 13V3m0 0L8 5m2-2l2 2" /></svg>
+                  </IconButton>
+                </Tooltip>
+                <Tooltip label="新建对话">
+                  <IconButton label="新建会话" onClick={startNew}><PlusIcon size={13} /></IconButton>
+                </Tooltip>
+              </>
+            )}
+          </div>
+        </div>
+
+        {recentOpen ? (
+          <div className="sidebar__list" ref={listRef}>
+            {rows.length === 0 ? (
+              <div className="sidebar__empty">{query ? '没有匹配的会话' : '还没有会话，点击「新对话」开始'}</div>
+            ) : virtualize ? (
+              <div className="session-list__spacer" style={{ height: rowVirtualizer.getTotalSize(), position: 'relative' }}>
+                {rowVirtualizer.getVirtualItems().map((row) => (
+                  <div key={row.key} data-index={row.index} ref={rowVirtualizer.measureElement} className="session-list__row" style={{ position: 'absolute', top: 0, left: 0, width: '100%', transform: `translateY(${row.start}px)` }}>
+                    {renderSession(rows[row.index].session)}
+                  </div>
+                ))}
+              </div>
+            ) : rows.map((row) => <div key={row.session.id}>{renderSession(row.session)}</div>)}
+            {hiddenCount > 0 ? (
+              <button type="button" className="side-more" onClick={() => setShowAllRecent(true)}>
+                查看更多（{hiddenCount}）
+              </button>
+            ) : null}
+            {showAllRecent && !query && ordered.length > RECENT_LIMIT ? (
+              <button type="button" className="side-more" onClick={() => setShowAllRecent(false)}>收起</button>
+            ) : null}
+          </div>
+        ) : null}
+
+        {grouped.length > 0 && !query ? (
+          <>
+            <div className="side-section-title side-section-title--groups">分组</div>
+            <div className="side-groups">
+              {grouped.map((group) => (
+                <div key={group.name} className="side-group-folder">
+                  <button
+                    type="button"
+                    className="side-group-folder__head"
+                    title={group.name}
+                    aria-expanded={expandedGroups.has(group.name)}
+                    onClick={() => setExpandedGroups((prev) => {
+                      const next = new Set(prev)
+                      if (next.has(group.name)) next.delete(group.name)
+                      else next.add(group.name)
+                      return next
+                    })}
+                  >
+                    <FolderIcon size={14} />
+                    <span className="truncate">{group.name}</span>
+                    <span className="side-group-folder__count">{group.items.length}</span>
+                  </button>
+                  {expandedGroups.has(group.name)
+                    ? group.items.map((session) => renderSession(session, true))
+                    : null}
+                </div>
+              ))}
+            </div>
+          </>
+        ) : null}
+      </div>
+
+      <div className="sb-footer" ref={menuRef}>
+        {menuOpen ? (
+          <div className="sb-menu">
+            <div className="sb-menu__head">
+              <span className="sb-footer__avatar">F</span>
+              <span className="sb-menu__who">
+                <span className="sb-footer__name">本地工作区</span>
+                <span className="sb-footer__sub">数据保存在本机</span>
+              </span>
+            </div>
+            <div className="sb-menu__sep" />
+            <div className="sb-menu__label">工作区</div>
+            <button type="button" className={`sb-menu__item${view === 'models' ? ' sb-menu__item--active' : ''}`} onClick={() => navigate(() => setView('models'))}>
+              <span className="sb-menu__item-icon"><BoxIcon size={15} /></span>
+              <span className="sb-menu__item-text"><strong>模型库</strong><small>下载与管理本地模型</small></span>
+            </button>
+            <button type="button" className={`sb-menu__item${view === 'runtimes' ? ' sb-menu__item--active' : ''}`} onClick={() => navigate(() => setView('runtimes'))}>
+              <span className="sb-menu__item-icon"><WrenchIcon size={15} /></span>
+              <span className="sb-menu__item-text"><strong>运行时中心</strong><small>引擎版本与国内外镜像</small></span>
+            </button>
+            <button type="button" className={`sb-menu__item${view === 'mirrors' ? ' sb-menu__item--active' : ''}`} onClick={() => navigate(() => setView('mirrors'))}>
+              <span className="sb-menu__item-icon"><GlobeIcon size={15} /></span>
+              <span className="sb-menu__item-text"><strong>网络与换源</strong><small>一键加速 GitHub 与 Homebrew</small></span>
+            </button>
+            <button type="button" className={`sb-menu__item${view === 'diagnostics' ? ' sb-menu__item--active' : ''}`} onClick={() => navigate(() => setView('diagnostics'))}>
+              <span className="sb-menu__item-icon"><ActivityIcon size={15} /></span>
+              <span className="sb-menu__item-text"><strong>诊断中心</strong><small>运行状态与最近请求</small></span>
+            </button>
+            <button type="button" className={`sb-menu__item${view === 'settings' ? ' sb-menu__item--active' : ''}`} onClick={() => navigate(() => setView('settings'))}>
+              <span className="sb-menu__item-icon"><SettingsIcon size={15} /></span>
+              <span className="sb-menu__item-text"><strong>偏好设置</strong><small>推理、外观与数据</small></span>
+            </button>
+          </div>
+        ) : null}
+        <button
+          type="button"
+          className={`sb-footer__row${menuOpen ? ' sb-footer__row--open' : ''}`}
+          onClick={() => setMenuOpen((v) => !v)}
+        >
+          <span className="sb-footer__avatar">F</span>
+          <span className="sb-footer__meta">
+            <span className="sb-footer__name">本地工作区</span>
+            <span className="sb-footer__sub">数据保存在本机</span>
+          </span>
+          <ChevronDownIcon size={13} className="sb-footer__chevron" />
+        </button>
+      </div>
+
+      <Dialog
+        open={renameId !== null}
+        onOpenChange={(open) => { if (!open) setRenameId(null) }}
+        title="重命名会话"
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setRenameId(null)}>取消</Button>
+            <Button variant="primary" onClick={() => { if (renameId) void renameSession(renameId, renameText); setRenameId(null) }}>保存</Button>
+          </>
+        }
+      >
+        <input
+          className="input"
+          value={renameText}
+          autoFocus
+          onChange={(event) => setRenameText(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter' && renameId) { void renameSession(renameId, renameText); setRenameId(null) }
+          }}
+        />
+      </Dialog>
+
+      <ConfirmDialog
+        open={deleteId !== null}
+        onOpenChange={(open) => { if (!open) setDeleteId(null) }}
+        title="删除会话"
+        description="会话及其消息会从本机数据库中移除，该操作不可撤销。"
+        confirmText="删除"
+        onConfirm={() => { if (deleteId) void deleteSession(deleteId) }}
+      />
+
+      <ConfirmDialog
+        open={batchDeleteOpen}
+        onOpenChange={(open) => { if (!open) setBatchDeleteOpen(false) }}
+        title="批量删除会话"
+        description={`将删除所选的 ${selected.size} 个会话及其全部消息，该操作不可撤销。`}
+        confirmText={`删除 ${selected.size} 个`}
+        onConfirm={() => {
+          void deleteSessions([...selected]).then(() => { setBatchDeleteOpen(false); exitSelectMode() })
+        }}
+      />
+
+      {menu ? (
+        <SessionContextMenu
+          open
+          at={menu.at ?? undefined}
+          anchorRef={menuAnchorRef}
+          session={menu.session}
+          groups={groupNames}
+          currentGroup={folderTags[menu.session.id] ?? null}
+          onClose={() => setMenu(null)}
+          onRename={() => openRename(menu.session.id, menu.session.title)}
+          onExport={() => { void exportOne(menu.session.id) }}
+          onFork={() => { void forkSession(menu.session.id); dismiss() }}
+          onMoveToGroup={(name) => {
+            if (name) tagSessionFolder(menu.session.id, name)
+            else untagSessionFolder(menu.session.id)
+          }}
+          onCreateGroup={(name) => tagSessionFolder(menu.session.id, name)}
+          onDelete={() => setDeleteId(menu.session.id)}
+        />
+      ) : null}
+    </aside>
+  )
+}
