@@ -89,7 +89,8 @@
 
   /* ---------- 代码块与语法高亮（随主题切换） ---------- */
   --code-bg: #17151f;
-  --code-bg-header: rgba(233, 229, 255, 0.05);
+  /* 吸顶栏必须不透明：滚动时正文会从头部下面经过，半透明会透出代码文字 */
+  --code-bg-header: #201d2b;
   --syntax-keyword: #c792ea;
   --syntax-string: #8fe3a5;
   --syntax-number: #ffc65c;
@@ -237,7 +238,8 @@
 
   /* ---------- 代码块与语法高亮（浅色主题） ---------- */
   --code-bg: #f7f5fc;
-  --code-bg-header: rgba(52, 44, 76, 0.045);
+  /* 同深色主题：吸顶时需要不透明底色遮住从下方滚过的代码 */
+  --code-bg-header: #eeebf5;
   --syntax-keyword: #9b4fbf;
   --syntax-string: #2f8a3f;
   --syntax-number: #b57a09;

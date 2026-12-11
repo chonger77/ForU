@@ -119,27 +119,53 @@ pub async fn model_import(state: State<'_, AppState>, path: String) -> AppResult
     .await
 }
 
-/// 目录里是否只剩下「不能独立运行的配套文件」（mmproj / MTP / LoRA / 断点残留）。
-/// 删除主模型后据此回收整个模型文件夹；只要还有可运行模型或其他文件就返回 false。
-fn only_companion_weights(dir: &Path) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
+/// 是否是可随主模型一并删除的配套文件：MTP / LoRA 等附属权重、视觉投影，
+/// 以及下载断点留下的 `.part` / `.part.segN` / `.part.segmeta` / `.part.src` / `.foru-backup`。
+fn is_companion_or_partial(name: &str) -> bool {
+    let is_companion = name.to_ascii_lowercase().ends_with(".gguf")
+        && (scanner::is_mmproj_name(name) || crate::engine::compat::is_special_weight(name));
+    let is_partial = name.ends_with(".part")
+        || name.contains(".part.seg")
+        || name.ends_with(".part.src")
+        || name.ends_with(".foru-backup");
+    is_companion || is_partial
+}
+
+/// 删除主权重后回收模型目录：清掉残留的配套文件，再尝试移除空壳目录。
+///
+/// 主模型文件可能带一整个「包」：视觉投影、MTP/LoRA 附属权重，以及下载中断留下的
+/// 分段残留。它们都不能独立运行，必须随主模型一起清掉，否则留下无法使用的孤儿文件。
+///
+/// 安全边界：
+/// - 目录里若还有其它可独立运行的主 GGUF（多 quant 共存），投影等配套可能被它共享，
+///   一律不动，避免删掉别的模型还在用的文件。
+/// - 目录专属当前模型时只删识别出的配套/残留文件；README / 配置等用户文件保持不动，
+///   绝不整目录 `remove_dir_all`。
+fn cleanup_model_dir(dir: &Path) -> AppResult<()> {
+    let entries: Vec<_> = match std::fs::read_dir(dir) {
+        Ok(entries) => entries.flatten().collect(),
+        Err(_) => return Ok(()),
     };
-    let mut any = false;
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let is_companion = name.to_ascii_lowercase().ends_with(".gguf")
-            && (scanner::is_mmproj_name(&name) || crate::engine::compat::is_special_weight(&name));
-        let is_partial = name.ends_with(".part")
-            || name.contains(".part.seg")
-            || name.ends_with(".part.src")
-            || name.ends_with(".foru-backup");
-        if entry.path().is_dir() || !(is_companion || is_partial) {
+    let has_other_main = entries.iter().any(|entry| {
+        let path = entry.path();
+        if !path.is_file() {
             return false;
         }
-        any = true;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        name.to_ascii_lowercase().ends_with(".gguf") && !is_companion_or_partial(&name)
+    });
+    if has_other_main {
+        return Ok(());
     }
-    any
+    for entry in entries {
+        let path = entry.path();
+        if path.is_file() && is_companion_or_partial(&entry.file_name().to_string_lossy()) {
+            std::fs::remove_file(path)?;
+        }
+    }
+    // 配套文件清掉后目录已空则移除；仍有其它文件（README/配置）时保留。
+    let _ = std::fs::remove_dir(dir);
+    Ok(())
 }
 
 #[tauri::command]
@@ -174,29 +200,26 @@ pub async fn model_delete(
                             .parent()
                             .filter(|parent| scanner::is_gguf_bundle_dir(parent));
                         if let Some(dir) = package_dir {
+                            // 主权重 + 同目录投影权重一起删（投影不单独注册，是包的成员）。
                             for member in scanner::gguf_bundle_member_paths(dir) {
                                 if member.is_file() {
                                     std::fs::remove_file(&member)?;
                                 }
                             }
-                            // 目录已被清空则顺带移除空壳；仍有其它文件则保留。
-                            let _ = std::fs::remove_dir(dir);
+                            // 再清掉剩下的 MTP / LoRA 附属权重与下载断点残留，
+                            // 然后回收空目录；README / 配置等用户文件保持不动。
+                            cleanup_model_dir(dir)?;
                         } else if target.is_dir() {
                             // MLX / ONNX bundle：目录内容整体属于该模型，整目录删除。
                             std::fs::remove_dir_all(target)?;
                         } else if target.exists() {
                             std::fs::remove_file(target)?;
-                            // 每个模型独立成文件夹时，删掉最后一个模型后父目录会变空；
-                            // 只回收空目录，仍有其它文件（配置/附属权重）则保留。
+                            // 每个模型独立成文件夹时，配套文件（mmproj / MTP / LoRA /
+                            // 断点残留）无法独立运行，随主模型一起回收。README / 配置等
+                            // 用户文件保留，不碰 models 根目录本身。
                             if let Some(parent) = target.parent() {
                                 if parent != models_dir.as_path() && parent.starts_with(&models_dir) {
-                                    // 目录里只剩配套权重（mmproj / MTP / LoRA / 断点残留）时，
-                                    // 它们无法独立运行，随主模型一起回收，避免留下空壳文件夹。
-                                    if only_companion_weights(parent) {
-                                        std::fs::remove_dir_all(parent)?;
-                                    } else {
-                                        let _ = std::fs::remove_dir(parent);
-                                    }
+                                    cleanup_model_dir(parent)?;
                                 }
                             }
                         }
@@ -284,4 +307,68 @@ pub async fn model_external(state: State<'_, AppState>) -> AppResult<serde_json:
         "ollama": ollama_models,
         "lmstudio": lmstudio_models,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("foru-model-delete-{tag}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// 删除主模型后（主权重已被删），同目录的 MTP / 下载断点残留必须一并清理，
+    /// 不留孤儿文件。
+    #[test]
+    fn cleanup_removes_companions_and_partial_downloads() {
+        let dir = temp_dir("companions");
+        // 主权重此刻已被 model_delete 删除，目录里只剩配套文件。
+        std::fs::write(dir.join("mtp-model-Q4_K_M.gguf"), vec![0u8; 3]).unwrap();
+        std::fs::write(dir.join("model-Q4_K_M.gguf.part"), vec![0u8; 2]).unwrap();
+        std::fs::write(dir.join("model-Q4_K_M.gguf.part.seg0"), vec![0u8; 2]).unwrap();
+        std::fs::write(dir.join("model-Q4_K_M.gguf.part.src"), vec![0u8; 2]).unwrap();
+
+        cleanup_model_dir(&dir).unwrap();
+
+        assert!(!dir.join("mtp-model-Q4_K_M.gguf").exists(), "MTP 附属权重应随主模型删除");
+        assert!(!dir.join("model-Q4_K_M.gguf.part").exists(), "断点残留应清理");
+        assert!(!dir.join("model-Q4_K_M.gguf.part.seg0").exists(), "分段残留应清理");
+        assert!(!dir.join("model-Q4_K_M.gguf.part.src").exists(), "来源残留应清理");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 视觉投影要一起清掉，但 README / 配置等用户文件必须保留。
+    #[test]
+    fn cleanup_removes_projector_but_keeps_user_files() {
+        let dir = temp_dir("keep-user-files");
+        std::fs::write(dir.join("mmproj-model-f16.gguf"), vec![0u8; 3]).unwrap();
+        std::fs::write(dir.join("README.md"), b"notes").unwrap();
+        std::fs::write(dir.join("config.json"), b"{}").unwrap();
+
+        cleanup_model_dir(&dir).unwrap();
+
+        assert!(!dir.join("mmproj-model-f16.gguf").exists(), "投影应随主模型删除");
+        assert!(dir.join("README.md").is_file(), "README 是用户文件，不能删");
+        assert!(dir.join("config.json").is_file(), "配置是用户文件，不能删");
+        assert!(dir.is_dir(), "目录里有用户文件时不回收目录");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 多 quant 共存时目录不属于单一模型：任何配套文件都不能动（投影可能被其它 quant 使用）。
+    #[test]
+    fn cleanup_keeps_companions_when_other_main_weights_exist() {
+        let dir = temp_dir("multi-quant");
+        std::fs::write(dir.join("model-Q8_0.gguf"), vec![0u8; 9]).unwrap();
+        std::fs::write(dir.join("mmproj-model-f16.gguf"), vec![0u8; 3]).unwrap();
+        std::fs::write(dir.join("mtp-model-Q8_0.gguf"), vec![0u8; 3]).unwrap();
+
+        cleanup_model_dir(&dir).unwrap();
+
+        assert!(dir.join("model-Q8_0.gguf").is_file());
+        assert!(dir.join("mmproj-model-f16.gguf").is_file(), "多 quant 时投影可能被共享，不能删");
+        assert!(dir.join("mtp-model-Q8_0.gguf").is_file(), "多 quant 时附属权重可能被共享，不能删");
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

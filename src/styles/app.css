@@ -873,7 +873,7 @@ a {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: var(--space-6) var(--space-6) var(--space-4);
+  padding: var(--space-6) var(--space-6) var(--space-8);
 }
 
 /* 回到底部：贴底时隐藏，上滑远离底部时浮现的圆形按钮。
@@ -1146,6 +1146,10 @@ a {
 }
 
 .code-block__head {
+  /* 长代码块滚动时语言栏吸顶，复制按钮始终可点；未滚到顶部时保持原位 */
+  position: sticky;
+  top: 0;
+  z-index: 2;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1158,6 +1162,7 @@ a {
   color: var(--color-text-muted);
   font-family: var(--font-mono);
   font-size: var(--text-2xs);
+  box-shadow: 0 1px 0 var(--color-border-subtle);
 }
 
 .code-block__head + pre {
@@ -1254,6 +1259,52 @@ a {
 .hljs-operator,
 .hljs-meta {
   color: var(--syntax-operator);
+}
+
+/* XML/HTML/Vue 单文件组件：标签尖括号走弱化色，标签名用强调色，属性名复用 string 色。
+   <script> 内的 JS 由 highlight.js 以无前缀类（如 .keyword/.string）输出，见下方补充规则。 */
+.hljs-tag {
+  color: var(--syntax-comment);
+}
+
+.hljs-name,
+.hljs-selector-class,
+.hljs-selector-id {
+  color: var(--syntax-keyword);
+}
+
+/* highlight.js 内嵌语言（vue 的 <script> 段）生成的类不带 hljs- 前缀 */
+.markdown pre .keyword,
+.markdown pre .literal {
+  color: var(--syntax-keyword);
+}
+
+.markdown pre .string,
+.markdown pre .attr,
+.markdown pre .template-tag {
+  color: var(--syntax-string);
+}
+
+.markdown pre .number,
+.markdown pre .symbol,
+.markdown pre .bullet {
+  color: var(--syntax-number);
+}
+
+.markdown pre .comment {
+  color: var(--syntax-comment);
+  font-style: italic;
+}
+
+.markdown pre .title,
+.markdown pre .title\.function_,
+.markdown pre .function {
+  color: var(--syntax-function);
+}
+
+.markdown pre .built_in,
+.markdown pre .type {
+  color: var(--syntax-type);
 }
 
 /* ---------- 思考块 / 工具卡 ---------- */
@@ -3684,7 +3735,7 @@ select.input option {
 }
 
 .message-list {
-  padding: var(--space-8) var(--space-8) var(--space-5);
+  padding: var(--space-8) var(--space-8) var(--space-8);
 }
 
 /* 长对话上下文截断提示：克制的说明行，不做卡片不加图标 */

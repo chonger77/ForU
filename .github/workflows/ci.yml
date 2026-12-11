@@ -29,6 +29,22 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # Tauri v2 依赖 GTK / WebKit2GTK；缺这些系统库时 glib-sys 的 build script
+      # 会因找不到 glib-2.0.pc 而失败（pkg-config: Package glib-2.0 not found）。
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: "1.90"

@@ -12,6 +12,14 @@
 import { useCallback, useSyncExternalStore } from 'react'
 
 type RehypePlugin = typeof import('rehype-highlight').default
+type RehypePluginEntry = RehypePlugin | [RehypePlugin, { aliases: Record<string, string[]> }]
+
+/**
+ * lowlight 的 common 词法集里没有 `vue` 这个别名，vue 单文件组件的语法本质是
+ * XML/HTML（<template> 标签 + <script> 内嵌 JS），所以把 vue 注册成 xml 的别名。
+ * 这样 ```vue 代码块就能拿到 hljs 高亮，而不是一片纯色。
+ */
+const HIGHLIGHT_OPTIONS = { aliases: { xml: ['vue'] } }
 
 /** 已加载的高亮插件；null 表示尚未加载完成。 */
 let highlightPlugin: RehypePlugin | null = null
@@ -19,7 +27,7 @@ let highlightPlugin: RehypePlugin | null = null
  * 高亮插件数组：模块级常量身份。
  * react-markdown 每次渲染都会重建处理器，插件数组换引用会让它白白重跑一遍。
  */
-let highlightRehypePlugins: RehypePlugin[] = []
+let highlightRehypePlugins: RehypePluginEntry[] = []
 let highlightLoading: Promise<void> | null = null
 const highlightListeners = new Set<() => void>()
 
@@ -40,7 +48,7 @@ function loadHighlight(): Promise<void> {
     highlightLoading = import('rehype-highlight')
       .then((mod) => {
         highlightPlugin = mod.default
-        highlightRehypePlugins = [mod.default]
+        highlightRehypePlugins = [[mod.default, HIGHLIGHT_OPTIONS]]
         highlightListeners.forEach((listener) => listener())
       })
       .catch(() => {
@@ -73,7 +81,7 @@ export function useHighlightPlugin(enabled: boolean): RehypePlugin | null {
 }
 
 /** 当前生效的高亮插件数组（未加载时为空数组）。 */
-export function getHighlightRehypePlugins(): RehypePlugin[] {
+export function getHighlightRehypePlugins(): RehypePluginEntry[] {
   return highlightRehypePlugins
 }
 
