@@ -14,9 +14,10 @@ pub async fn catalog_search(
     state: State<'_, AppState>,
     query: String,
     source: Option<String>,
+    page: Option<u32>,
 ) -> AppResult<Vec<OnlineModel>> {
     let source = source.unwrap_or_else(|| "both".into());
-    catalog::search(&state.http, &query, &source).await
+    catalog::search(&state.http, &query, &source, page.unwrap_or(1).max(1)).await
 }
 
 #[tauri::command]

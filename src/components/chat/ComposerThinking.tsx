@@ -64,10 +64,10 @@ export function ComposerThinking() {
         onClick={() => setOpen((v) => !v)}
       >
         <BrainIcon size={13} />
-        <span className="thinking-chip__label">思考</span>
         <span className="thinking-chip__value">{unsupported ? '不支持' : valueLabel}</span>
+        {/* 临时覆盖不再挂文字角标，一个小圆点足够。 */}
         {!unsupported && resolved.source !== 'global' ? (
-          <span className="thinking-chip__scope">{sourceLabel}</span>
+          <span className="thinking-chip__dot" aria-hidden />
         ) : null}
         <ChevronDownIcon size={10} />
       </button>

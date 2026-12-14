@@ -17,8 +17,8 @@ import { ComposerModeSwitch } from './ComposerModeSwitch'
 import { ComposerContext } from './ComposerContext'
 import { ComposerQueue } from './ComposerQueue'
 import { ComposerThinking } from './ComposerThinking'
+import { ComposerWorkspace } from './ComposerWorkspace'
 import { ContextMeter } from './ContextMeter'
-import { GroupPicker } from './GroupPicker'
 import { QuickPromptStrip } from './QuickPromptStrip'
 
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024
@@ -73,7 +73,6 @@ export const Composer = memo(function Composer({ onSend }: { onSend: (text: stri
   const stop = useChatStore((s) => s.stop)
   const enqueueSend = useChatStore((s) => s.enqueueSend)
   const engine = useModelsStore((s) => s.engine)
-  const activeId = useModelsStore((s) => s.activeId)
   const busyId = useModelsStore((s) => s.busyId)
   const toast = useUiStore((s) => s.toast)
   const composerAction = useUiStore((s) => s.composerAction)
@@ -91,7 +90,6 @@ export const Composer = memo(function Composer({ onSend }: { onSend: (text: stri
   const [quickOpen, setQuickOpen] = useState(false)
   const dragDepth = useRef(0)
   const compactGeneration = streaming && !draft && pendingImages.length === 0 && stagedIds.length === 0
-  const modelMissing = !activeId && !engine.modelName && engine.state === 'idle'
   const workspacePath = useChatStore((s) => s.sessionConfig?.workspacePath ?? '')
   const agentMode = useChatStore((s) => s.sessionConfig?.agentMode ?? false)
   // @ 文件引用：候选列表按会话缓存，避免每次按键都扫一遍工作区。
@@ -240,7 +238,8 @@ export const Composer = memo(function Composer({ onSend }: { onSend: (text: stri
    * `@` 必须在行首或空白之后，查询里不含空白，避免邮箱地址和代码注解误触发。
    */
   const syncMention = (text: string, caret: number) => {
-    if (!workspacePath || !currentId) {
+    // @ 引用工作区文件属于 Agent 能力：纯对话模式不触发。
+    if (!agentMode || !workspacePath || !currentId) {
       setMention(null)
       return
     }
@@ -438,18 +437,7 @@ export const Composer = memo(function Composer({ onSend }: { onSend: (text: stri
           <div className="composer__drop-overlay">松开以添加文件 / 图片到当前对话</div>
         ) : null}
 
-        {pendingImages.length > 0 && engine.state === 'ready' && !engine.capabilities.vision ? (
-          <div className="composer__context">
-            <span
-              className="composer__context-chip composer__context-chip--warn"
-              title="当前模型不支持图片输入；切换到视觉模型，或在模型库下载主模型 + 视觉投影（mmproj*.gguf）后重新加载"
-            >
-              当前模型不支持看图 · 发送前请切换
-            </span>
-          </div>
-        ) : null}
-
-        {/* 待发送的文件 / 图片：一行胶囊，点开才看细节，不再是一块常驻面板。 */}
+        {/* 待发送的文件 / 图片与视觉不支持提示：统一收成单条紧凑上下文区，支持一键清空。 */}
         <ComposerContext />
 
         <textarea
@@ -460,11 +448,11 @@ export const Composer = memo(function Composer({ onSend }: { onSend: (text: stri
           placeholder={
             streaming
               ? (compactGeneration ? '正在生成…' : '输入后按 Enter 加入队列，本轮结束后自动发送…')
-              : modelMissing
-                ? '给 ForU 发消息…（可粘贴截图、拖入文件）'
-                : pendingImages.length > 0
-                  ? '补充说明这张图片（可直接发送）…'
-                  : '给 ForU 发消息…（可粘贴截图、拖入文件）'
+              : pendingImages.length > 0
+                ? '补充说明这张图片（可直接发送）…'
+                : agentMode
+                  ? '给 ForU 发消息，@ 引用文件或拖入附件…'
+                  : '给 ForU 发消息…'
           }
           onChange={(event) => {
             const value = event.target.value.slice(0, MAX_MESSAGE_CHARS)
@@ -572,7 +560,8 @@ export const Composer = memo(function Composer({ onSend }: { onSend: (text: stri
                     textareaRef.current?.focus()
                   }}
                 />
-                <GroupPicker />
+                {/* 工作区目录胶囊：仅 Agent 模式或已挂载目录时出现，点开换/移除目录。 */}
+                <ComposerWorkspace />
                 <ComposerThinking />
                 {/* 批准方式只在 Agent 编码模式出现：对话模式没有文件操作可审批。 */}
                 {workspacePath && agentMode ? <ComposerAgentMode /> : null}
@@ -582,20 +571,11 @@ export const Composer = memo(function Composer({ onSend }: { onSend: (text: stri
             {pendingImages.length > 0 ? (
               <span className="composer__hint">{pendingImages.length} 张图片待发送</span>
             ) : null}
-
-            {/* 上下文占用：与「能力开关」同处工具栏左侧，收成一个紧凑指示器，
-                不再在输入框上方横铺一条占满整宽的进度条。 */}
-            <ContextMeter />
           </div>
           <div className="composer__actions">
-            {/* 能力开关（工具 / 搜索 / 思考）已移到会话头部右上角：
-                这里只留与「输入 + 发送」直接相关的控件。 */}
+            {/* 上下文占用移到发送按钮左侧：只留进度条 + 百分比，点开仍是完整记忆面板。 */}
+            <ContextMeter />
             {draft.length > 2000 ? <span className="composer__hint">{draft.length} 字</span> : null}
-            {/* 常驻长提示会和左侧模式开关、右侧发送按钮挤在同一行抢注意力；
-                只留最短结论，完整说明交给悬停提示。 */}
-            {!streaming ? (
-              <span className="composer__hint composer__shortcut-hint" title="Enter 发送 · Shift + Enter 换行">Enter 发送</span>
-            ) : null}
             {streaming ? (
               <>
                 {/* 生成中发送 = 排队：进队列面板，本轮结束后自动补发。 */}

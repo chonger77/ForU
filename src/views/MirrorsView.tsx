@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { save } from '@tauri-apps/plugin-dialog'
 import { errorMessage, ipc } from '../lib/ipc'
 import type {
@@ -16,7 +16,6 @@ import { useGithubAccelStore } from '../stores/githubAccel'
 import { useUiStore } from '../stores/ui'
 import {
   AlertIcon,
-  CheckIcon,
   ChevronRightIcon,
   ClockIcon,
   CopyIcon,
@@ -71,31 +70,13 @@ function formatApplied(raw: string): string {
   return Number.isNaN(date.getTime()) ? raw : date.toLocaleString('zh-CN', { hour12: false, month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
 }
 
+/** 说明文字收进 title tooltip，行内只留标签，保持紧凑密度。 */
 function ToggleRow({ label, desc, checked, onChange }: { label: string; desc?: string; checked: boolean; onChange: (v: boolean) => void }) {
   return (
-    <div className="mx-toggle">
-      <div className="mx-toggle__text">
-        <div className="mx-toggle__label">{label}</div>
-        {desc ? <div className="mx-toggle__desc">{desc}</div> : null}
-      </div>
+    <div className="mx-toggle" title={desc}>
+      <span className="mx-toggle__label">{label}</span>
       <Switch label={label} checked={checked} onCheckedChange={onChange} />
     </div>
-  )
-}
-
-function TaskCard({ step, title, desc, aside, children }: { step: string; title: string; desc: string; aside?: ReactNode; children: ReactNode }) {
-  return (
-    <section className="mx-card">
-      <div className="mx-card__head">
-        <span className="mx-card__step">{step}</span>
-        <div className="mx-card__title">
-          <h2>{title}</h2>
-          <p>{desc}</p>
-        </div>
-        {aside ? <div className="mx-card__aside">{aside}</div> : null}
-      </div>
-      <div className="mx-card__body">{children}</div>
-    </section>
   )
 }
 
@@ -112,10 +93,11 @@ function ProbeBadge({ result, loading }: { result?: MirrorProbeResult; loading?:
 function MirrorsSkeleton() {
   return (
     <div className="mx-skeleton" aria-busy="true" aria-label="正在加载网络与换源">
-      <div className="mx-skeleton__hero"><span /><span /><span /><i /></div>
-      <div className="mx-skeleton__card"><span /><span /><span /></div>
-      <div className="mx-skeleton__card"><span /><span /><span /></div>
-      <div className="mx-skeleton__card"><span /><span /><span /></div>
+      <div className="mx-skeleton__head"><span /><span /></div>
+      <div className="mx-skeleton__bar" />
+      <div className="mx-skeleton__card" />
+      <div className="mx-skeleton__card" />
+      <div className="mx-skeleton__card" />
     </div>
   )
 }
@@ -135,7 +117,6 @@ export function MirrorsView() {
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState('')
   const [ghInput, setGhInput] = useState('')
-  const [showSources, setShowSources] = useState(false)
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const [showPreview, setShowPreview] = useState(false)
   const [showConflicts, setShowConflicts] = useState(false)
@@ -416,7 +397,13 @@ export function MirrorsView() {
   const planStale = !!plan && planSignature !== signature
   const blocked = !!busy
 
-  if (loading && !catalog) return <div className="mx-view"><MirrorsSkeleton /></div>
+  if (loading && !catalog) {
+    return (
+      <div className="mx-view">
+        <div className="mx-col"><MirrorsSkeleton /></div>
+      </div>
+    )
+  }
   if (loadError || !catalog || !status || !config) {
     return (
       <div className="mx-view">
@@ -432,62 +419,60 @@ export function MirrorsView() {
 
   return (
     <div className="mx-view" data-view="mirrors">
-      <header className="mx-hero">
-        <div className="mx-hero__copy">
-          <h1>网络与换源</h1>
-          <p>GitHub 加速、Homebrew 与开发工具镜像统一管理。所有改动只写入 ForU 托管区块，自动备份，随时可回滚。</p>
-          <div className="mx-hero__action">
+      <div className="mx-col">
+        <header className="mx-head">
+          <div className="mx-head__text">
+            <h1 className="mx-head__title">网络与换源</h1>
+            <p className="mx-head__desc">GitHub 加速与开发工具国内源统一管理，只写入托管区块，随时可回滚。</p>
+          </div>
+          <div className="mx-head__actions">
             <Button variant="primary" loading={busy === 'full'} disabled={blocked} onClick={() => void applyWith(recommendedConfig(config), '一键全量配置')}>
               <ZapIcon size={14} /> 一键全量配置
             </Button>
             <Button variant="outline" disabled={blocked} onClick={() => setConfirm({ kind: 'official' })}>恢复官方源</Button>
           </div>
-          <div className="mx-hero__hint"><CheckIcon size={12} /> 推荐国内网络 · 自动备份 · 新开终端生效</div>
-        </div>
-        <div className="mx-status" aria-label="当前状态">
-          <div className="mx-status__head">
-            <span>当前配置</span>
-            <Badge tone={dirty ? 'warning' : 'success'}>{dirty ? '有未应用更改' : '已应用'}</Badge>
-          </div>
-          <div className="mx-status__grid">
-            <div className="mx-status__item">
-              <span className="mx-status__key">GitHub 加速</span>
-              <strong className={githubOn ? 'is-on' : ''}>{githubOn ? presetLabel('github') : '未启用'}</strong>
-            </div>
-            <div className="mx-status__item">
-              <span className="mx-status__key">国内源</span>
-              <strong>{configuredCount}<small> / 7 已启用</small></strong>
-            </div>
-            <div className="mx-status__item">
-              <span className="mx-status__key">Homebrew</span>
-              <strong>{status.brewInstalled ? (brewOn ? presetLabel('homebrew') : '官方源') : '未检测到'}</strong>
-            </div>
-            <div className="mx-status__item">
-              <span className="mx-status__key">最近应用</span>
-              <strong>{formatApplied(status.appliedAt)}</strong>
-            </div>
-          </div>
-          <div className="mx-status__foot"><ClockIcon size={12} /> 已保留 {status.backupCount} 份备份{status.restoredAt ? ' · 最近已回滚' : ''}</div>
-        </div>
-      </header>
+        </header>
 
-      {dirty ? (
-        <div className="mx-dirty" role="status">
-          <div className="mx-dirty__icon"><AlertIcon size={16} /></div>
-          <div className="mx-dirty__copy">
-            <strong>{pendingChanges.length} 项更改尚未应用</strong>
-            <span>{pendingChanges.slice(0, 4).join('、')}{pendingChanges.length > 4 ? ` 等 ${pendingChanges.length} 项` : ''}</span>
-          </div>
-          <div className="mx-dirty__actions">
-            <Button size="sm" disabled={blocked} onClick={() => setConfig(status.config)}>撤销</Button>
-            <Button size="sm" variant="primary" loading={busy === 'apply'} disabled={blocked} onClick={() => void applyWith(config, '应用更改')}>应用更改</Button>
-          </div>
+        <div className="mx-statebar" aria-label="当前状态">
+          <span className="mx-statebar__item">
+            <span className="mx-statebar__key">GitHub 加速</span>
+            <strong className={githubOn ? 'is-on' : ''}>{githubOn ? presetLabel('github') : '未启用'}</strong>
+          </span>
+          <span className="mx-statebar__item">
+            <span className="mx-statebar__key">国内源</span>
+            <strong>{configuredCount} / 7</strong>
+          </span>
+          <span className="mx-statebar__item">
+            <span className="mx-statebar__key">Homebrew</span>
+            <strong>{status.brewInstalled ? (brewOn ? presetLabel('homebrew') : '官方源') : '未检测到'}</strong>
+          </span>
+          <span className="mx-statebar__item">
+            <span className="mx-statebar__key">最近应用</span>
+            <strong>{formatApplied(status.appliedAt)}</strong>
+          </span>
+          <span className="mx-statebar__tail" title={`已保留 ${status.backupCount} 份备份${status.restoredAt ? ' · 最近已回滚' : ''}`}>
+            <ClockIcon size={12} /> {status.backupCount} 份备份
+          </span>
+          <Badge tone={dirty ? 'warning' : 'success'}>{dirty ? '有未应用更改' : '已应用'}</Badge>
         </div>
-      ) : null}
 
-      <div className="mx-cards">
-        <TaskCard step="01" title="打开 GitHub" desc="粘贴仓库、Release 或 Raw 链接，通过当前网关在浏览器打开。"
-          aside={<ProbeBadge result={ghProbe} loading={probing} />}>
+        {dirty ? (
+          <div className="mx-dirty" role="status">
+            <span className="mx-dirty__icon"><AlertIcon size={14} /></span>
+            <strong className="mx-dirty__count">{pendingChanges.length} 项更改尚未应用</strong>
+            <span className="mx-dirty__list">{pendingChanges.slice(0, 4).join('、')}{pendingChanges.length > 4 ? ` 等 ${pendingChanges.length} 项` : ''}</span>
+            <span className="mx-dirty__actions">
+              <Button size="sm" disabled={blocked} onClick={() => setConfig(status.config)}>撤销</Button>
+              <Button size="sm" variant="primary" loading={busy === 'apply'} disabled={blocked} onClick={() => void applyWith(config, '应用更改')}>应用更改</Button>
+            </span>
+          </div>
+        ) : null}
+
+        <section className="mx-panel">
+          <div className="mx-panel__head">
+            <h2>GitHub 加速</h2>
+            <ProbeBadge result={ghProbe} loading={probing} />
+          </div>
           <div className="mx-gh__input">
             <div className="mx-gh__field">
               <SearchIcon size={14} />
@@ -504,20 +489,20 @@ export function MirrorsView() {
           {ghInput && accelerated ? (
             <div className="mx-gh__result"><span>加速地址</span><code title={accelerated}>{accelerated}</code></div>
           ) : ghInput && githubHomeInput ? (
-            <div className="mx-gh__error"><AlertIcon size={13} /> 网关不代理 GitHub 首页，请粘贴仓库 / Release / Raw 链接，或点下方「官网直连」。</div>
+            <div className="mx-gh__error"><AlertIcon size={13} /> 网关不代理 GitHub 首页，请粘贴仓库 / Release / Raw 链接，或点「官网直连」。</div>
           ) : ghInput ? (
             <div className="mx-gh__error"><AlertIcon size={13} /> 这不是 GitHub 链接，仅支持 github.com / raw / gist。</div>
           ) : (
-            <div className="mx-gh__empty"><InfoIcon size={13} /> 支持仓库、Release、Raw 文件；也可直接输入 <code>octocat/Hello-World</code>。</div>
+            <div className="mx-gh__empty">支持仓库 / Release / Raw，也可输入 <code>octocat/Hello-World</code>。</div>
           )}
           <div className="mx-gh__gateway">
-            <label htmlFor="mx-github-source">加速网关</label>
+            <label htmlFor="mx-github-source">网关</label>
             <select id="mx-github-source" className="input input--sm" value={config.github} onChange={(event) => setSource('github', event.target.value)}>
               {githubPresets.map((preset) => <option key={preset.id} value={preset.id}>{preset.label}</option>)}
               <option value="custom">自定义地址</option>
             </select>
             {config.github === 'custom' ? (
-              <input className="input input--sm mx-gh__custom" value={config.custom.github ?? ''} placeholder="https://proxy.example.com"
+              <input className="input input--sm" value={config.custom.github ?? ''} placeholder="https://proxy.example.com"
                 aria-label="自定义 GitHub 网关" onChange={(event) => setConfig((prev) => prev ? { ...prev, custom: { ...prev.custom, github: event.target.value } } : prev)} />
             ) : null}
             <Button size="sm" variant="outline" loading={busy === 'probe'} disabled={blocked || !githubProbeUrl} onClick={() => void runProbe([githubProbeUrl])}>测速</Button>
@@ -525,148 +510,144 @@ export function MirrorsView() {
             {config.github !== status.config.github ? <Badge tone="warning">未应用</Badge> : null}
           </div>
           <div className="mx-gh__links">
-            <span>常用：</span>
+            <span>常用</span>
             <button type="button" onClick={() => openExternal(accelerateGithubUrl('https://github.com/octocat/Hello-World', githubPrefix) ?? 'https://github.com/octocat/Hello-World')}>示例仓库</button>
             <button type="button" onClick={() => openExternal(accelerateGithubUrl('https://raw.githubusercontent.com/octocat/Hello-World/master/README', githubPrefix) ?? '')}>Raw 示例</button>
             <button type="button" onClick={() => openExternal(accelerateGithubUrl('https://github.com/octocat/Hello-World/releases', githubPrefix) ?? '')}>Release 示例</button>
             <button type="button" onClick={() => openExternal('https://github.com')}>官网直连</button>
           </div>
-        </TaskCard>
+        </section>
 
-        <TaskCard step="02" title="配置国内源" desc="Homebrew、Python、Node、Rust、Go、Hugging Face 一次配好。"
-          aside={<button type="button" className="mx-text-btn" onClick={() => setShowSources((value) => !value)}>{showSources ? '收起自定义' : '自定义源'}</button>}>
-          <div className="mx-sources">
-            {catalog.categories.filter((category) => category.id !== 'github').map((category) => (
-              <div className="mx-source" key={category.id}>
-                <span className="mx-source__name">{category.label}</span>
-                <strong className="mx-source__value">{presetLabel(category.id)}</strong>
-                <span className={`mx-source__dot ${currentId(category.id) === 'official' ? 'is-official' : 'is-on'}`} />
-              </div>
-            ))}
+        <section className="mx-panel">
+          <div className="mx-panel__head">
+            <h2>国内源</h2>
+            <Button size="sm" variant="ghost" loading={busy === 'probe'} disabled={blocked} onClick={() => void runProbe(catalog.presets.map((preset) => preset.probe))}>测速全部候选</Button>
           </div>
-          {showSources ? (
-            <div className="mx-sources-edit">
-              {catalog.categories.filter((category) => category.id !== 'github').map((category) => {
-                const id = currentId(category.id)
-                const preset = catalog.presets.find((item) => item.category === category.id && item.id === id)
-                const probe = preset ? probeOf(preset.probe) : undefined
-                return (
-                  <div className="mx-source-edit" key={category.id}>
-                    <div className="mx-source-edit__row">
-                      <label htmlFor={`mx-source-${category.id}`}>{category.label}</label>
-                      <select id={`mx-source-${category.id}`} className="input input--sm" value={id} onChange={(event) => setSource(category.id, event.target.value)}>
-                        {catalog.presets.filter((item) => item.category === category.id).map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}
-                        <option value="custom">自定义地址</option>
-                      </select>
-                      {preset ? <button type="button" className="mx-icon-btn" title={`测速 ${category.label}`} aria-label={`测速 ${category.label}`} disabled={blocked} onClick={() => void runProbe([preset.probe])}><WrenchIcon size={13} /></button> : null}
-                      <ProbeBadge result={probe} loading={busy === 'probe' && probing} />
-                    </div>
-                    {id === 'custom' ? (
-                      <input className="input input--sm" value={config.custom[category.id] ?? ''} placeholder="https://mirror.example.com"
-                        aria-label={`${category.label}自定义地址`} onChange={(event) => setConfig((prev) => prev ? { ...prev, custom: { ...prev.custom, [category.id]: event.target.value } } : prev)} />
-                    ) : null}
-                  </div>
-                )
-              })}
-              <div className="mx-sources-edit__actions">
-                <Button size="sm" variant="primary" disabled={!dirty || blocked} loading={busy === 'apply'} onClick={() => void applyWith(config, '应用更改')}>应用更改</Button>
-                <Button size="sm" variant="outline" disabled={blocked} loading={busy === 'probe'} onClick={() => void runProbe(catalog.presets.map((preset) => preset.probe))}>测速全部候选</Button>
+          <div className="mx-srcs">
+            {catalog.categories.filter((category) => category.id !== 'github').map((category) => {
+              const id = currentId(category.id)
+              const preset = catalog.presets.find((item) => item.category === category.id && item.id === id)
+              const probe = preset ? probeOf(preset.probe) : undefined
+              return (
+                <div className="mx-src" key={category.id}>
+                  <span className={`mx-src__dot ${id === 'official' ? '' : 'is-on'}`} />
+                  <span className="mx-src__name">{category.label}</span>
+                  <strong className="mx-src__value" title={preset?.home ?? '官方源'}>{presetLabel(category.id)}</strong>
+                  <span className={`mx-src__probe${probe ? probe.ok ? ' is-ok' : ' is-bad' : ''}`} title={probe ? probe.error || `${probe.url} · HTTP ${probe.status}` : undefined}>
+                    {probe ? (probe.ok ? `${probe.latencyMs}ms` : '不可达') : busy === 'probe' && probing && preset ? '…' : ''}
+                  </span>
+                  <select className="input input--sm mx-src__select" id={`mx-source-${category.id}`} aria-label={`${category.label}源`} value={id} onChange={(event) => setSource(category.id, event.target.value)}>
+                    {catalog.presets.filter((item) => item.category === category.id).map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}
+                    <option value="custom">自定义地址</option>
+                  </select>
+                  {preset ? (
+                    <button type="button" className="mx-icon-btn" title={`测速 ${category.label}`} aria-label={`测速 ${category.label}`} disabled={blocked} onClick={() => void runProbe([preset.probe])}><WrenchIcon size={13} /></button>
+                  ) : <span className="mx-src__slot" aria-hidden="true" />}
+                  {id === 'custom' ? (
+                    <input className="input input--sm mx-src__custom" value={config.custom[category.id] ?? ''} placeholder="https://mirror.example.com"
+                      aria-label={`${category.label}自定义地址`} onChange={(event) => setConfig((prev) => prev ? { ...prev, custom: { ...prev.custom, [category.id]: event.target.value } } : prev)} />
+                  ) : null}
+                </div>
+              )
+            })}
+          </div>
+        </section>
+
+        <section className="mx-panel">
+          <div className="mx-panel__head">
+            <h2>Homebrew 缓存</h2>
+          </div>
+          <div className="mx-cache">
+            <strong className="mx-cache__size">{cache?.exists ? formatBytes(cache.bytes) : '—'}</strong>
+            <span className="mx-cache__meta">{cache?.exists ? `${cache.fileCount} 个文件` : '未检测到缓存'}</span>
+            <code className="mx-cache__path" title={cache?.exists ? cache.path : cacheError || '未检测到 Homebrew 缓存'}>{cache?.exists ? cache.path : cacheError}</code>
+            <span className="mx-cache__tools">
+              <Button size="sm" variant="ghost" disabled={blocked} onClick={() => {
+                setBusy('cache')
+                void ipc.mirrorCacheScan().then((next) => { setCache(next); setCacheError('') }).catch((error) => setCacheError(errorMessage(error))).finally(() => setBusy(''))
+              }}><RefreshIcon size={12} /> 刷新</Button>
+              <Button size="sm" variant="danger" disabled={!cache?.exists || blocked} onClick={() => setConfirm({ kind: 'clean' })}><TrashIcon size={13} /> 清理缓存</Button>
+            </span>
+          </div>
+          <ToggleRow label="同时清理下载残留" desc="移到废纸篓，可恢复；仅清理 Homebrew 判定过期的缓存。" checked={cleanDownloads} onChange={setCleanDownloads} />
+        </section>
+
+        <section className="mx-advanced">
+          <button type="button" className="mx-advanced__toggle" onClick={() => setAdvancedOpen((value) => !value)} aria-expanded={advancedOpen}>
+            <span><WrenchIcon size={14} /> 高级设置</span>
+            <ChevronRightIcon size={14} className={advancedOpen ? 'is-open' : ''} />
+          </button>
+          {advancedOpen ? (
+            <div className="mx-advanced__body">
+              <div className="mx-advanced__group">
+                <div className="mx-advanced__group-head"><h3>写入范围</h3><Badge tone={planPending || planStale ? 'warning' : 'neutral'}>{planPending || planStale ? '计划更新中' : '计划已更新'}</Badge></div>
+                <div className="mx-toggle-grid">
+                  <ToggleRow label="写入 Shell 环境变量" checked={config.manageShell} onChange={(value) => setConfig({ ...config, manageShell: value })} />
+                  <ToggleRow label="配置 Git 加速" checked={config.manageGit} onChange={(value) => setConfig({ ...config, manageGit: value })} />
+                  <ToggleRow label="切换 Homebrew 远端" checked={config.manageBrewRemote} onChange={(value) => setConfig({ ...config, manageBrewRemote: value })} />
+                  <ToggleRow label="同步应用内下载" checked={config.syncRuntime} onChange={(value) => setConfig({ ...config, syncRuntime: value })} />
+                  <ToggleRow label="brew 不自动更新" checked={config.noAutoUpdate} onChange={(value) => setConfig({ ...config, noAutoUpdate: value })} />
+                  <ToggleRow label="隐藏 brew 提示" checked={config.noEnvHints} onChange={(value) => setConfig({ ...config, noEnvHints: value })} />
+                  <ToggleRow label="SSH 地址也走代理" checked={config.gitSshRewrite} onChange={(value) => setConfig({ ...config, gitSshRewrite: value })} />
+                  <ToggleRow label="应用内 GitHub 链接自动加速" desc="对话与文档里的 GitHub 链接点击时自动走当前网关" checked={config.autoAccelerateLinks} onChange={(value) => setConfig({ ...config, autoAccelerateLinks: value })} />
+                </div>
+              </div>
+              <div className="mx-advanced__group">
+                <h3>Shell 配置文件</h3>
+                <div className="mx-shellrow">
+                  <code title={status.shellPath || plan?.shellPath || undefined}>{status.shellPath || plan?.shellPath || '自动探测'}</code>
+                  <input className="input input--sm" value={config.shellPath} placeholder="留空自动探测" aria-label="Shell 配置文件路径"
+                    onChange={(event) => setConfig({ ...config, shellPath: event.target.value })} />
+                  <Button size="sm" disabled={blocked} onClick={() => setConfig({ ...config, shellPath: '' })}>自动</Button>
+                </div>
+              </div>
+              {plan?.conflicts.length ? (
+                <div className="mx-advanced__group">
+                  <button type="button" className="mx-conflict__toggle" onClick={() => setShowConflicts((value) => !value)}>
+                    <AlertIcon size={14} /> 检测到 {plan.conflicts.length} 项已手动配置，应用后由托管区块接管（原值已备份）
+                    <ChevronRightIcon size={13} className={showConflicts ? 'is-open' : ''} />
+                  </button>
+                  {showConflicts ? <ul className="mx-conflict__list">{plan.conflicts.map((item) => <li key={item}>{item}</li>)}</ul> : null}
+                </div>
+              ) : null}
+              <div className="mx-advanced__group">
+                <button type="button" className="mx-preview__toggle" onClick={() => setShowPreview((value) => !value)}>
+                  <ChevronRightIcon size={13} className={showPreview ? 'is-open' : ''} /> 查看将要执行的命令（{plan?.envLines.length ?? 0} 项环境变量）
+                </button>
+                {showPreview ? <pre className="mx-preview__code">{planStale || planPending ? '正在生成最新计划…' : plan?.preview ?? '展开高级设置后自动生成'}</pre> : null}
+              </div>
+              <div className="mx-advanced__actions">
+                <Button variant="primary" size="sm" loading={busy === 'apply'} disabled={!dirty || blocked} onClick={() => void applyWith(config, '应用更改')}>应用更改</Button>
+                <Button size="sm" disabled={!plan || planStale || planPending || blocked} onClick={() => void exportScript()}><DownloadIcon size={13} /> 导出脚本</Button>
+                <Button size="sm" disabled={blocked} onClick={() => setConfirm({ kind: 'official' })}>恢复官方源</Button>
+                <Button size="sm" disabled={blocked} onClick={() => setConfirm({ kind: 'restore' })}><RefreshIcon size={13} /> 回滚上次</Button>
               </div>
             </div>
           ) : null}
-        </TaskCard>
-
-        <TaskCard step="03" title="清理 Homebrew 脏缓存" desc="换源后仍拉旧地址，通常是下载缓存没清干净。"
-          aside={<Button size="sm" variant="danger" disabled={!cache?.exists || blocked} onClick={() => setConfirm({ kind: 'clean' })}><TrashIcon size={13} /> 清理缓存</Button>}>
-          <div className="mx-cache">
-            <div className="mx-cache__figure">
-              <strong>{cache?.exists ? formatBytes(cache.bytes) : '—'}</strong>
-              <span>{cache?.exists ? `${cache.fileCount} 个文件 · ${cache.path}` : cacheError || '未检测到 Homebrew 缓存'}</span>
-              <button type="button" className="mx-text-btn mx-cache__refresh" disabled={blocked} onClick={() => {
-                setBusy('cache')
-                void ipc.mirrorCacheScan().then((next) => { setCache(next); setCacheError('') }).catch((error) => setCacheError(errorMessage(error))).finally(() => setBusy(''))
-              }}><RefreshIcon size={12} /> 刷新</button>
-            </div>
-            <ToggleRow label="同时清理下载残留" desc="移到废纸篓，可恢复；仅清理 Homebrew 判定过期的缓存。" checked={cleanDownloads} onChange={setCleanDownloads} />
-          </div>
-        </TaskCard>
-      </div>
-
-      <section className="mx-advanced">
-        <button type="button" className="mx-advanced__toggle" onClick={() => setAdvancedOpen((value) => !value)} aria-expanded={advancedOpen}>
-          <span><WrenchIcon size={14} /> 高级设置 <small>写入范围、Shell 路径、回滚与脚本</small></span>
-          <ChevronRightIcon size={14} className={advancedOpen ? 'is-open' : ''} />
-        </button>
-        {advancedOpen ? (
-          <div className="mx-advanced__body">
-            <div className="mx-advanced__group">
-              <div className="mx-advanced__group-head"><h3>写入范围</h3><Badge tone={planPending || planStale ? 'warning' : 'neutral'}>{planPending || planStale ? '计划更新中' : '计划已更新'}</Badge></div>
-              <div className="mx-toggle-grid">
-                <ToggleRow label="写入 Shell 环境变量" checked={config.manageShell} onChange={(value) => setConfig({ ...config, manageShell: value })} />
-                <ToggleRow label="配置 Git 加速" checked={config.manageGit} onChange={(value) => setConfig({ ...config, manageGit: value })} />
-                <ToggleRow label="切换 Homebrew 远端" checked={config.manageBrewRemote} onChange={(value) => setConfig({ ...config, manageBrewRemote: value })} />
-                <ToggleRow label="同步应用内下载" checked={config.syncRuntime} onChange={(value) => setConfig({ ...config, syncRuntime: value })} />
-                <ToggleRow label="brew 不自动更新" checked={config.noAutoUpdate} onChange={(value) => setConfig({ ...config, noAutoUpdate: value })} />
-                <ToggleRow label="隐藏 brew 提示" checked={config.noEnvHints} onChange={(value) => setConfig({ ...config, noEnvHints: value })} />
-                <ToggleRow label="SSH 地址也走代理" checked={config.gitSshRewrite} onChange={(value) => setConfig({ ...config, gitSshRewrite: value })} />
-                <ToggleRow label="应用内 GitHub 链接自动加速" desc="对话与文档里的 GitHub 链接点击时自动走当前网关" checked={config.autoAccelerateLinks} onChange={(value) => setConfig({ ...config, autoAccelerateLinks: value })} />
-              </div>
-            </div>
-            <div className="mx-advanced__group">
-              <h3>Shell 配置文件</h3>
-              <div className="mx-shell">
-                <code>{status.shellPath || plan?.shellPath || '自动探测'}</code>
-                <input className="input input--sm" value={config.shellPath} placeholder="留空自动探测" aria-label="Shell 配置文件路径"
-                  onChange={(event) => setConfig({ ...config, shellPath: event.target.value })} />
-                <Button size="sm" disabled={blocked} onClick={() => setConfig({ ...config, shellPath: '' })}>自动</Button>
-              </div>
-            </div>
-            {plan?.conflicts.length ? (
-              <div className="mx-advanced__group">
-                <button type="button" className="mx-conflict__toggle" onClick={() => setShowConflicts((value) => !value)}>
-                  <AlertIcon size={14} /> 检测到 {plan.conflicts.length} 项已手动配置，应用后由托管区块接管（原值已备份）
-                  <ChevronRightIcon size={13} className={showConflicts ? 'is-open' : ''} />
-                </button>
-                {showConflicts ? <ul className="mx-conflict__list">{plan.conflicts.map((item) => <li key={item}>{item}</li>)}</ul> : null}
-              </div>
-            ) : null}
-            <div className="mx-advanced__group">
-              <button type="button" className="mx-preview__toggle" onClick={() => setShowPreview((value) => !value)}>
-                <ChevronRightIcon size={13} className={showPreview ? 'is-open' : ''} /> 查看将要执行的命令（{plan?.envLines.length ?? 0} 项环境变量）
-              </button>
-              {showPreview ? <pre className="mx-preview__code">{planStale || planPending ? '正在生成最新计划…' : plan?.preview ?? '展开高级设置后自动生成'}</pre> : null}
-            </div>
-            <div className="mx-advanced__actions">
-              <Button variant="primary" size="sm" loading={busy === 'apply'} disabled={!dirty || blocked} onClick={() => void applyWith(config, '应用更改')}>应用更改</Button>
-              <Button size="sm" disabled={!plan || planStale || planPending || blocked} onClick={() => void exportScript()}><DownloadIcon size={13} /> 导出脚本</Button>
-              <Button size="sm" disabled={blocked} onClick={() => setConfirm({ kind: 'official' })}>恢复官方源</Button>
-              <Button size="sm" disabled={blocked} onClick={() => setConfirm({ kind: 'restore' })}><RefreshIcon size={13} /> 回滚上次</Button>
-            </div>
-          </div>
-        ) : null}
-      </section>
-
-      {actions.length > 0 ? (
-        <section className="mx-result">
-          <div className="mx-result__head">
-            <h3>最近一次执行结果</h3>
-            <span>{actions.filter((action) => action.status === 'ok').length} 成功 · {actions.filter((action) => action.status === 'failed').length} 失败 · {actions.filter((action) => action.status === 'skipped').length} 跳过</span>
-          </div>
-          <div className="mx-result__list">
-            {actions.map((action, index) => (
-              <div key={`${action.step}-${index}`} className="mx-result__row">
-                <span className={`mx-result__dot mx-result__dot--${action.status}`} />
-                <strong>{action.step}</strong><span title={action.detail}>{action.detail}</span>
-                <Badge tone={action.status === 'ok' ? 'success' : action.status === 'failed' ? 'danger' : 'neutral'}>
-                  {action.status === 'ok' ? '成功' : action.status === 'failed' ? '失败' : '跳过'}
-                </Badge>
-              </div>
-            ))}
-          </div>
         </section>
-      ) : null}
 
-      <div className="mx-footnote"><InfoIcon size={13} /> 配置只写入托管区块并自动备份；加速网关是第三方公益服务，请勿用于登录账号或传输敏感信息。部分网关不代理 GitHub 首页，请从仓库 / Release / Raw 链接进入。</div>
+        {actions.length > 0 ? (
+          <section className="mx-result">
+            <div className="mx-result__head">
+              <h3>最近一次执行结果</h3>
+              <span>{actions.filter((action) => action.status === 'ok').length} 成功 · {actions.filter((action) => action.status === 'failed').length} 失败 · {actions.filter((action) => action.status === 'skipped').length} 跳过</span>
+            </div>
+            <div className="mx-result__list">
+              {actions.map((action, index) => (
+                <div key={`${action.step}-${index}`} className="mx-result__row">
+                  <span className={`mx-result__dot mx-result__dot--${action.status}`} />
+                  <strong>{action.step}</strong><span title={action.detail}>{action.detail}</span>
+                  <Badge tone={action.status === 'ok' ? 'success' : action.status === 'failed' ? 'danger' : 'neutral'}>
+                    {action.status === 'ok' ? '成功' : action.status === 'failed' ? '失败' : '跳过'}
+                  </Badge>
+                </div>
+              ))}
+            </div>
+          </section>
+        ) : null}
+
+        <div className="mx-footnote"><InfoIcon size={13} /> 配置只写入托管区块并自动备份；加速网关是第三方公益服务，请勿用于登录账号或传输敏感信息。</div>
+      </div>
 
       <ConfirmDialog open={confirm?.kind === 'official'} onOpenChange={(open) => { if (!open) setConfirm(null) }}
         title="恢复官方源" description="移除写入的 Shell / Git / Homebrew 配置，恢复直连。备份会保留，可随时重新应用。"

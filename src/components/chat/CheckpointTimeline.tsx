@@ -150,9 +150,6 @@ export function CheckpointTimeline({ sessionId, hasWorkspace, canWrite }: Props)
         <ClockIcon size={13} /> 检查点时间线 · {checkpoints.length}
         {open ? '（收起）' : '（展开）'}
       </button>
-      <div className="field-hint">
-        写操作前自动快照整个工作区，可一键回退到任意回合之前（覆盖 shell / MCP 写入）。
-      </div>
 
       {open ? (
         <div className="cp-timeline__body">

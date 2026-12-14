@@ -118,8 +118,8 @@ export const ipc = {
   engineSetCapabilities: (caps: Capabilities) =>
     invoke<EngineStatus>('engine_set_capabilities', { caps }),
 
-  catalogSearch: (query: string, source?: string) =>
-    invoke<OnlineModel[]>('catalog_search', { query, source: source ?? null }),
+  catalogSearch: (query: string, source?: string, page?: number) =>
+    invoke<OnlineModel[]>('catalog_search', { query, source: source ?? null, page: page ?? null }),
   embeddingCheck: (model: string) => invoke<string>('embedding_check', { model }),
   catalogGgufFiles: (repo: string, source?: string) =>
     invoke<string[]>('catalog_gguf_files', { repo, source: source ?? 'hf' }),

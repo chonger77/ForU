@@ -8,7 +8,6 @@ import {
   EyeIcon,
   PencilIcon,
   SettingsIcon,
-  WrenchIcon,
   ZapIcon,
 } from '../ui/icons'
 import { MenuItem, Popover } from '../ui/Popover'
@@ -19,6 +18,8 @@ type AgentMode = 'ask' | 'edit' | 'auto'
 interface ModeOption {
   mode: AgentMode
   label: string
+  /** 工具栏胶囊上的短标签：模式切换已经说了 Agent，这里不再重复前缀。 */
+  chip: string
   hint: string
   icon: React.ReactNode
 }
@@ -28,18 +29,21 @@ const OPTIONS: ModeOption[] = [
   {
     mode: 'ask',
     label: '问询（只读）',
+    chip: '只读',
     hint: '可以浏览、搜索、解释代码，但不会改动任何文件',
     icon: <EyeIcon size={13} />,
   },
   {
     mode: 'edit',
     label: '手动审批',
+    chip: '需确认',
     hint: '能新建和修改文件，每次写入或执行命令前由你确认',
     icon: <PencilIcon size={13} />,
   },
   {
     mode: 'auto',
     label: '完全访问',
+    chip: '自动',
     hint: '不经审批，直接改文件并运行命令（危险命令仍被拦截）',
     icon: <ZapIcon size={13} />,
   },
@@ -74,7 +78,8 @@ export function ComposerAgentMode() {
   if (!config?.workspacePath || !config.agentMode) return null
 
   const mode = resolveMode(config)
-  const chipLabel = OPTIONS.find((option) => option.mode === mode)?.label ?? '编辑'
+  const option = OPTIONS.find((item) => item.mode === mode)
+  const chipLabel = option?.chip ?? '需确认'
 
   const pick = (next: AgentMode) => {
     setOpen(false)
@@ -95,11 +100,9 @@ export function ComposerAgentMode() {
         className={`thinking-chip agent-mode-chip agent-mode-chip--${mode}${open ? ' thinking-chip--open' : ''}`}
         aria-haspopup="menu"
         aria-expanded={open}
-        title={`Agent 批准方式：${chipLabel}`}
+        title={`批准方式：${option?.label ?? chipLabel}`}
         onClick={() => setOpen((value) => !value)}
       >
-        <WrenchIcon size={13} />
-        <span className="thinking-chip__label">Agent</span>
         <span className="thinking-chip__value">{chipLabel}</span>
         <ChevronDownIcon size={10} />
       </button>

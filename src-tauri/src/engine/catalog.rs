@@ -86,14 +86,15 @@ async fn fetch_json_any(http: &reqwest::Client, first: &str, second: &str) -> Ap
     }
 }
 
-/// 查询 Hugging Face（自动镜像兜底，无递归）。
-pub async fn search_hf(http: &reqwest::Client, query: &str, mirror: bool) -> AppResult<Vec<OnlineModel>> {
+/// 查询 Hugging Face（自动镜像兜底，无递归）。page 从 1 起，透传给 HF 的 `p` 参数。
+pub async fn search_hf(http: &reqwest::Client, query: &str, mirror: bool, page: u32) -> AppResult<Vec<OnlineModel>> {
     let q = urlencoding::encode(query.trim());
+    let page = page.max(1);
     let direct_url = format!(
-        "{HF_ENDPOINT}/api/models?search={q}&filter=gguf&sort=likes&direction=-1&limit={ONLINE_CATALOG_LIMIT}&full=false"
+        "{HF_ENDPOINT}/api/models?search={q}&filter=gguf&sort=likes&direction=-1&limit={ONLINE_CATALOG_LIMIT}&p={page}&full=false"
     );
     let mirror_url = format!(
-        "{HF_MIRROR_ENDPOINT}/api/models?search={q}&filter=gguf&sort=likes&direction=-1&limit={ONLINE_CATALOG_LIMIT}&full=false"
+        "{HF_MIRROR_ENDPOINT}/api/models?search={q}&filter=gguf&sort=likes&direction=-1&limit={ONLINE_CATALOG_LIMIT}&p={page}&full=false"
     );
     // 直连与镜像竞速；mirror 参数只在两者同时可用时决定优先采用谁。
     let value = if mirror {
@@ -135,11 +136,12 @@ pub async fn search_hf(http: &reqwest::Client, query: &str, mirror: bool) -> App
     Ok(out)
 }
 
-/// 查询 ModelScope。
-pub async fn search_modelscope(http: &reqwest::Client, query: &str) -> AppResult<Vec<OnlineModel>> {
+/// 查询 ModelScope。page 从 1 起。
+pub async fn search_modelscope(http: &reqwest::Client, query: &str, page: u32) -> AppResult<Vec<OnlineModel>> {
     let q = urlencoding::encode(query.trim());
+    let page = page.max(1);
     let url = format!(
-        "{MODELSCOPE_API}?Query={q}&PageSize={ONLINE_CATALOG_LIMIT}&PageNumber=1&SortBy=Downloads&SortOrder=desc"
+        "{MODELSCOPE_API}?Query={q}&PageSize={ONLINE_CATALOG_LIMIT}&PageNumber={page}&SortBy=Downloads&SortOrder=desc"
     );
     let value = fetch_json(http, &url).await?;
     let items = value
@@ -404,6 +406,7 @@ pub async fn search(
     http: &reqwest::Client,
     query: &str,
     source: &str,
+    page: u32,
 ) -> AppResult<Vec<OnlineModel>> {
     let query = query.trim();
     if query.is_empty() {
@@ -412,14 +415,14 @@ pub async fn search(
     let (hf_res, ms_res) = tokio::join!(
         async {
             if source == "hf" || source == "both" {
-                search_hf(http, query, false).await
+                search_hf(http, query, false, page).await
             } else {
                 Ok(Vec::new())
             }
         },
         async {
             if source == "modelscope" || source == "both" {
-                search_modelscope(http, query).await
+                search_modelscope(http, query, page).await
             } else {
                 Ok(Vec::new())
             }

@@ -262,7 +262,11 @@ export function ChatModelPicker() {
   const engineReady = engine.state === 'ready'
   const canStopEngine = engineReady || engine.state === 'loading' || engine.state === 'error'
   const canShutdown = canStopEngine || runningServices.length > 0
-  // 胶囊只放「名字之外的事实」：量化已不在名称里重复，这里是体积与上下文窗口。
+  // 胶囊只放极简参数标签（量化 / 窗口 K），体积等完整信息留在弹层详情里。
+  const modelPillMeta = [
+    activeModel?.record.quant ?? null,
+    engine.activeCtx ? `${Math.round(engine.activeCtx / 1024)}K` : null,
+  ].filter(Boolean).join(' ')
   const modelMetaLine = [
     activeModel?.record.sizeBytes ? formatBytes(activeModel.record.sizeBytes) : null,
     engine.activeCtx ? `窗口 ${engine.activeCtx.toLocaleString()}` : null,
@@ -345,7 +349,7 @@ export function ChatModelPicker() {
           >
             <span className={`status-dot status-dot--${stateDot}`} title={enginePhaseText} />
             <span className="model-name-full" title={modelLabel}>{modelLabel}</span>
-            {modelMetaLine ? <span className="model-pill__meta">{modelMetaLine}</span> : null}
+            {modelPillMeta ? <span className="model-pill__meta">{modelPillMeta}</span> : null}
             <ChevronDownIcon size={11} />
           </button>
           {modelOpen ? (

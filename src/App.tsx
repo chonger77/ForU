@@ -400,7 +400,8 @@ export default function App() {
           {view === 'chat' ? <ConversationTimeline /> : null}
         </main>
 
-        {view === 'chat' ? <RightPanel /> : null}
+        {/* 检查器收起时不再留窄轨空洞：整个右栏卸载，开合由顶栏检查器按钮接管。 */}
+        {view === 'chat' && rightOpen ? <RightPanel /> : null}
       </div>
 
       {onboardingOpen ? <OnboardingView /> : null}

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useChatStore } from '../../stores/chat'
+import { useModelsStore } from '../../stores/models'
 import { ipc } from '../../lib/ipc'
 import { formatBytes } from '../../lib/utils'
 import { FileTextIcon, ImageIcon, XIcon } from '../ui/icons'
@@ -81,6 +82,8 @@ export function ComposerContext() {
   const removePendingImage = useChatStore((s) => s.removePendingImage)
   const clearStagedAttachments = useChatStore((s) => s.clearStagedAttachments)
   const clearPendingImages = useChatStore((s) => s.clearPendingImages)
+  const engineState = useModelsStore((s) => s.engine.state)
+  const visionSupported = useModelsStore((s) => s.engine.capabilities.vision)
   const [preview, setPreview] = useState<PreviewTarget | null>(null)
 
   const staged = useMemo(
@@ -94,6 +97,16 @@ export function ComposerContext() {
   return (
     <>
       <div className="composer-context" aria-label="本次要发送的上下文">
+        {/* 视觉不支持提示并入同一条上下文区，不再单独占一行。 */}
+        {pendingImages.length > 0 && engineState === 'ready' && !visionSupported ? (
+          <span
+            className="composer__context-chip composer__context-chip--warn"
+            title="当前模型不支持图片输入；切换到视觉模型，或在模型库下载主模型 + 视觉投影（mmproj*.gguf）后重新加载"
+          >
+            当前模型不支持看图 · 发送前请切换
+          </span>
+        ) : null}
+
         {staged.map((item) => (
           <StagedCard key={item.id} item={item} onOpen={() => setPreview({
             name: item.name,

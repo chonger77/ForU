@@ -13,7 +13,6 @@ import {
   ClockIcon,
   CpuIcon,
   DownloadIcon,
-  HeartIcon,
   InfoIcon,
   RefreshIcon,
   ServerIcon,
@@ -93,7 +92,7 @@ function CheckResult({ check, engineModel, engineError }: { check: CheckItem; en
   return (
     <div className={`diag-result${!passed ? ' diag-result--attention' : ''}${optional ? ' diag-result--optional' : ''}`} data-check={check.name}>
       <span className={`diag-result__mark diag-result__mark--${passed ? 'ok' : optional ? 'info' : 'bad'}`}>
-        {passed ? <CheckIcon size={14} /> : optional ? <InfoIcon size={14} /> : <AlertIcon size={14} />}
+        {passed ? <CheckIcon size={13} /> : optional ? <InfoIcon size={13} /> : <AlertIcon size={13} />}
       </span>
       <div className="diag-result__text">
         <div className="diag-result__title">
@@ -115,7 +114,7 @@ function TraceRow({ trace }: { trace: RequestTrace }) {
   return (
     <details className="diag-trace">
       <summary className="diag-trace__summary">
-        <span className="diag-trace__icon"><ActivityIcon size={16} /></span>
+        <span className="diag-trace__icon"><ActivityIcon size={14} /></span>
         <span className="diag-trace__identity">
           <strong title={trace.modelId}>{trace.modelId || '未知模型'}</strong>
           <span>{formatTime(trace.startedAtMs)} · {trace.messageCount} 条消息</span>
@@ -126,7 +125,7 @@ function TraceRow({ trace }: { trace: RequestTrace }) {
           <span><small>Tokens</small>{trace.promptTokens ?? '—'} / {trace.completionTokens ?? '—'}</span>
         </span>
         <Badge tone={status.tone}>{status.label}</Badge>
-        <ChevronRightIcon size={15} className="diag-trace__chevron" />
+        <ChevronRightIcon size={14} className="diag-trace__chevron" />
       </summary>
       <div className="diag-trace__detail">
         <div className="diag-trace__config"><span>请求配置</span><code>{trace.optionsSummary}</code></div>
@@ -231,42 +230,28 @@ export function DiagnosticsView() {
 
       {report ? (
         <div className="diag-view__body">
-          <section className={`diag-overview${allOk ? ' diag-overview--ok' : ' diag-overview--bad'}`} aria-label="诊断摘要">
-            <div className="diag-overview__status">
-              <span className="diag-overview__mark">{allOk ? <CheckIcon size={22} /> : <AlertIcon size={22} />}</span>
-              <div>
-                <div className="diag-overview__eyebrow">运行状态</div>
-                <h2>{allOk ? '一切正常，可以开始对话' : `${attentionChecks.length} 项需要处理`}</h2>
-                <p>{allOk ? '核心功能均可用，本地数据已就绪。' : '优先处理下方异常项；可选服务未连接不会影响其他模型。'}</p>
-              </div>
-            </div>
-            <div className="diag-overview__aside">
-              <div className="diag-overview__facts">
-                <span><strong>{report.sessions}</strong> 个会话</span>
-                <span><strong>{report.messages}</strong> 条消息</span>
-                <span><strong>{report.models}</strong> 个模型</span>
-              </div>
-              <div className="diag-overview__meta">
-                <span><ClockIcon size={12} />{formatTime(report.generatedAt)} 更新</span>
-                <span>v{report.appVersion}</span>
-              </div>
-            </div>
+          <section className={`dg-summary${allOk ? ' is-ok' : ' is-bad'}`} aria-label="诊断摘要">
+            <span className="dg-summary__mark">{allOk ? <CheckIcon size={14} /> : <AlertIcon size={14} />}</span>
+            <h2>{allOk ? '一切正常，可以开始对话' : `${attentionChecks.length} 项需要处理`}</h2>
+            <span className="dg-summary__facts">
+              <span><strong>{report.sessions}</strong> 会话</span>
+              <span><strong>{report.messages}</strong> 消息</span>
+              <span><strong>{report.models}</strong> 模型</span>
+            </span>
+            <span className="dg-summary__meta"><ClockIcon size={12} />{formatTime(report.generatedAt)} 更新 · v{report.appVersion}</span>
           </section>
 
           {optionalServiceCount > 0 ? (
             <div className="diag-note">
-              <InfoIcon size={15} />
-              <span>{optionalServiceCount} 个可选服务未连接。使用本地 GGUF / MLX 模型不受影响。</span>
+              <InfoIcon size={14} />
+              <span>{optionalServiceCount} 个可选服务未连接，不影响本地 GGUF / MLX 模型。</span>
             </div>
           ) : null}
 
-          <div className="diag-layout">
-            <section className="diag-panel diag-panel--checks">
-              <div className="diag-panel__head">
-                <div>
-                  <h3><HeartIcon size={16} />检查结果</h3>
-                  <p>异常项优先显示，正常项目按需查看。</p>
-                </div>
+          <div className="dg-layout">
+            <section className="diag-panel dg-panel dg-panel--checks">
+              <div className="dg-panel__head">
+                <h3>检查结果</h3>
                 <div className="diag-filter" role="tablist" aria-label="筛选检查结果">
                   <button type="button" role="tab" aria-selected={effectiveFilter === 'attention'} onClick={() => setCheckFilter('attention')}>
                     需关注 {report.checks.filter((check) => !check.ok).length}
@@ -281,30 +266,23 @@ export function DiagnosticsView() {
                   <CheckResult key={check.name} check={check} engineModel={engineModel} engineError={report.engine.message} />
                 )) : (
                   <div className="diag-results__empty">
-                    <CheckIcon size={18} />
-                    <div><strong>没有需要处理的问题</strong><span>所有检查项均已通过。</span></div>
+                    <CheckIcon size={15} />
+                    <span>没有需要处理的问题，所有检查项均已通过。</span>
                   </div>
                 )}
               </div>
             </section>
 
-            <section className="diag-panel diag-panel--environment">
-              <div className="diag-panel__head">
-                <div>
-                  <h3><ServerIcon size={16} />运行环境</h3>
-                  <p>当前模型与本地服务状态。</p>
-                </div>
-                <Button size="sm" variant="ghost" onClick={() => void reprobe()}>
-                  重新探测
-                </Button>
+            <section className="diag-panel dg-panel dg-panel--environment">
+              <div className="dg-panel__head">
+                <h3>运行环境</h3>
+                <Button size="sm" variant="ghost" onClick={() => void reprobe()}>重新探测</Button>
               </div>
               <div className="diag-engine">
-                <span className="diag-engine__icon"><CpuIcon size={20} /></span>
-                <div className="diag-engine__text">
-                  <span>当前推理模型</span>
-                  <strong title={engineModel ?? undefined}>{engineModel ?? '尚未加载模型'}</strong>
-                  <small>{report.engine.backend ?? '未选择引擎'} · {engineLabel}</small>
-                </div>
+                <CpuIcon size={15} className="diag-engine__icon" />
+                <span className="diag-engine__label">当前模型</span>
+                <strong className="diag-engine__name" title={engineModel ?? undefined}>{engineModel ?? '尚未加载模型'}</strong>
+                <span className="diag-engine__meta">{report.engine.backend ?? '未选择引擎'} · {engineLabel}</span>
                 <span className={`status-dot status-dot--${report.engine.state === 'ready' ? 'ready' : report.engine.state === 'error' ? 'error' : 'idle'}`} />
               </div>
               <div className="diag-services">
@@ -313,31 +291,29 @@ export function DiagnosticsView() {
                   { key: 'lmstudio' as const, name: 'LM Studio', detail: '127.0.0.1:1234', available: report.lmstudioAvailable },
                 ]).map((service) => (
                   <div className="diag-service" key={service.key}>
-                    <span className="diag-service__icon"><ServerIcon size={15} /></span>
-                    <span className="diag-service__text"><strong>{service.name}</strong><small>{service.detail}</small></span>
+                    <ServerIcon size={14} className="diag-service__icon" />
+                    <strong className="diag-service__name">{service.name}</strong>
+                    <span className="diag-service__addr">{service.detail}</span>
                     <Badge tone={service.available ? 'success' : 'neutral'}>{serviceState(services[service.key], service.available)}</Badge>
                   </div>
                 ))}
               </div>
               <div className="diag-environment__foot">
-                <span><CheckIcon size={13} />数据库{report.dbOk ? '可写' : '异常'}</span>
-                <span><CpuIcon size={13} />{report.arch}</span>
+                <span><CheckIcon size={12} />数据库{report.dbOk ? '可写' : '异常'}</span>
+                <span><CpuIcon size={12} />{report.arch}</span>
               </div>
             </section>
           </div>
 
-          <section className="diag-panel diag-panel--traces">
-            <div className="diag-panel__head">
-              <div>
-                <h3><ActivityIcon size={16} />最近请求</h3>
-                <p>仅展示脱敏后的性能与配置信息，不包含聊天正文。</p>
-              </div>
+          <section className="diag-panel dg-panel dg-panel--traces">
+            <div className="dg-panel__head">
+              <h3 title="仅展示脱敏后的性能与配置信息，不包含聊天正文。">最近请求</h3>
               {traces.length > 0 ? <Badge tone="neutral">最近 {traces.length} 次</Badge> : null}
             </div>
             {traces.length === 0 ? (
               <div className="diag-traces__empty">
-                <ActivityIcon size={20} />
-                <div><strong>还没有对话请求</strong><span>发送消息后，可在这里查看响应速度与请求配置。</span></div>
+                <ActivityIcon size={16} />
+                <span>还没有对话请求，发送消息后可在这里查看响应速度。</span>
               </div>
             ) : (
               <div className="diag-trace-list">
@@ -348,9 +324,8 @@ export function DiagnosticsView() {
 
           <section className="diag-tech">
             <button type="button" className="diag-tech__toggle" onClick={() => setShowTech((value) => !value)} aria-expanded={showTech}>
-              {showTech ? <ChevronDownIcon size={15} /> : <ChevronRightIcon size={15} />}
+              {showTech ? <ChevronDownIcon size={14} /> : <ChevronRightIcon size={14} />}
               <span>技术信息与日志</span>
-              <small>路径、架构和运行日志</small>
             </button>
             {showTech ? (
               <div className="diag-tech__body">

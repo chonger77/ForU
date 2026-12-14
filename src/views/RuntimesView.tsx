@@ -163,7 +163,6 @@ export function RuntimesView() {
       <div className="settings-view__head">
         <div>
           <h1>运行时中心</h1>
-          <p>引擎升级、国内外镜像与外部服务连接都在这里处理，无需改动代码。</p>
         </div>
         <Button variant="ghost" size="sm" onClick={() => void refresh()} disabled={loading}>
           <RefreshIcon size={14} />刷新
@@ -194,51 +193,54 @@ export function RuntimesView() {
           <>
             <section className="settings-section">
               <div className="settings-section__head">
-                <div>
-                  <h2>已安装的推理运行时</h2>
-                  <p>llama.cpp 与 mistral.rs 为本地二进制；MLX / ONNX 为自动安装的 Python 环境；Ollama 是外部服务。</p>
-                </div>
-                <div className="settings-section__action">
+                <div><h2>推理引擎</h2></div>
+                <div className="settings-section__action runtime-head__tools">
+                  <span className="runtime-head__check muted">{config.lastCheckAt || '尚未检查'}</span>
+                  <label className="runtime-head__auto">
+                    <span>自动检查</span>
+                    <Switch checked={config.autoCheck} label="自动检查更新" onCheckedChange={(value) => void save({ autoCheck: value })} />
+                  </label>
                   <Button variant="ghost" size="sm" loading={checking} onClick={() => void checkUpdates()}>
                     <RefreshIcon size={14} />检查更新
                   </Button>
                 </div>
               </div>
-              <div className="runtime-list">
+              {/* 单列行式：状态点 + 名称/版本 + 右贴操作，替代原先高度参差的卡片网格。 */}
+              <div className="settings-card runtime-rows">
                 {infos.map((info) => {
                   const outdated = isRuntimeOutdated(info)
                   const custom = info.installed && isCustomRuntimeVersion(info.version)
-                  // 只有「未安装」或「有更新」才需要主动作；已装且最新时不该常驻按钮，
-                  // 否则三张卡片高度参差、主视觉被高级操作占满（视觉基准截图确认）。
                   const needsAction = !info.installed || outdated
+                  const tone = !info.installed || custom ? 'neutral' : outdated ? 'warning' : 'success'
                   return (
-                    <div className="runtime-card" key={info.id}>
-                      <div className="runtime-card__head">
-                        <div className="runtime-card__title">
+                    <div className="runtime-row2" key={info.id}>
+                      <span className={`rt-dot rt-dot--${tone}`} aria-hidden />
+                      <div className="runtime-row2__main">
+                        <div className="runtime-row2__title">
                           <strong>{info.name}</strong>
-                          <Badge tone={!info.installed || custom ? 'neutral' : outdated ? 'warning' : 'success'}>
-                            {!info.installed ? '未安装' : custom ? '自定义版本' : outdated ? '可更新' : '已安装'}
-                          </Badge>
-                        </div>
-                        <div className="runtime-card__versions">
-                          <span className="mono">{info.version || '—'}</span>
-                          {/* 版本与最新一致时不再重复同一个版本号，直接说结论。 */}
-                          {info.latest ? (
-                            <span className="muted">
-                              {info.installed && !outdated && info.version === info.latest ? '已是最新' : `最新 ${info.latest}`}
-                            </span>
+                          <span className="mono runtime-row2__ver">{info.version || '未安装'}</span>
+                          {info.latest && !needsAction && !custom ? (
+                            <span className="muted runtime-row2__ver">已是最新</span>
                           ) : null}
+                          {outdated && info.latest ? (
+                            <Badge tone="warning">可更新 {info.latest}</Badge>
+                          ) : null}
+                          {custom ? <Badge tone="neutral">自定义版本</Badge> : null}
                         </div>
+                        {info.path || info.note ? (
+                          <div className="runtime-row2__meta">
+                            {info.path ? (
+                              <span className="mono truncate" title={`${info.path}${info.sizeBytes > 0 ? ` · ${formatBytes(info.sizeBytes)}` : ''}`}>
+                                {info.path}
+                                {info.sizeBytes > 0 ? ` · ${formatBytes(info.sizeBytes)}` : ''}
+                              </span>
+                            ) : null}
+                            {info.note ? <span className="truncate" title={info.note}>{info.note}</span> : null}
+                          </div>
+                        ) : null}
                       </div>
-                      {info.path ? (
-                        <div className="runtime-card__path mono" title={info.path}>
-                          {info.path}
-                          {info.sizeBytes > 0 ? <span> · {formatBytes(info.sizeBytes)}</span> : null}
-                        </div>
-                      ) : null}
-                      {info.note ? <p className="runtime-card__note">{info.note}</p> : null}
                       {info.canInstall ? (
-                        <div className="runtime-card__actions">
+                        <div className="runtime-row2__actions">
                           {needsAction ? (
                             <Button
                               variant={info.installed ? 'outline' : 'primary'}
@@ -246,10 +248,9 @@ export function RuntimesView() {
                               loading={busyId === info.id}
                               onClick={() => void install(info)}
                             >
-                              {info.installed ? `升级到 ${info.latest ?? '最新版'}` : '立即安装'}
+                              {info.installed ? '升级' : '安装'}
                             </Button>
                           ) : null}
-                          {/* 指定版本属于低频高级操作：默认折叠，不占主视觉。 */}
                           <details className="runtime-card__more">
                             <summary>{needsAction ? '指定版本' : '重装 / 指定版本'}</summary>
                             <div className="runtime-card__more-body">
@@ -275,86 +276,54 @@ export function RuntimesView() {
                     </div>
                   )
                 })}
-                {!loading && infos.length === 0 ? <p className="muted">暂无运行时信息。</p> : null}
+                {!loading && infos.length === 0 ? <p className="muted runtime-rows__empty">暂无运行时信息。</p> : null}
               </div>
             </section>
 
             <section className="settings-section">
               <div className="settings-section__head">
-                <div>
-                  <h2>模型架构支持</h2>
-                  <p>
-                    输入模型 config.json 里的 model_type，立刻知道它能不能跑、由哪个后端承载——不必等加载失败才看报错。
-                  </p>
+                <div><h2>架构支持</h2></div>
+                <div className="settings-section__action">
+                  <span className="runtime-arch__count mono">mlx-lm {archLmCount} · mlx-vlm {archVlmCount}</span>
                 </div>
               </div>
               <div className="settings-card">
-                <Field label="查询架构" hint="例如 minicpm5_moe、qwen3_vl；留空则列出「只有 MLX-VLM 提供」的架构">
-                  <input
-                    className="input"
-                    value={archQuery}
-                    placeholder="minicpm5_moe"
-                    onChange={(event) => setArchQuery(event.target.value)}
-                  />
-                </Field>
-                <div className="runtime-row">
-                  <span>
-                    本机已实现的架构
-                    <small className="runtime-row__hint">数据直接读自运行时的 models 目录，与真实加载判定同一套</small>
-                  </span>
-                  <span className="mono">mlx-lm {archLmCount} · mlx-vlm {archVlmCount}</span>
-                </div>
-              </div>
-              {archs.length > 0 ? (
-                <div className="runtime-list">
-                  {archMatches.slice(0, 40).map((item) => (
-                    <div className="runtime-card" key={item.modelType}>
-                      <div className="runtime-card__head">
-                        <div className="runtime-card__title">
-                          <strong className="mono">{item.modelType}</strong>
-                          {item.vlmOnly ? <Badge tone="accent" title="只有 MLX-VLM 有实现">仅 MLX-VLM</Badge> : null}
-                        </div>
-                        <div className="runtime-card__versions">
+                <input
+                  className="input runtime-arch__query"
+                  value={archQuery}
+                  placeholder="输入 model_type 查询承载后端，如 qwen3_vl；留空列出仅 MLX-VLM 支持的架构"
+                  aria-label="查询架构"
+                  onChange={(event) => setArchQuery(event.target.value)}
+                />
+                {archs.length > 0 ? (
+                  <div className="runtime-arch__list">
+                    {archMatches.slice(0, 40).map((item) => (
+                      <div className="runtime-arch__row" key={item.modelType}>
+                        <span className="mono runtime-arch__name">{item.modelType}</span>
+                        {item.vlmOnly ? <Badge tone="accent" title="只有 MLX-VLM 有实现">仅 MLX-VLM</Badge> : null}
+                        <span className="runtime-arch__badges">
                           {item.mlxLm ? <Badge tone="success">mlx-lm</Badge> : null}
                           {item.mlxVlm ? <Badge tone="success">mlx-vlm</Badge> : null}
-                        </div>
+                        </span>
+                        <span className="muted runtime-arch__note">
+                          {item.backend === 'mlx-lm'
+                            ? '纯文本优先走 mlx-lm，更快更稳'
+                            : item.backend === 'mlx-vlm'
+                              ? '需 MLX-VLM ≥ 0.8.4'
+                              : '本机未实现，建议改用 GGUF 版本'}
+                        </span>
                       </div>
-                      <p className="runtime-card__note">
-                        {item.backend === 'mlx-lm'
-                          ? '由 MLX（mlx-lm）加载；纯文本模型优先走它，更快更稳。'
-                          : item.backend === 'mlx-vlm'
-                            ? '由 MLX-VLM 加载：mlx-lm 尚未实现该架构，需要 MLX-VLM 0.8.4 及以上。'
-                            : '本机运行时都没有实现该架构。'}
+                    ))}
+                    {archMatches.length > 40 ? (
+                      <p className="muted runtime-arch__foot">共 {archMatches.length} 条匹配，仅显示前 40 条。</p>
+                    ) : null}
+                    {archMatches.length === 0 ? (
+                      <p className="muted runtime-arch__foot">
+                        {archKeyword ? '没有匹配的架构；可尝试升级 MLX-VLM 或改用该模型的 GGUF 版本。' : '没有「仅 MLX-VLM 提供」的架构条目。'}
                       </p>
-                    </div>
-                  ))}
-                  {archMatches.length > 40 ? (
-                    <p className="muted">共 {archMatches.length} 条匹配，已显示前 40 条；可用上方搜索框缩小范围。</p>
-                  ) : null}
-                  {archMatches.length === 0 ? (
-                    <p className="muted">
-                      {archKeyword
-                        ? '本机运行时的 models 目录里没有匹配该关键字的架构。可尝试升级 MLX-VLM，或改用该模型的 GGUF 版本。'
-                        : '当前两个运行时都实现了全部已安装架构，没有「仅 MLX-VLM 提供」的条目。'}
-                    </p>
-                  ) : null}
-                </div>
-              ) : null}
-            </section>
-
-            <section className="settings-section">
-              <div className="settings-section__head">
-                <div><h2>更新检查</h2><p>开启后每次进入本页自动检查一次上游版本（需要联网）。</p></div>
-              </div>
-              <div className="settings-card">
-                <div className="runtime-row">
-                  <span>进入本页时自动检查新版本</span>
-                  <Switch checked={config.autoCheck} label="自动检查更新" onCheckedChange={(value) => void save({ autoCheck: value })} />
-                </div>
-                <div className="runtime-row">
-                  <span>上次检查</span>
-                  <span className="mono">{config.lastCheckAt || '尚未检查'}</span>
-                </div>
+                    ) : null}
+                  </div>
+                ) : null}
               </div>
             </section>
           </>

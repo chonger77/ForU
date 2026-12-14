@@ -137,8 +137,7 @@ export function ContextMeter() {
         title={`${exact ? '本轮实际' : '发送前预估'}约 ${tokens.toLocaleString()} tokens / 窗口 ${ctx.toLocaleString()}${ctxAssumed ? '（未配置，按默认估算）' : ''}（${percent}%）`}
         onClick={() => setOpen((v) => !v)}
       >
-        <span className="context-meter__label">上下文</span>
-        {/* 单层细条进度：不再用圆环嵌在胶囊里（圈套圈），一条线读起来更直接。 */}
+        {/* 只剩进度条 + 百分比：文字标签由悬停/点击展开的面板承担。 */}
         <span className="context-meter__bar" aria-hidden>
           <i style={{ width: `${Math.min(100, percent)}%` }} />
         </span>

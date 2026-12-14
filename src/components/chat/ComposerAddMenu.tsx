@@ -194,7 +194,7 @@ export function ComposerAddMenu({
           <>
             <MenuLabel>添加文件</MenuLabel>
             <MenuItem icon={<PaperclipIcon size={14} />} label="本地文件…" hint="随消息发送" onClick={() => { close(); onPickFile() }} />
-            <MenuItem icon={<FolderIcon size={14} />} label="本地文件夹…" hint="设为工作区" onClick={() => { close(); onPickFolder() }} />
+            <MenuItem icon={<FolderIcon size={14} />} label="本地文件夹…" hint="索引进本轮上下文" onClick={() => { close(); onPickFolder() }} />
             <MenuItem icon={<BookIcon size={14} />} label="资料库…" hint="跨会话复用" onClick={() => setView('library')} />
             <MenuItem icon={<ImageIcon size={14} />} label="图片…" hint="随消息发送" onClick={() => { close(); onPickImages() }} />
             <MenuSeparator />

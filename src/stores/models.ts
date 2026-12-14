@@ -280,10 +280,17 @@ interface ModelsState {
   downloads: Record<string, DownloadItem>
   online: OnlineModel[]
   onlineLoading: boolean
+  /** 「加载更多」专用加载态：与整页搜索的 onlineLoading 分离，避免列表闪骨架。 */
+  onlineLoadingMore: boolean
   onlineSource: 'hf' | 'modelscope' | 'both'
   onlineQuery: string
   onlineError: string | null
-  searchOnline: (query: string, source?: 'hf' | 'modelscope' | 'both') => Promise<void>
+  /** 已加载到的页码（从 1 起）。新搜索会重置为 1。 */
+  onlinePage: number
+  /** 上一页是否拿满了：false 时隐藏「加载更多」。 */
+  onlineHasMore: boolean
+  /** page=1 替换结果；page>1 追加并按 id 去重。 */
+  searchOnline: (query: string, source?: 'hf' | 'modelscope' | 'both', page?: number) => Promise<void>
   setOnlineSource: (source: 'hf' | 'modelscope' | 'both') => void
   refreshLocal: () => Promise<void>
   /** 同步磁盘目录到库后再刷新（下载完成后调用，确保新目录被识别）。 */
@@ -347,8 +354,11 @@ export const useModelsStore = create<ModelsState>((set, get) => ({
   downloads: loadPersistedDownloads(),
   online: [],
   onlineLoading: false,
+  onlineLoadingMore: false,
   onlineSource: 'both',
   onlineQuery: '',
+  onlinePage: 1,
+  onlineHasMore: false,
   onlineError: null,
 
   loadProviders: async () => {
@@ -718,8 +728,9 @@ export const useModelsStore = create<ModelsState>((set, get) => ({
     }
   },
 
-  searchOnline: async (query, source) => {
+  searchOnline: async (query, source, page) => {
     const trimmed = query.trim()
+    const targetPage = Math.max(1, page ?? 1)
     // 每次调用都递增序号并使在途请求失效；清掉上一个防抖定时器。
     if (onlineSearchTimer !== null) {
       clearTimeout(onlineSearchTimer)
@@ -727,16 +738,41 @@ export const useModelsStore = create<ModelsState>((set, get) => ({
     }
     const seq = ++onlineSearchSeq
     if (!trimmed) {
-      set({ online: [], onlineQuery: '', onlineLoading: false, onlineError: null })
+      set({ online: [], onlineQuery: '', onlineLoading: false, onlineError: null, onlinePage: 1, onlineHasMore: false })
       return
     }
     const effectiveSource = source ?? get().onlineSource
+    // 「加载更多」：不进防抖，追加到现有结果并按 id 去重；整页搜索仍走防抖替换。
+    if (targetPage > 1) {
+      set({ onlineLoadingMore: true, onlineError: null })
+      try {
+        const results = await ipc.catalogSearch(trimmed, effectiveSource, targetPage)
+        if (seq !== onlineSearchSeq) return
+        set((state) => {
+          const seen = new Set(state.online.map((item) => item.id))
+          const merged = [...state.online, ...results.filter((item) => !seen.has(item.id))]
+          return {
+            online: merged,
+            onlinePage: targetPage,
+            // 单源每页 24 条：拿不满一页说明到底了。
+            onlineHasMore: results.length >= 24,
+          }
+        })
+      } catch (error) {
+        if (seq === onlineSearchSeq) set({ onlineError: errorMessage(error) })
+      } finally {
+        if (seq === onlineSearchSeq) set({ onlineLoadingMore: false })
+      }
+      return
+    }
     // 即时反馈：输入即进入加载态并展示当前查询，真正请求延迟到防抖后。
     set({
       onlineLoading: true,
       onlineQuery: trimmed,
       onlineSource: effectiveSource,
       onlineError: null,
+      onlinePage: 1,
+      onlineHasMore: false,
     })
     // 用普通 setTimeout（而非 await Promise）发起请求：被下一次调用 clearTimeout
     // 时不会留下永远 pending 的 promise。真正请求只在防抖窗口存活后执行。
@@ -745,11 +781,12 @@ export const useModelsStore = create<ModelsState>((set, get) => ({
       if (seq !== onlineSearchSeq) return
       void (async () => {
         try {
-          const results = await ipc.catalogSearch(trimmed, effectiveSource)
+          const results = await ipc.catalogSearch(trimmed, effectiveSource, 1)
           // 只接受最后一次请求的结果：慢的旧响应不得覆盖新结果。
           if (seq !== onlineSearchSeq) return
           set({
             online: results,
+            onlineHasMore: results.length >= 24,
             onlineError: results.length === 0 ? '没有找到匹配的模型，试试其它关键词或切换来源。' : null,
           })
         } catch (error) {
@@ -948,6 +985,12 @@ export const useModelsStore = create<ModelsState>((set, get) => ({
                   // 立刻出现在本地列表与对话模型选择器中。
                   void get().syncAndRefreshLocal()
                 }
+                // 完成的任务不留在下载列表：短暂展示「已下载」后自动移除。
+                // 定时器里复查状态，避免这期间用户已重新下载同一文件被误删。
+                window.setTimeout(() => {
+                  const cur = get().downloads[id]
+                  if (cur && cur.status === 'done') void get().removeDownload(id)
+                }, 8_000)
               } else if (event.event === 'error') {
                 item.status = 'error'
                 item.message = event.data.message

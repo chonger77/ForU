@@ -1,48 +1,71 @@
+import { useEffect, useRef, useState } from 'react'
 import { startWindowDrag } from '../../lib/ipc'
 import { previewText } from '../../lib/utils'
 import { useChatStore } from '../../stores/chat'
 import { useUiStore } from '../../stores/ui'
-import { BranchIcon, ChatPlusIcon, CopyIcon, PanelLeftIcon, SearchIcon } from '../ui/icons'
+import { BranchIcon, ChatPlusIcon, CopyIcon, PanelLeftIcon, PanelRightIcon, SearchIcon } from '../ui/icons'
 import { IconButton } from '../ui/primitives'
 import { ChatModelPicker } from './ChatModelPicker'
 import { ModelControlBar } from './ModelControlBar'
 
 /**
- * 中间对话栏顶部：当前会话标题 + 模型胶囊 + 本轮能力 + 会话级操作。
+ * 中间对话栏顶部：三段式布局。
  *
- * 设计取舍：
- *   - 模型胶囊承担「模型 + 运行时」：当前模型、能力事实、卸载与一步关停都收在里面，
- *     不再与能力开关挤在同一条视觉层级里。
- *   - 能力条只保留每轮会切换的「搜索 / 工具」；不支持项常驻灰色而不是消失。
- *   - 思考档位放到输入框工具栏（发送前一屏可调），头部只保留模型与能力。
- *   - 顶栏动作是「复制会话」（整段副本）；真正的「派生分支」在每条消息的
- *     「分支」入口 — 两者语义不同，按钮文案与图标也明确区分。
+ *   - 左：收起态工具 + 会话标题（双击内联重命名）+ 派生 / 分组徽标行；
+ *   - 中：留白即拖拽区（标题区 flex:1 天然承担）；
+ *   - 右：模型胶囊 + 搜索/工具分段开关 + 会话查找 / 复制 / 检查器开关。
+ *
+ * 检查器收起时右栏不再留 52px 空洞占位，开合统一由这里的检查器按钮接管；
+ * 分组归属从输入栏移到这里，输入栏的工作区胶囊只管目录。
  */
 export function ChatHeader() {
   const sessions = useChatStore((s) => s.sessions)
   const currentId = useChatStore((s) => s.currentId)
   const copySession = useChatStore((s) => s.copySession)
   const jumpToParent = useChatStore((s) => s.jumpToParent)
+  const renameSession = useChatStore((s) => s.renameSession)
   const createSession = useChatStore((s) => s.createSession)
   const sidebarOpen = useUiStore((s) => s.sidebarOpen)
   const toggleSidebar = useUiStore((s) => s.toggleSidebar)
   const setView = useUiStore((s) => s.setView)
   const focusSearch = useUiStore((s) => s.focusSearch)
   const focusMessageSearch = useUiStore((s) => s.focusMessageSearch)
+  const rightOpen = useUiStore((s) => s.rightOpen)
+  const toggleRight = useUiStore((s) => s.toggleRight)
 
   const current = sessions.find((s) => s.id === currentId)
   const title = current?.title ?? '新对话'
-  // 血缘：派生会话显示来源标题 + 跳回入口。父会话被删时仍能点（store 内提示）。
   const parent = current?.parentSessionId
     ? sessions.find((s) => s.id === current.parentSessionId)
     : null
   const isFork = !!current?.parentSessionId
 
+  // 双击标题内联重命名：回车 / 失焦提交，Esc 取消。
+  const [editing, setEditing] = useState(false)
+  const [draft, setDraft] = useState('')
+  const editRef = useRef<HTMLInputElement>(null)
+
+  useEffect(() => {
+    if (editing) editRef.current?.focus()
+  }, [editing])
+
+  const startEdit = () => {
+    if (!currentId) return
+    setDraft(title)
+    setEditing(true)
+  }
+
+  const commitEdit = () => {
+    if (!editing) return
+    setEditing(false)
+    const next = draft.trim()
+    if (currentId && next && next !== title) void renameSession(currentId, next)
+  }
+
   return (
     <header className="chat-header" data-tauri-drag-region onMouseDown={startWindowDrag}>
       {/* 侧栏收起时，展开/搜索/新建三个入口并排放在这里：
-          展开按钮与侧栏内的收起按钮共用同一绝对坐标，另两个补齐收起后
-          丢失的「搜索会话」「新建对话」能力。 */}
+          展开按钮与侧栏内的收起按钮共用同一绝对坐标。 */}
       {!sidebarOpen ? (
         <div className="chat-header__rail-tools">
           <IconButton
@@ -69,12 +92,28 @@ export function ChatHeader() {
         </div>
       ) : null}
       <div className="chat-header__title-group">
-        <div
-          className="chat-header__title"
-          title={current?.lastMessage ? previewText(current.lastMessage) : title}
-        >
-          {title}
-        </div>
+        {editing ? (
+          <input
+            ref={editRef}
+            className="chat-header__title-input"
+            value={draft}
+            aria-label="会话标题"
+            onChange={(event) => setDraft(event.target.value)}
+            onBlur={commitEdit}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') { event.preventDefault(); commitEdit() }
+              if (event.key === 'Escape') { event.preventDefault(); setEditing(false) }
+            }}
+          />
+        ) : (
+          <div
+            className="chat-header__title"
+            title={current?.lastMessage ? `${title} — ${previewText(current.lastMessage)}（双击重命名）` : `${title}（双击重命名）`}
+            onDoubleClick={startEdit}
+          >
+            {title}
+          </div>
+        )}
         {isFork ? (
           <button
             type="button"
@@ -82,19 +121,18 @@ export function ChatHeader() {
             title="此会话由其它对话派生，点击跳回原会话"
             onClick={() => void jumpToParent()}
           >
-            <BranchIcon size={12} />
+            <BranchIcon size={11} />
             <span>派生自 {parent?.title ?? '原会话'}</span>
           </button>
         ) : null}
       </div>
-      {/* 模型选择放在会话头部：输入区只负责输入/发送，生成时不再挤占状态行。 */}
+      {/* 右侧聚合：模型胶囊 → 能力分段开关 → 会话动作 + 检查器开关。 */}
       <ChatModelPicker />
-      {/* 能力与运行时统一由右上角控制（LM Studio 式的一条胶囊）。 */}
       <ModelControlBar />
       <div className="chat-header__tools">
         {currentId ? (
           <IconButton
-            label="在当前对话中查找"
+            label="在当前对话中查找（⌘F）"
             showTitle
             className="chat-header__icon-btn"
             onClick={focusMessageSearch}
@@ -104,15 +142,23 @@ export function ChatHeader() {
         ) : null}
         {currentId ? (
           <IconButton
-            label="复制会话"
-            showTitle={false}
+            label="复制会话为独立副本"
+            showTitle
             className="chat-header__icon-btn"
-            title="复制当前会话为独立副本（含全部消息，原会话不变）"
             onClick={() => void copySession(currentId)}
           >
             <CopyIcon size={15} />
           </IconButton>
         ) : null}
+        <IconButton
+          label={rightOpen ? '收起检查器' : '展开检查器'}
+          showTitle
+          className="chat-header__icon-btn"
+          active={rightOpen}
+          onClick={toggleRight}
+        >
+          <PanelRightIcon size={16} />
+        </IconButton>
       </div>
     </header>
   )

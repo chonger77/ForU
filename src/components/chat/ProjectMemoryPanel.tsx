@@ -129,9 +129,6 @@ export function ProjectMemoryPanel({ sessionId, hasWorkspace, canWrite }: Props)
         <BookIcon size={13} /> 项目记忆 · {entries.length}
         {open ? '（收起）' : '（展开）'}
       </button>
-      <div className="field-hint">
-        跨会话沉淀的项目约定与决策；每轮自动注入，也可以在这里直接修改。
-      </div>
 
       {open ? (
         <div className="mem-panel__body">

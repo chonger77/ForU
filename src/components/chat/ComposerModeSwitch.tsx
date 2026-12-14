@@ -75,7 +75,7 @@ export function ComposerModeSwitch() {
         onClick={() => pick('agent')}
       >
         <WrenchIcon size={12} />
-        <span>Agent 编码</span>
+        <span>Agent</span>
       </button>
     </div>
   )
