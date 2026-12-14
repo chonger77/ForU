@@ -65,6 +65,22 @@ impl ServicePool {
         false
     }
 
+    /// 退出时的完整服务收尾：卸载 Ollama 驻留模型 + 停本应用 spawn 的服务进程
+    /// + 终止用户自己启动的外部 Ollama / LM Studio 服务。
+    ///
+    /// 与 `stop()`（用户主动停止单个服务）的区别：退出时用户要的是「一个不留」，
+    /// 因此外部服务也一并终止，确保没有任何模型继续占用内存/显存。
+    pub fn stop_all_on_exit(&self, timeout: Duration) {
+        self.stop_all_with_timeout(timeout);
+        // 外部服务（GUI / 终端自行启动）不在 children 里，单独终止。
+        // 顺序：先卸载驻留模型再 kill 进程，避免直接 kill 时权重还留在显存里。
+        for kind in ["ollama", "lmstudio"] {
+            if terminate_external(kind) {
+                log::info!("退出时已终止外部服务: {kind}");
+            }
+        }
+    }
+
     pub fn stop_all_with_timeout(&self, timeout: Duration) {
         // 先卸载 Ollama 驻留模型，再停进程：很多用户是从 GUI 启动 Ollama，
         // 进程不属于本应用，单纯 kill 无法释放已经加载进内存/显存的模型。
@@ -482,6 +498,13 @@ mod tests {
         pool.stop_all_with_timeout(Duration::ZERO);
         assert!(started.elapsed() < Duration::from_millis(100));
         assert!(sync_http(OLLAMA_PORT, "/api/ps", None, Instant::now()).is_none());
+    }
+
+    /// 未知服务类型的终止必须安全空转，不能误杀任何进程。
+    /// （真正的 ollama/lmstudio 终止会 pkill，不在单测里跑，避免影响开发环境。）
+    #[test]
+    fn terminate_external_unknown_kind_is_noop() {
+        assert!(!terminate_external("unknown-service"));
     }
 
     #[test]

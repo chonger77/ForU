@@ -462,6 +462,8 @@ impl EngineAdapter for OllamaAdapter {
             tool_calls: message.and_then(|m| m.get("tool_calls")).cloned(),
             prompt_tokens: value.get("prompt_eval_count").and_then(|v| v.as_i64()),
             completion_tokens: value.get("eval_count").and_then(|v| v.as_i64()),
+            // Ollama 当前不回报提示缓存命中数，保持 None（界面显示「运行时未提供」）。
+            cached_tokens: None,
         })
     }
 

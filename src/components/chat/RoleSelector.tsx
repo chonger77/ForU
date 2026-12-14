@@ -19,11 +19,14 @@ export function RoleSelector({
   currentRoleId,
   onSelect,
   disabled,
+  inline = false,
   emptyLabel = '选择角色',
 }: {
   currentRoleId: string | null
   onSelect: (prompt: string, roleId: string) => void
   disabled?: boolean
+  /** 紧凑形态：放进标题行右端，只占按钮宽度。 */
+  inline?: boolean
   /** 当前提示词不匹配任何预设时的回显文案（如「自定义」）。 */
   emptyLabel?: string
 }) {
@@ -78,7 +81,7 @@ export function RoleSelector({
   }, [open])
 
   return (
-    <div className="role-selector">
+    <div className={`role-selector${inline ? ' role-selector--inline' : ''}`}>
       <button
         ref={triggerRef}
         type="button"

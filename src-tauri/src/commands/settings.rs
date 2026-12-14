@@ -142,6 +142,27 @@ pub async fn settings_get(state: State<'_, AppState>) -> AppResult<AppSettings> 
     db::call(&db, move |conn| Ok(load(conn))).await
 }
 
+/// 数据库维护：回收删除操作留下的空洞，压缩长期会话累积的体积。
+/// 返回回收前后的文件字节数。VACUUM 会独占数据库，调用方应在空闲时触发；
+/// 日常使用不受影响，SQLite 的 WAL 与自动检查点仍由驱动管理。
+#[tauri::command]
+pub async fn db_vacuum(state: State<'_, AppState>) -> AppResult<serde_json::Value> {
+    let db = state.db.clone();
+    let db_path = state.paths.db_path.clone();
+    db::call(&db, move |conn| {
+        let before = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")
+            .map_err(|e| crate::error::AppError::Db(format!("数据库压缩失败：{e}")))?;
+        let after = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
+        Ok(serde_json::json!({
+            "beforeBytes": before,
+            "afterBytes": after,
+            "reclaimedBytes": before.saturating_sub(after),
+        }))
+    })
+    .await
+}
+
 #[tauri::command]
 pub async fn settings_set(
     state: State<'_, AppState>,
@@ -200,6 +221,11 @@ pub async fn settings_set(
     crate::CLOSE_ACTION_HIDE.store(
         settings.close_action != "quit",
         std::sync::atomic::Ordering::Release,
+    );
+    // 下载策略即时生效：并发数调整信号量，限速写入全局限速闸门（0 = 不限速）。
+    state.downloads.set_concurrency(settings.download_concurrency as usize);
+    crate::infra::downloader::set_rate_limit_bps(
+        settings.download_rate_limit_kbps as u64 * 1024,
     );
     Ok(settings)
 }

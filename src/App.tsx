@@ -1,4 +1,4 @@
-import { Component, Suspense, lazy, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
+import { Component, Suspense, lazy, useEffect, useRef, type CSSProperties, type ReactNode } from 'react'
 import { listen } from '@tauri-apps/api/event'
 import type { Capabilities, EngineStatus } from './lib/types'
 import { errorMessage, ipc } from './lib/ipc'
@@ -52,6 +52,18 @@ function ViewLoading({ label }: { label: string }) {
   )
 }
 
+/** 读取最近一次渲染异常的组件栈（componentDidCatch 落盘），供错误页展示。 */
+function sessionSafeStack(): string {
+  try {
+    const raw = sessionStorage.getItem('foru:last-render-error')
+    if (!raw) return ''
+    const parsed = JSON.parse(raw) as { componentStack?: string }
+    return parsed.componentStack ?? ''
+  } catch {
+    return ''
+  }
+}
+
 /** 防止单个组件渲染异常导致整窗白屏；数据仍在 SQLite，重载安全。 */
 class ErrorBoundary extends Component<{ children: ReactNode }, { error: Error | null }> {
   state: { error: Error | null } = { error: null }
@@ -60,17 +72,40 @@ class ErrorBoundary extends Component<{ children: ReactNode }, { error: Error | 
     return { error }
   }
 
-  componentDidCatch(error: Error) {
+  componentDidCatch(error: Error, info: { componentStack?: string | null }) {
     console.error('[App] 界面渲染异常', error)
+    // 把完整组件栈落到本地日志，便于从「重新加载界面」后仍可追溯定位。
+    console.error('[App] 组件栈', info.componentStack ?? '(无)')
+    try {
+      sessionStorage.setItem(
+        'foru:last-render-error',
+        JSON.stringify({
+          at: new Date().toISOString(),
+          message: error.message,
+          stack: error.stack ?? '',
+          componentStack: info.componentStack ?? '',
+        }),
+      )
+    } catch {
+      /* 隐私模式下 sessionStorage 不可用：忽略，上面 console 仍有完整信息 */
+    }
   }
 
   render() {
     if (this.state.error) {
+      const detail = [
+        this.state.error.stack,
+        sessionSafeStack(),
+      ].filter(Boolean).join('\n\n')
       return (
         <div className="app-error">
           <AlertIcon size={20} />
           <div className="app-error__title">界面遇到意外错误</div>
           <div className="app-error__desc">{this.state.error.message || '未知错误'}</div>
+          <details className="app-error__details">
+            <summary>错误详情（可复制，用于反馈定位）</summary>
+            <pre>{detail}</pre>
+          </details>
           <div className="app-error__desc">
             对话与设置保存在本机数据库中，不会因此丢失。可重新加载界面继续。
           </div>
@@ -96,14 +131,11 @@ export default function App() {
   const openOnboarding = useUiStore((s) => s.openOnboarding)
   const toast = useUiStore((s) => s.toast)
 
-  const sessions = useChatStore((s) => s.sessions)
-  const selectSession = useChatStore((s) => s.selectSession)
   const createSession = useChatStore((s) => s.createSession)
   const stop = useChatStore((s) => s.stop)
   const streaming = useChatStore((s) => s.streaming)
   const setEngine = useModelsStore((s) => s.setEngine)
 
-  const [crash, setCrash] = useState<{ sessionId: string | null; draft: string } | null>(null)
   const initialized = useRef(false)
 
   useEffect(() => {
@@ -209,15 +241,19 @@ export default function App() {
       ])
       await models.syncAllServices(true).catch(() => undefined)
       await settingsReady
+      // 重启后自动续传上次未完成的下载（设置里可关闭）：任务元数据来自本地快照，
+      // 真实字节由后端读 .part/.seg 断点续传，不会从头下载。
+      if (useSettingsStore.getState().settings.downloadAutoResume) {
+        void useModelsStore.getState().autoResumeDownloads()
+      }
       await models.loadCatalog(useSettingsStore.getState().settings.autoRecommend)
       const catalogSource = useSettingsStore.getState().settings.catalogSource
       if (catalogSource) useModelsStore.getState().setOnlineSource(catalogSource)
 
       try {
         const boot = await ipc.bootState()
-        if (boot.crashRecovered) {
-          setCrash({ sessionId: boot.openSessionId, draft: boot.recoveredDraft ?? '' })
-        }
+        // 崩溃恢复后静默确认标志，不再弹出提示卡；会话与草稿的恢复在下方照常执行。
+        if (boot.crashRecovered) void ipc.ackCrash().catch(() => undefined)
         if (!boot.onboardingDone) openOnboarding()
 
         const latest = useChatStore.getState()
@@ -252,6 +288,18 @@ export default function App() {
     if (shellRef.current) shellRef.current.scrollTop = 0
   }, [view])
 
+  // 收起的左窄轨悬浮在对话内容之上，滚轮落在窄轨上时事件被它吞掉，
+  // 下方 .message-list 收不到，表现为「左侧区域无法滚动对话」。
+  // 这里在窄轨上把滚轮转发给消息列表；侧栏展开时它自身可滚动，不转发。
+  const onDockWheel = (event: React.WheelEvent<HTMLDivElement>) => {
+    if (sidebarOpen || view !== 'chat') return
+    // 悬浮展开的侧栏有自己的滚动容器，滚轮应交由它处理，避免双重滚动。
+    if (event.target instanceof Element && event.target.closest('.sidebar')) return
+    const list = shellRef.current?.querySelector<HTMLElement>('.message-list')
+    if (!list) return
+    list.scrollTop += event.deltaY
+  }
+
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       const meta = event.metaKey || event.ctrlKey
@@ -263,6 +311,13 @@ export default function App() {
         event.preventDefault(); setView('chat'); useUiStore.getState().focusSearch()
       } else if (meta && event.key.toLowerCase() === 'b') {
         event.preventDefault(); toggleSidebar()
+      } else if (meta && event.key.toLowerCase() === 'f') {
+        // 在当前会话消息里查找（区别于 Cmd+K 的会话列表搜索）。
+        // 仅对话视图生效，避免抢走其它视图输入框的浏览器默认查找。
+        if (view === 'chat') {
+          event.preventDefault()
+          useUiStore.getState().focusMessageSearch()
+        }
       } else if (event.key === 'Escape' && streaming && !event.defaultPrevented) {
         // Esc 先给弹窗/编辑框等浮层：它们在自己的处理器里 preventDefault，
         // 全局「停止生成」只在没有浮层消费该按键时生效。
@@ -275,36 +330,15 @@ export default function App() {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [createSession, setView, stop, streaming, toggleSidebar])
+  }, [createSession, setView, stop, streaming, toggleSidebar, view])
 
-  const crashSessionExists = crash?.sessionId
-    ? sessions.some((s) => s.id === crash.sessionId)
-    : false
-  const recoveryDetail = [
-    crashSessionExists ? '可继续上次对话' : null,
-    crash?.draft ? '未发送的草稿也已还原' : null,
-  ].filter(Boolean).join('，')
-  const dismissRecovery = () => {
-    void ipc.ackCrash().catch(() => undefined)
-    setCrash(null)
-  }
-  const resumeRecovery = async () => {
-    const sid = crash?.sessionId
-    const recoveredDraft = crash?.draft ?? ''
-    if (sid && crashSessionExists) {
-      await selectSession(sid)
-      // selectSession 会从 KV 读回旧草稿；崩溃恢复的草稿只存在于内存，
-      // 必须在切换完成后重新写回 KV 与 store，否则会被 800ms 防抖覆盖成旧内容。
-      if (recoveredDraft) {
-        await ipc.chatSetDraft(sid, recoveredDraft).catch(() => undefined)
-        useChatStore.getState().setDraft(recoveredDraft)
-      }
-    }
-    dismissRecovery()
-  }
   // V10：三栏并排；悬浮只在「展开按钮」上触发，鼠标可自然滑入浮层侧栏，
   // 移开整个 dock 后自动退场。对话内容用 translateX 补偿，使三种组合下
   // 都相对「可见区域」居中（收起的窄轨视觉上不算宽度）。
+  const sidebarClosing = useUiStore((s) => s.sidebarClosing)
+  const finishSidebarClose = useUiStore((s) => s.finishSidebarClose)
+  // 退出动画期间 sidebarHover 仍为 true（由 sidebarClosing 标记），侧栏保持挂载，
+  // 等 v10-fly-out 播放结束再真正卸载，避免「瞬间消失」没有推出动画。
   const flyout = !sidebarOpen && sidebarHover
   const showInspector = view === 'chat' && rightOpen
   const contentShift = (sidebarOpen ? 0 : -84) + (showInspector ? 0 : 22) + 14
@@ -319,45 +353,40 @@ export default function App() {
         }`}
         style={{ '--content-shift': `${contentShift}px` } as CSSProperties}
       >
-        {/* V10：hover 触发只绑定在窄轨的展开按钮上（见 CompactBar），
-            dock 自身只负责「离开后延迟退场」，避免鼠标在左边缘晃动就弹出。 */}
+        {/* 收起态鼠标滑到左边缘即展开浮层侧栏，移开后延迟退场；
+            dock 内已经包含浮层，鼠标可以自然滑进侧栏继续操作。 */}
         <div
           className={`sb-dock${sidebarOpen ? ' sb-dock--docked' : ''}${flyout ? ' sb-dock--flyout' : ''}`}
+          onMouseEnter={() => { if (!sidebarOpen) useUiStore.getState().setSidebarHover(true) }}
           onMouseLeave={() => { if (!sidebarOpen) scheduleSidebarClose() }}
+          onWheel={onDockWheel}
         >
           {sidebarOpen ? (
             <Sidebar />
           ) : (
             <>
               <CompactBar />
-              {flyout ? <Sidebar flyout /> : null}
+              {flyout ? (
+                <Sidebar
+                  flyout
+                  closing={sidebarClosing}
+                  onExitEnd={finishSidebarClose}
+                />
+              ) : null}
             </>
           )}
         </div>
 
         <main className="fu-main">
+          {/* 柔和玻璃：氛围光斑层（三团低饱和光斑，极慢漂移），
+              压在对话内容之下；不接收指针事件、不参与布局。 */}
+          <div className="ambient-orbs" aria-hidden="true">
+            <i />
+            <i />
+            <i />
+          </div>
           {view === 'chat' ? <ChatHeader /> : <ViewHeader view={view} />}
           <div className="fu-content" ref={contentRef}>
-            {crash ? (
-              <div className="recovery-wrap">
-                <div className="recovery-card" role="status" aria-live="polite">
-                  <div className="recovery-card__icon"><AlertIcon size={15} /></div>
-                  <div className="recovery-card__body">
-                    <div className="recovery-card__title">已恢复上次会话</div>
-                    <p className="recovery-card__text">
-                      会话与消息已由本机数据库自动恢复{recoveryDetail ? `，${recoveryDetail}` : ''}。
-                    </p>
-                  </div>
-                  <div className="recovery-card__actions">
-                    {crashSessionExists ? (
-                      <Button size="sm" variant="outline" onClick={() => void resumeRecovery()}>继续上次对话</Button>
-                    ) : null}
-                    <Button size="sm" variant="ghost" className="recovery-card__dismiss" onClick={dismissRecovery}>知道了</Button>
-                  </div>
-                </div>
-              </div>
-            ) : null}
-
             {view === 'chat' ? <ChatView /> : null}
             <Suspense fallback={<ViewLoading label={VIEW_LABELS[view] ?? '页面'} />}>
               {view === 'models' ? <ModelsView /> : null}

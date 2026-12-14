@@ -143,7 +143,7 @@ pub async fn catalog_resolve(
         reason = issue;
     }
     // variants 可能只包含 bundle 子集，按路径查回体积，保证与 files 严格一一对应。
-    let mut file_sizes: Vec<Option<u64>> = variants
+    let file_sizes: Vec<Option<u64>> = variants
         .iter()
         .map(|variant| {
             entries

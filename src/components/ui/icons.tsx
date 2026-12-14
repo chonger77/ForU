@@ -174,6 +174,14 @@ export const FolderIcon = (p: IconProps) => (
   </svg>
 )
 
+/** 新建对话：对话气泡 + 加号（与侧栏收起后的窄栏图标风格一致）。 */
+export const ChatPlusIcon = (p: IconProps) => (
+  <svg {...base(p)}>
+    <path d="M20 11.5a7.5 7.5 0 0 1-7.5 7.5 8 8 0 0 1-3.2-.7L4 20l1.6-4.7A7.5 7.5 0 0 1 12.5 4 7.5 7.5 0 0 1 20 11.5Z" />
+    <path d="M12.5 8.5v6M9.5 11.5h6" />
+  </svg>
+)
+
 /** 资料库：叠放的书脊，区别于单个文件夹。 */
 export const BookIcon = (p: IconProps) => (
   <svg {...base(p)}>
@@ -314,6 +322,15 @@ export const PanelLeftIcon = (p: IconProps) => (
     <rect x="4" y="4" width="16" height="16" rx="2.5" />
     <path d="M10 4v16" />
     <path d="m15 9-3 3 3 3" />
+  </svg>
+)
+
+/** 展开面板图标：与折叠图标同形，只把箭头翻向右侧。 */
+export const PanelLeftOpenIcon = (p: IconProps) => (
+  <svg {...base(p)}>
+    <rect x="4" y="4" width="16" height="16" rx="2.5" />
+    <path d="M10 4v16" />
+    <path d="m13 9 3 3-3 3" />
   </svg>
 )
 

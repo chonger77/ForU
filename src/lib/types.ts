@@ -6,6 +6,10 @@ export interface SessionRecord {
   createdAt: number
   updatedAt: number
   modelId: string | null
+  /** 派生来源会话 id；null 表示这是根会话（非派生）。 */
+  parentSessionId?: string | null
+  /** 派生分叉点的消息 id（原会话内）；null 表示无对应分叉点。 */
+  forkMessageId?: string | null
 }
 
 export interface SessionSummary extends SessionRecord {
@@ -43,6 +47,8 @@ export interface MessageRecord {
   attachmentIdsJson?: string | null
   /** 该助手回复实际使用的模型显示名；历史消息为 null/undefined。 */
   model?: string | null
+  /** 整轮耗时（毫秒，含工具执行）；旧消息为 null/undefined。 */
+  elapsedMs?: number | null
   /** 该轮使用的思考档位；重新生成时沿用，历史消息可能缺失。 */
   thinkingLevel?: ReasoningEffort | null
 }
@@ -80,6 +86,16 @@ export interface SessionConfig {
   reasoningEffort: ReasoningEffort | ''
   /** 本会话偏好模型 id；null = 跟随当前引擎模型。 */
   modelId: string | null
+  /** 本地工作区根目录（空串 = 未选择）。 */
+  workspacePath: string
+  /** 本会话当前使用的 git worktree 任务名；空串 = 使用原工作区。 */
+  activeWorktree?: string
+  /** 是否允许模型使用工作区工具（Agent 模式）。 */
+  agentMode: boolean
+  /** 工作区权限：read=只读 / edit=可改写文件 / full=可改写并执行命令。 */
+  agentPermission: AgentPermission
+  /** 自动批准工具操作：开启后写文件/执行命令不再逐次确认。 */
+  agentAutoApprove: boolean
   /** 可拓展采样参数：undefined/0 = 跟随全局；其余为会话级覆盖。 */
   topK?: number
   presencePenalty?: number | null
@@ -93,6 +109,27 @@ export interface SessionConfig {
 export interface SessionDetail {
   session: SessionRecord
   messages: MessageRecord[]
+}
+
+/** 工作区权限档位。 */
+export type AgentPermission = 'read' | 'plan' | 'edit' | 'full'
+
+/** 智能体任务计划中的单步。 */
+export interface PlanStep {
+  title: string
+  status: 'pending' | 'in_progress' | 'completed'
+}
+
+/** 工作区扫描摘要（前端展示用）。 */
+export interface WorkspaceSummary {
+  path: string
+  name: string
+  fileCount: number
+  totalBytes: number
+  truncated: boolean
+  keyFiles: string[]
+  /** 已识别并注入 system prompt 的项目规则文件（AGENTS.md 等）。 */
+  ruleFiles: string[]
 }
 
 export interface ModelRecord {
@@ -323,6 +360,38 @@ export interface AppSettings {
   searchResultCount: number
   /** 发送给模型的最近会话消息数；越小首字延迟越低（4-60）。 */
   contextMessages: number
+  /** Agent 单轮最多工具调用轮次。 */
+  agentMaxRounds: number
+  /** 单次读取文件的上限（KB）。 */
+  agentMaxReadKb: number
+  /** run_command 单条命令超时（秒）。 */
+  agentShellTimeoutSecs: number
+  /** 工作区清单最多收录的文件数。 */
+  agentMaxIndexFiles: number
+  /** 等待用户确认写文件/执行命令的超时（秒）；超时视为拒绝。 */
+  agentApprovalTimeoutSecs: number
+  /** 追加忽略的目录名（逗号分隔）。 */
+  agentExcludedDirs: string
+  /** 「提交前检查」默认运行的测试命令；留空则让用户手动填写。 */
+  agentTestCommand: string
+  /** 写操作后自动运行项目诊断；仅在工作区允许执行命令时生效。 */
+  agentAutoDiagnose: boolean
+  /** 回合首次写操作前自动建立工作区检查点，可在时间线里整体回退。 */
+  agentAutoCheckpoint: boolean
+  /** 无原生 tool calling 的本地模型使用内置 `<tool_call>` 文本协议。 */
+  agentBuiltinTools: boolean
+  /** 自动诊断命令；留空 = 按项目类型自动检测。 */
+  agentDiagnoseCommand: string
+  /** 子智能体使用的服务商 id；与 agentSubagentModel 同时非空才生效，留空跟随主模型。 */
+  agentSubagentProvider: string
+  /** 子智能体的模型名。 */
+  agentSubagentModel: string
+  /** 同时进行的下载任务数（1-8）。 */
+  downloadConcurrency: number
+  /** 下载限速（KB/s，0 = 不限速），所有任务共享。 */
+  downloadRateLimitKbps: number
+  /** 重启后自动续传上次未完成的下载。 */
+  downloadAutoResume: boolean
   /** 对外 OpenAI 兼容 API 服务（仅监听 127.0.0.1）。 */
   apiEnabled: boolean
   /** API 监听端口（默认 13300）。 */
@@ -364,6 +433,73 @@ export interface ServiceStatus {
   running: boolean
   /** 可执行的启动命令或 App 路径。 */
   launchHint: string | null
+}
+
+/** MCP 服务器配置：用户显式添加的本地 stdio 工具服务。 */
+export interface McpServerConfig {
+  name: string
+  command: string
+  args: string[]
+  env: Record<string, string>
+  enabled: boolean
+}
+
+/** MCP 服务器连接/工具发现状态。 */
+export interface McpServerStatus {
+  name: string
+  enabled: boolean
+  ok: boolean
+  toolCount: number
+  error: string
+}
+
+/** 已发现并暴露给 Agent 的 MCP 工具。 */
+export interface McpToolInfo {
+  server: string
+  name: string
+  fullName: string
+  description: string
+  inputSchema: unknown
+  readOnly: boolean
+}
+
+/** LSP 语言服务器配置：模型只能使用，不能自行增删。 */
+export interface LspServerConfig {
+  name: string
+  languageIds: string[]
+  command: string
+  args: string[]
+  enabled: boolean
+}
+
+/** LSP 服务器可用性状态（不启动进程，只检查命令是否存在）。 */
+export interface LspServerStatus {
+  name: string
+  enabled: boolean
+  ok: boolean
+  languages: string[]
+  error: string
+}
+
+/** git worktree 任务隔离目录。 */
+export interface WorktreeInfo {
+  name: string
+  path: string
+  branch: string
+  head: string
+  active: boolean
+  managed: boolean
+  dirty: boolean
+  status: string
+  locked: boolean
+}
+
+/** worktree 创建/合并/删除的统一结果。 */
+export interface WorktreeOutcome {
+  ok: boolean
+  message: string
+  output: string
+  worktree?: WorktreeInfo | null
 }
 
 /** 模型服务商配置：内置预设 + 用户自定义。 */
@@ -466,6 +602,248 @@ export interface ChatEventMeta {
   turnId: string
 }
 
+/** 需要用户确认的工具操作（写文件 / 执行命令）。 */
+export interface AgentApprovalRequest {
+  id: string
+  category: 'write' | 'run'
+  tool: string
+  path: string
+  command: string
+  /** 写文件为内容片段，修改文件为 old/new 差异，命令为命令本身。 */
+  preview: string
+  args: Record<string, unknown>
+}
+
+/** 撤销条目：与后端 agent_undo_batch 的参数一一对应。 */
+export interface UndoItem {
+  path: string
+  backup?: string | null
+  action: 'created' | 'overwritten' | 'edited' | string
+}
+
+export interface UndoOutcome {
+  restored: number
+  deleted: number
+  errors: string[]
+}
+
+/** 提交前检查：单个文件的 git 改动。 */
+export interface GitChange {
+  path: string
+  /** M 修改 / A 新增 / D 删除 / R 重命名 / ?? 未跟踪 / UU 冲突。 */
+  code: string
+  staged: boolean
+  added: number
+  removed: number
+}
+
+/** 提交前检查：工作区 git 总览。 */
+export interface GitOverview {
+  isRepo: boolean
+  branch: string
+  changes: GitChange[]
+  added: number
+  removed: number
+  /** 非仓库 / 未安装 git 时的说明文案。 */
+  message: string
+  truncated: boolean
+}
+
+/** 一个改动块（git hunk）。 */
+export interface DiffHunk {
+  /** 在该文件当前 diff 里的序号，撤销时按它定位。 */
+  index: number
+  /** `@@ -a,b +c,d @@` 原文。 */
+  header: string
+  /** header 后的上下文标题（git 常放函数名）。 */
+  section: string
+  added: number
+  removed: number
+  /** 原始行（保留 ' ' / '+' / '-' / '\' 前缀）。 */
+  lines: string[]
+}
+
+/** 一个文件的全部改动块。 */
+export interface FileHunks {
+  path: string
+  /** modified / added / deleted / renamed / binary。 */
+  kind: string
+  added: number
+  removed: number
+  /** 能否逐块撤销；新增/删除/重命名/二进制暂不支持。 */
+  revertible: boolean
+  note: string
+  hunks: DiffHunk[]
+}
+
+/** 逐 hunk 审阅视图。 */
+export interface GitHunks {
+  isRepo: boolean
+  staged: boolean
+  message: string
+  files: FileHunks[]
+}
+
+/** 工作区检查点：写操作前的整目录文本快照，可在时间线里整体回退。 */
+export interface CheckpointMeta {
+  id: string
+  sessionId: string
+  /** 触发这次修改的用户问题（截断短标签）。 */
+  label: string
+  createdAtMs: number
+  fileCount: number
+  bytes: number
+  /** 快照触顶：回退只能恢复被快照到的部分。 */
+  truncated: boolean
+}
+
+/** 回退检查点的结果。 */
+export interface CheckpointRestore {
+  restored: number
+  removed: number
+  errors: string[]
+}
+
+/** 检查点 diff 中的一行。行号为 1-based，缺失侧为 null。 */
+export interface CheckpointDiffLine {
+  kind: 'ctx' | 'add' | 'del' | string
+  text: string
+  oldLine: number | null
+  newLine: number | null
+}
+
+/** 检查点 diff 中的改动块（带上下文）。 */
+export interface CheckpointDiffHunk {
+  header: string
+  oldStart: number
+  oldCount: number
+  newStart: number
+  newCount: number
+  lines: CheckpointDiffLine[]
+  added: number
+  removed: number
+}
+
+/** 单个文件在两个检查点之间的差异。 */
+export interface CheckpointFileDiff {
+  path: string
+  /** modified / added / removed。 */
+  kind: string
+  added: number
+  removed: number
+  hunks: CheckpointDiffHunk[]
+  truncated: boolean
+  note: string
+}
+
+/** 两个检查点之间的完整对比结果。任一侧的 id 可以是 `working`（当前工作区）。 */
+export interface CheckpointDiff {
+  fromId: string
+  fromLabel: string
+  toId: string
+  toLabel: string
+  files: CheckpointFileDiff[]
+  fileCount: number
+  added: number
+  removed: number
+  truncated: boolean
+}
+
+/** 一条结构化诊断（编译器 / 类型检查 / lint 的统一形态）。 */
+export interface Diagnostic {
+  /** 工作区相对路径。 */
+  file: string
+  /** 1-based 行号；0 = 工具未提供。 */
+  line: number
+  /** 1-based 列号；0 = 工具未提供。 */
+  column: number
+  /** error / warning / info。 */
+  severity: string
+  /** 规则号或错误码，例如 E0308 / TS2322 / no-unused-vars。 */
+  code: string
+  message: string
+  /** 来源解析器：rustc / tsc / eslint / generic。 */
+  source: string
+}
+
+/** 按级别统计的诊断数量。 */
+export interface DiagnosticCounts {
+  error: number
+  warning: number
+  info: number
+}
+
+/** 一次诊断运行的完整报告。 */
+export interface DiagnosticReport {
+  command: string
+  label: string
+  ok: boolean
+  exitCode: number | null
+  timedOut: boolean
+  durationMs: number
+  /** 命中的解析器标签；none = 未解析出结构化条目。 */
+  parser: string
+  diagnostics: Diagnostic[]
+  counts: DiagnosticCounts
+  /** 去重后的总条数（可能大于 diagnostics.length）。 */
+  total: number
+  truncated: boolean
+  /** 与上次相比新增的条数。 */
+  newCount: number
+  /** 与上次相比已修复的条数。 */
+  fixedCount: number
+  /** 失败时的高信号原始输出摘要（结构化解析失败时兜底）。 */
+  rawExcerpt: string
+}
+
+/** 自动检测出的诊断命令。 */
+export interface DiagnosticCommand {
+  command: string
+  label: string
+}
+
+/** 检查命令（测试/构建/类型检查）的运行结果。 */
+export interface TaskRun {
+  command: string
+  ok: boolean
+  exitCode: number | null
+  timedOut: boolean
+  durationMs: number
+  timeoutSecs: number
+  stdout: string
+  stderr: string
+  /** 失败时的高信号摘要，用于回灌模型修复。 */
+  errorSummary: string
+  /** 失败分类：type / lint / test / build / timeout / unknown（通过时为空）。 */
+  kind: string
+  /** 定向修复提示：按分类告诉模型先看什么。 */
+  repairHint: string
+  /** 状态机状态：passed / failed / exhausted（已触顶）。 */
+  status: string
+  /** 本次验证周期内的第几次运行（跨重启累计）。 */
+  attempts: number
+  /** 是否已触顶：再自动修复也不会继续。 */
+  exhausted: boolean
+  /** 结构化诊断条目：前端分组展示、点击定位、一键修复都基于它。 */
+  diagnostics: Diagnostic[]
+  /** 按级别统计的诊断数量。 */
+  diagnosticCounts: DiagnosticCounts
+  /** 命中的解析器标签。 */
+  parser: string
+}
+
+/** 一条验证状态：某会话某条检查命令的当前通过/失败情况（落库，可跨重启恢复）。 */
+export interface AgentCheckState {
+  sessionId: string
+  command: string
+  kind: string
+  status: string
+  attempts: number
+  exitCode: number | null
+  failureSummary: string
+  updatedAt: number
+}
+
 export type ChatEvent =
   | { event: 'delta'; data: { meta: ChatEventMeta; text: string } }
   | { event: 'thinking'; data: { meta: ChatEventMeta; text: string } }
@@ -474,9 +852,53 @@ export type ChatEvent =
       data: { meta: ChatEventMeta; text: string; thinking: string }
     }
   | { event: 'notice'; data: { meta: ChatEventMeta; message: string } }
+  | { event: 'roundLimit'; data: { meta: ChatEventMeta; message: string } }
+  | {
+      event: 'approvalRequest'
+      data: { meta: ChatEventMeta; request: AgentApprovalRequest }
+    }
+  | {
+      event: 'approvalResolved'
+      data: { meta: ChatEventMeta; requestId: string }
+    }
+  | {
+      event: 'toolCallStart'
+      data: { meta: ChatEventMeta; calls: unknown }
+    }
   | {
       event: 'toolCall'
       data: { meta: ChatEventMeta; calls: unknown; results: unknown }
+    }
+  | {
+      event: 'planUpdate'
+      data: { meta: ChatEventMeta; steps: PlanStep[] }
+    }
+  | {
+      event: 'contextUsage'
+      data: {
+        meta: ChatEventMeta
+        /** 本轮真实请求的分段占用（后端估算 token）。 */
+        segments: { label: string; tokens: number }[]
+        total: number
+        /** 上下文窗口上限；0 = 未配置。 */
+        limit: number
+      }
+    }
+  | {
+      event: 'toolProgress'
+      data: {
+        meta: ChatEventMeta
+        /** 对应 toolCallStart 里的 call id。 */
+        callId: string
+        /** stdout / stderr。 */
+        stream: string
+        chunk: string
+      }
+    }
+  | {
+      /** 写操作后自动诊断的结果：诊断面板据此展示并可一键让模型修复。 */
+      event: 'diagnostics'
+      data: { meta: ChatEventMeta; report: DiagnosticReport }
     }
   | {
       event: 'done'
@@ -485,6 +907,8 @@ export type ChatEvent =
         message: MessageRecord
         promptTokens: number | null
         completionTokens: number | null
+        /** 命中提示缓存的 token 数；运行时不提供时为 null。 */
+        cachedTokens?: number | null
       }
     }
   | {
@@ -602,6 +1026,38 @@ export interface ToolCallEntry {
   name: string
   arguments: unknown
   result: unknown
+  /** 运行状态：running=正在执行；缺省视为已完成（历史记录）。 */
+  status?: 'running' | 'done' | 'failed'
+  /** 前端记录的开始时间与耗时，用于展示每一步执行了多久。 */
+  startedAt?: number
+  durationMs?: number
+  /** 执行中的实时输出（run_command 边跑边推）；结果到达后即清空。 */
+  liveOutput?: { stdout: string; stderr: string }
+  /** 本步所在那轮推理的 token 用量（后端附带，历史旧记录可能没有）。 */
+  usage?: {
+    promptTokens?: number | null
+    completionTokens?: number | null
+    cachedTokens?: number | null
+  }
+}
+
+/** 模型能力档案：静态能力 + 推荐量化 + 机器适配评分。 */
+export interface ModelProfile {
+  modelId: string
+  /** 同目录存在视觉投影（mmproj）。 */
+  vision: boolean
+  /** 同目录存在 MTP / 草稿权重，加载时启用投机解码。 */
+  mtp: boolean
+  /** 工具调用是否已实测支持；null = 尚未实测。 */
+  tools: boolean | null
+  toolsNote: string
+  /** 按本机可用内存推荐的量化；与当前量化相同或无法推断时为 null。 */
+  recommendedQuant: string | null
+  /** 0-100 适配分，越高越轻松。 */
+  fitScore: number
+  fitLevel: 'easy' | 'comfortable' | 'tight' | 'impossible' | 'unknown' | string
+  fitLabel: string
+  fitDetail: string
 }
 
 /** 运行时中心配置：镜像源、版本固定与更新检查偏好。 */

@@ -8,6 +8,7 @@ import { useUiStore } from '../../stores/ui'
 import {
   ActivityIcon,
   BoxIcon,
+  BranchIcon,
   CheckIcon,
   ChevronDownIcon,
   ChevronRightIcon,
@@ -15,6 +16,8 @@ import {
   FolderIcon,
   GlobeIcon,
   MoreIcon,
+  ChatPlusIcon,
+  PanelLeftIcon,
   PlusIcon,
   SearchIcon,
   SettingsIcon,
@@ -44,7 +47,18 @@ const MULTI_ICON = (
  * 只承载模型库 / 运行时中心 / 诊断中心 / 偏好设置四处导航；多选由对话区上方开关，
  * 状态与批量操作条共享。点击会话始终切回对话视图。
  */
-export function Sidebar({ flyout = false }: { flyout?: boolean }) {
+/** 分组默认展开的会话条数：超出后显示「加载更多」，避免一个文件夹占满整屏。 */
+const GROUP_PREVIEW = 6
+
+export function Sidebar({
+  flyout = false,
+  closing = false,
+  onExitEnd,
+}: {
+  flyout?: boolean
+  closing?: boolean
+  onExitEnd?: () => void
+}) {
   const sessions = useChatStore((s) => s.sessions)
   const folderTags = useChatStore((s) => s.folderTags)
   const currentId = useChatStore((s) => s.currentId)
@@ -57,6 +71,9 @@ export function Sidebar({ flyout = false }: { flyout?: boolean }) {
   const loadSessions = useChatStore((s) => s.loadSessions)
   const tagSessionFolder = useChatStore((s) => s.tagSessionFolder)
   const untagSessionFolder = useChatStore((s) => s.untagSessionFolder)
+  const renameFolder = useChatStore((s) => s.renameFolder)
+  const deleteFolder = useChatStore((s) => s.deleteFolder)
+  const setPendingFolderTag = useChatStore((s) => s.setPendingFolderTag)
 
   const setSidebarHover = useUiStore((s) => s.setSidebarHover)
   const toggleSidebar = useUiStore((s) => s.toggleSidebar)
@@ -76,6 +93,11 @@ export function Sidebar({ flyout = false }: { flyout?: boolean }) {
   const [showAllRecent, setShowAllRecent] = useState(false)
   // 分组默认折叠、按需展开：避免分组内成百上千条会话一次性渲染（P1-14）。
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(() => new Set())
+  /** 文件夹级操作：更多菜单、增删改、以及「加载更多」的展开状态。 */
+  const [groupMenu, setGroupMenu] = useState<string | null>(null)
+  const [renaming, setRenaming] = useState<string | null>(null)
+  const [renameDraft, setRenameDraft] = useState('')
+  const [showAllGroups, setShowAllGroups] = useState<Set<string>>(() => new Set())
   const [asc, setAsc] = useState(false)
   const [renameId, setRenameId] = useState<string | null>(null)
   const [renameText, setRenameText] = useState('')
@@ -120,7 +142,40 @@ export function Sidebar({ flyout = false }: { flyout?: boolean }) {
     return [...sessions].sort((a, b) => (asc ? a.updatedAt - b.updatedAt : b.updatedAt - a.updatedAt))
   }, [sessions, asc])
 
-  const recent = showAllRecent || query ? ordered : ordered.slice(0, RECENT_LIMIT)
+  // 派生分支聚合：把同源会话紧挨父会话排列，便于在多个分支间快速切换。
+  // 仅在非搜索态生效（搜索时应严格按相关度/时间），且保持每个会话只出现一次。
+  const clustered = useMemo(() => {
+    const byParent = new Map<string, typeof ordered>()
+    for (const s of ordered) {
+      if (!s.parentSessionId) continue
+      const bucket = byParent.get(s.parentSessionId) ?? []
+      bucket.push(s)
+      byParent.set(s.parentSessionId, bucket)
+    }
+    const out: typeof ordered = []
+    const emitted = new Set<string>()
+    for (const s of ordered) {
+      if (emitted.has(s.id)) continue
+      out.push(s)
+      emitted.add(s.id)
+      // 该会话作为父时，紧跟它的直接子分支（子分支可以再有自己的子分支，递归展开）。
+      const emitChildren = (parentId: string) => {
+        for (const child of byParent.get(parentId) ?? []) {
+          if (emitted.has(child.id)) continue
+          out.push(child)
+          emitted.add(child.id)
+          emitChildren(child.id)
+        }
+      }
+      emitChildren(s.id)
+    }
+    // 父会话已 deleted 的孤儿分支：byId 里存在但未被父带出，补到末尾。
+    for (const s of ordered) if (!emitted.has(s.id)) out.push(s)
+    return out
+  }, [ordered])
+
+  const displayOrdered = query ? ordered : clustered
+  const recent = showAllRecent || query ? displayOrdered : displayOrdered.slice(0, RECENT_LIMIT)
   const hiddenCount = Math.max(0, ordered.length - recent.length)
 
   const grouped = useMemo(() => {
@@ -169,6 +224,43 @@ export function Sidebar({ flyout = false }: { flyout?: boolean }) {
   // 修复：点击历史会话必须切回对话视图，否则停留在模型/设置/诊断页。
   const pickSession = (id: string) => navigate(() => { setView('chat'); void selectSession(id) })
   const startNew = () => navigate(() => { setView('chat'); void createSession() })
+
+  const toggleGroup = (name: string) => setExpandedGroups((prev) => {
+    const next = new Set(prev)
+    if (next.has(name)) next.delete(name)
+    else next.add(name)
+    return next
+  })
+
+  const humanizeName = (name: string) => {
+    const parts = name.split(/[\\/]/).filter(Boolean)
+    return parts[parts.length - 1] || name
+  }
+
+  /** 在指定文件夹里新建对话：新会话直接归到该分组，并展开分组让用户看到。 */
+  const newChatInGroup = async (name: string) => {
+    setGroupMenu(null)
+    setExpandedGroups((prev) => new Set(prev).add(name))
+    setPendingFolderTag(name)
+    navigate(() => { setView('chat') })
+    const id = await createSession()
+    if (id) tagSessionFolder(id, name)
+  }
+
+  const startRename = (name: string) => {
+    setGroupMenu(null)
+    setRenameDraft(humanizeName(name))
+    setRenaming(name)
+  }
+
+  const commitRename = (from: string) => {
+    if (renaming !== from) return
+    const next = renameDraft.trim()
+    setRenaming(null)
+    if (next && next !== from) renameFolder(from, next)
+  }
+
+  const removeFolder = (name: string) => deleteFolder(name)
 
   const exitSelectMode = () => { setSelectMode(false); setSelected(new Set()) }
 
@@ -232,55 +324,73 @@ export function Sidebar({ flyout = false }: { flyout?: boolean }) {
           {selected.has(session.id) ? <CheckIcon size={11} /> : null}
         </span>
       ) : null}
-      <span className="side-session__title">{session.title}</span>
-      <span className="side-session__time">{timeAgo(session.updatedAt)}</span>
-      {/* 行内图标收进右键菜单了：四个图标（尤其删除）贴在一起太容易误触。
-          这里只留一个中性的「⋯」入口——点开就是同一份菜单，右击会话行也一样。 */}
-      {!selectMode ? (
-        <button
-          type="button"
-          className="side-session__more"
-          aria-label={`${session.title} 的更多操作`}
-          title="更多操作（也可直接右击会话）"
-          onClick={(event) => {
-            event.stopPropagation()
-            menuAnchorRef.current = event.currentTarget
-            setMenu({ session, at: null })
-          }}
-        >
-          <MoreIcon size={13} />
-        </button>
+      {session.parentSessionId ? (
+        <BranchIcon size={12} className="side-session__branch" />
       ) : null}
+      <span className="side-session__title">{session.title}</span>
+      {/* 时间与「⋯」共用右侧同一个位置：悬浮时时间淡出、按钮淡入，
+          两者不重叠，也不会出现压在时间上的深色方块。 */}
+      <span className="side-session__tail">
+        <span className="side-session__time">{timeAgo(session.updatedAt)}</span>
+        {/* 行内图标收进右键菜单了：四个图标（尤其删除）贴在一起太容易误触。
+            这里只留一个中性的「⋯」入口——点开就是同一份菜单，右击会话行也一样。 */}
+        {!selectMode ? (
+          <button
+            type="button"
+            className="side-session__more"
+            aria-label={`${session.title} 的更多操作`}
+            title="更多操作（也可直接右击会话）"
+            onClick={(event) => {
+              event.stopPropagation()
+              menuAnchorRef.current = event.currentTarget
+              setMenu({ session, at: null })
+            }}
+          >
+            <MoreIcon size={13} />
+          </button>
+        ) : null}
+      </span>
     </div>
   )
 
   return (
     <aside
-      className={`sidebar sidebar--flyout-safe${flyout ? ' sidebar--flyout' : ''}`}
+      className={`sidebar sidebar--flyout-safe${flyout ? ' sidebar--flyout' : ''}${
+        closing ? ' sidebar--flyout-closing' : ''
+      }`}
+      onAnimationEnd={(event) => {
+        if (closing && event.animationName.includes('v10-fly-out')) onExitEnd?.()
+      }}
     >
       <div className="sb-chrome" data-tauri-drag-region onMouseDown={startWindowDrag}>
-        <div className="sb-chrome__drag" aria-hidden />
-        {/* flyout 悬浮态不显示工具图标：保持与收起态细条同一位置，
-            只有点击固定展开后工具才出现在侧栏右上角（视觉上向右移动） */}
+        {/* 工具图标贴在红绿灯右侧的第一个位置：与收起窄轨里第一个图标同一角落，
+            展开/收起时按钮不会跳到侧栏另一端。flyout 悬浮态不显示工具图标。 */}
         {!flyout ? (
           <div className="sb-chrome__tools">
             <Tooltip label="收起侧栏">
               <IconButton label="收起侧栏" onClick={toggleSidebar}>
-                <ChevronRightIcon size={20} />
+                <PanelLeftIcon size={19} />
               </IconButton>
             </Tooltip>
             <Tooltip label="搜索会话">
               <IconButton label="搜索" active={searchOpen} onClick={() => { setSearchOpen((v) => !v); window.setTimeout(() => searchRef.current?.focus(), 0) }}>
-                <SearchIcon size={20} />
+                <SearchIcon size={19} />
               </IconButton>
             </Tooltip>
           </div>
         ) : null}
+        <div className="sb-chrome__drag" aria-hidden />
       </div>
 
       <div className="sb-brand">
         <span className="sb-brand__name">ForU <span>1.0.0</span></span>
       </div>
+
+      <button type="button" className="side-new-chat" onClick={startNew}>
+        <span className="side-new-chat__icon"><PlusIcon size={13} /></span>
+        <span>新对话</span>
+        <kbd>⌘N</kbd>
+      </button>
 
       {searchOpen ? (
         <label className="sidebar__search">
@@ -380,26 +490,111 @@ export function Sidebar({ flyout = false }: { flyout?: boolean }) {
             <div className="side-section-title side-section-title--groups">分组</div>
             <div className="side-groups">
               {grouped.map((group) => (
-                <div key={group.name} className="side-group-folder">
-                  <button
-                    type="button"
-                    className="side-group-folder__head"
-                    title={group.name}
-                    aria-expanded={expandedGroups.has(group.name)}
-                    onClick={() => setExpandedGroups((prev) => {
-                      const next = new Set(prev)
-                      if (next.has(group.name)) next.delete(group.name)
-                      else next.add(group.name)
-                      return next
-                    })}
-                  >
-                    <FolderIcon size={14} />
-                    <span className="truncate">{group.name}</span>
-                    <span className="side-group-folder__count">{group.items.length}</span>
-                  </button>
-                  {expandedGroups.has(group.name)
-                    ? group.items.map((session) => renderSession(session, true))
-                    : null}
+                <div
+                  key={group.name}
+                  className={`side-group-folder${groupMenu === group.name ? ' side-group-folder--menu' : ''}`}
+                  onMouseLeave={() => { if (groupMenu === group.name) setGroupMenu(null) }}
+                >
+                  <div className="side-group-folder__head">
+                    {renaming === group.name ? (
+                      <input
+                        className="side-group-folder__rename"
+                        value={renameDraft}
+                        autoFocus
+                        aria-label="重命名分组"
+                        onChange={(event) => setRenameDraft(event.target.value)}
+                        onBlur={() => commitRename(group.name)}
+                        onKeyDown={(event) => {
+                          if (event.key === 'Enter') { event.preventDefault(); commitRename(group.name) }
+                          if (event.key === 'Escape') { event.preventDefault(); setRenaming(null) }
+                        }}
+                      />
+                    ) : (
+                      <button
+                        type="button"
+                        className="side-group-folder__toggle"
+                        title={group.name}
+                        aria-expanded={expandedGroups.has(group.name)}
+                        onClick={() => toggleGroup(group.name)}
+                      >
+                        <FolderIcon size={14} className="side-group-folder__icon" />
+                        <span className="truncate">{group.name}</span>
+                        <span className="side-group-folder__count">{group.items.length}</span>
+                      </button>
+                    )}
+
+                    {/* 文件夹级操作：更多菜单、在此新建对话、折叠 */}
+                    <div className="side-group-folder__actions">
+                      <button
+                        type="button"
+                        className="side-group-folder__act"
+                        aria-label={`${group.name} 的更多操作`}
+                        title="文件夹操作"
+                        onClick={() => setGroupMenu(groupMenu === group.name ? null : group.name)}
+                      >
+                        <MoreIcon size={13} />
+                      </button>
+                      <button
+                        type="button"
+                        className="side-group-folder__act"
+                        aria-label={`在 ${group.name} 中新建对话`}
+                        title="在此文件夹新建对话"
+                        onClick={() => void newChatInGroup(group.name)}
+                      >
+                        <ChatPlusIcon size={13} />
+                      </button>
+                      <button
+                        type="button"
+                        className="side-group-folder__act"
+                        aria-label={expandedGroups.has(group.name) ? '收起分组' : '展开分组'}
+                        onClick={() => toggleGroup(group.name)}
+                      >
+                        <ChevronDownIcon
+                          size={12}
+                          className={`side-group-folder__chevron${expandedGroups.has(group.name) ? '' : ' is-collapsed'}`}
+                          aria-hidden
+                        />
+                      </button>
+                    </div>
+                  </div>
+
+                  {groupMenu === group.name ? (
+                    <div className="side-group-menu" role="menu">
+                      <button type="button" role="menuitem" onClick={() => void newChatInGroup(group.name)}>
+                        在此新建对话
+                      </button>
+                      <button type="button" role="menuitem" onClick={() => startRename(group.name)}>
+                        重命名分组
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="side-group-menu__danger"
+                        onClick={() => {
+                          removeFolder(group.name)
+                          setGroupMenu(null)
+                        }}
+                      >
+                        解散分组
+                      </button>
+                    </div>
+                  ) : null}
+
+                  {/* 子项统一缩进并加一条竖向引导线，一眼看出挂在哪个文件夹下 */}
+                  {expandedGroups.has(group.name) ? (
+                    <div className="side-group-folder__children">
+                      {(showAllGroups.has(group.name) ? group.items : group.items.slice(0, GROUP_PREVIEW)).map((session) => renderSession(session, true))}
+                      {group.items.length > GROUP_PREVIEW && !showAllGroups.has(group.name) ? (
+                        <button
+                          type="button"
+                          className="side-group-folder__more"
+                          onClick={() => setShowAllGroups((prev) => new Set(prev).add(group.name))}
+                        >
+                          加载更多（{group.items.length - GROUP_PREVIEW}）
+                        </button>
+                      ) : null}
+                    </div>
+                  ) : null}
                 </div>
               ))}
             </div>

@@ -7,8 +7,11 @@ import { useUiStore } from '../../stores/ui'
 import { AlertIcon } from '../ui/icons'
 import { ConfirmDialog } from '../ui/Dialog'
 import { Composer } from './Composer'
+import { ApprovalPrompt } from './ApprovalPrompt'
+import { ChatPerfBar } from './ChatPerfBar'
 import { LoadingProgress } from './LoadingProgress'
 import { MessageList } from './MessageList'
+import { MessageSearchPanel } from './MessageSearchPanel'
 
 /** 根据错误消息判断当前错误是否与外部服务未启动有关。 */
 // 端口只能出现在地址/连接语境里：裸 /1234/ 会把 token 数、模型名误判成
@@ -228,6 +231,9 @@ export function ChatView() {
         </div>
       ) : null}
 
+      <ChatPerfBar />
+      <ApprovalPrompt />
+      <MessageSearchPanel />
       <Composer onSend={send} />
 
       <ConfirmDialog

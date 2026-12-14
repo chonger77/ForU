@@ -23,15 +23,16 @@ export function LoadingProgress() {
 
   const [elapsed, setElapsed] = useState(0)
   useEffect(() => {
-    if (state !== 'loading' || !loadingSinceMs) {
-      setElapsed(0)
-      return
-    }
+    if (state !== 'loading' || !loadingSinceMs) return
     const tick = () => setElapsed(Math.max(0, Math.floor((Date.now() - loadingSinceMs) / 1000)))
-    tick()
+    const initTimer = window.setTimeout(tick, 0)
     const timer = window.setInterval(tick, 500)
-    return () => window.clearInterval(timer)
+    return () => {
+      window.clearTimeout(initTimer)
+      window.clearInterval(timer)
+    }
   }, [state, loadingSinceMs])
+  const shownElapsed = state === 'loading' && loadingSinceMs ? elapsed : 0
 
   if (state !== 'loading') return null
 
@@ -68,7 +69,7 @@ export function LoadingProgress() {
       <span className="loading-progress__message">{message || '正在加载模型…'}</span>
 
       <span className="loading-progress__elapsed">
-        {elapsed > 0 ? `${elapsed}s` : ''}
+        {shownElapsed > 0 ? `${shownElapsed}s` : ''}
       </span>
     </div>
   )

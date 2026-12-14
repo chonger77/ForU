@@ -27,6 +27,9 @@ pub fn run(conn: &mut Connection) -> AppResult<()> {
         v7_message_fts,
         v8_model_source,
         v9_library,
+        v10_session_lineage,
+        v11_message_elapsed,
+        v12_agent_checks,
     ];
 
     for (index, migration) in migrations.iter().enumerate().skip(current.max(0) as usize) {
@@ -135,6 +138,14 @@ fn v6_query_indexes(tx: &Transaction) -> AppResult<()> {
     Ok(())
 }
 
+/// v11：记录每条助手回复的整轮耗时（含工具执行），用于回看「这轮做了什么、花了多久」。
+fn v11_message_elapsed(tx: &Transaction) -> AppResult<()> {
+    if !column_exists(tx, "messages", "elapsed_ms")? {
+        tx.execute_batch("ALTER TABLE messages ADD COLUMN elapsed_ms INTEGER;")?;
+    }
+    Ok(())
+}
+
 /// v7：消息正文 trigram FTS5 索引，保留短词 LIKE 回退。
 fn v7_message_fts(tx: &Transaction) -> AppResult<()> {
     tx.execute_batch(
@@ -192,6 +203,43 @@ fn v9_library(tx: &Transaction) -> AppResult<()> {
     Ok(())
 }
 
+/// v10：会话血缘。派生会话记录它的来源会话与分叉点消息，
+/// 用于「派生自…」标识、一键跳回原会话、以及侧栏同源分支聚合。
+/// 旧会话两列为 NULL，前端据此优雅降级（不显示血缘）。
+fn v10_session_lineage(tx: &Transaction) -> AppResult<()> {
+    if !column_exists(tx, "sessions", "parent_session_id")? {
+        tx.execute_batch("ALTER TABLE sessions ADD COLUMN parent_session_id TEXT;")?;
+    }
+    if !column_exists(tx, "sessions", "fork_message_id")? {
+        tx.execute_batch("ALTER TABLE sessions ADD COLUMN fork_message_id TEXT;")?;
+    }
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id);",
+    )?;
+    Ok(())
+}
+
+/// v12：验证状态机。每个（会话, 检查命令）只保留一行当前状态：
+/// 通过 / 失败 + 失败分类 + 已尝试次数，重启后仍能接着修或提示已触顶。
+fn v12_agent_checks(tx: &Transaction) -> AppResult<()> {
+    tx.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS agent_checks (
+          session_id TEXT NOT NULL,
+          command TEXT NOT NULL,
+          kind TEXT NOT NULL DEFAULT 'unknown',
+          status TEXT NOT NULL DEFAULT 'failed',
+          attempts INTEGER NOT NULL DEFAULT 0,
+          exit_code INTEGER,
+          failure_summary TEXT NOT NULL DEFAULT '',
+          updated_at INTEGER NOT NULL,
+          PRIMARY KEY (session_id, command)
+        );
+        "#,
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,6 +288,7 @@ mod tests {
                 images_json: None,
                 attachment_ids_json: None,
                 model: None,
+                elapsed_ms: None,
             },
         )
         .unwrap();
@@ -318,6 +367,7 @@ mod tests {
             images_json: None,
             attachment_ids_json: None,
             model: None,
+            elapsed_ms: None,
         };
         // 插入顺序：A1, B1, A2, B2（B2 的 rowid 最大）。
         store::insert_message(&conn, &mk(&a.id, "a1")).unwrap();

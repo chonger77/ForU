@@ -1,9 +1,13 @@
 import { clsx, type ClassValue } from 'clsx'
-import { twMerge } from 'tailwind-merge'
 import type { DownloadRequest, ModelRecord } from './types'
 
+/**
+ * 拼接 className。项目样式以语义类（btn / popover / msg--…）为主，
+ * 不存在 Tailwind 原子类冲突，因此不需要 tailwind-merge 的运行时配置表；
+ * 直接用 clsx 既覆盖全部调用场景，又省下约 110 KB 源码与运行时开销。
+ */
 export function cn(...inputs: ClassValue[]) {
-  return twMerge(clsx(inputs))
+  return clsx(inputs)
 }
 
 /** 单个用户消息的文本上限。主输入框与消息编辑框必须共用，避免绕过限制。 */
@@ -246,6 +250,7 @@ export function previewText(text: string | null | undefined): string {
 /** 根据首条用户消息生成简洁会话标题（本地规则，无需调用模型）。 */
 export function deriveTitle(text: string): string {
   const clean = text
+    .replace(/\u200B/g, '')
     .replace(/```[\s\S]*?```/g, ' ')
     .replace(/[#*`>[\]()]/g, ' ')
     .replace(/\s+/g, ' ')

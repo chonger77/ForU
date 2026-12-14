@@ -60,6 +60,8 @@ export function ComposerAddMenu({
   const attachments = useChatStore((s) => s.attachments)
   const stagedIds = useChatStore((s) => s.stagedAttachmentIds)
   const toggleStagedAttachment = useChatStore((s) => s.toggleStagedAttachment)
+  const stageAllAttachments = useChatStore((s) => s.stageAllAttachments)
+  const clearStagedAttachments = useChatStore((s) => s.clearStagedAttachments)
   const sessionConfig = useChatStore((s) => s.sessionConfig)
   const updateSessionConfig = useChatStore((s) => s.updateSessionConfig)
 
@@ -192,7 +194,7 @@ export function ComposerAddMenu({
           <>
             <MenuLabel>添加文件</MenuLabel>
             <MenuItem icon={<PaperclipIcon size={14} />} label="本地文件…" hint="随消息发送" onClick={() => { close(); onPickFile() }} />
-            <MenuItem icon={<FolderIcon size={14} />} label="本地文件夹…" hint="批量索引" onClick={() => { close(); onPickFolder() }} />
+            <MenuItem icon={<FolderIcon size={14} />} label="本地文件夹…" hint="设为工作区" onClick={() => { close(); onPickFolder() }} />
             <MenuItem icon={<BookIcon size={14} />} label="资料库…" hint="跨会话复用" onClick={() => setView('library')} />
             <MenuItem icon={<ImageIcon size={14} />} label="图片…" hint="随消息发送" onClick={() => { close(); onPickImages() }} />
             <MenuSeparator />
@@ -206,7 +208,24 @@ export function ComposerAddMenu({
             {attachments.length === 0 ? (
               <div className="popover__empty">本会话还没有索引过的文件。先用「本地文件」添加。</div>
             ) : (
-              attachments.map((item) => {
+              <>
+              <button
+                type="button"
+                className="popover__item"
+                onClick={() => {
+                  // 全部已选则一键清空，否则一次性全选——文件多时免去逐个点击。
+                  if (stagedIds.length === attachments.length) clearStagedAttachments()
+                  else stageAllAttachments()
+                }}
+              >
+                <span className="popover__check">{stagedIds.length === attachments.length ? '✓' : ''}</span>
+                <span className="popover__item-label">
+                  {stagedIds.length === attachments.length ? '取消全选' : '全选文件'}
+                </span>
+                <span className="popover__item-hint">{stagedIds.length}/{attachments.length}</span>
+              </button>
+              <MenuSeparator />
+              {attachments.map((item) => {
                 const checked = stagedIds.includes(item.id)
                 return (
                   <button
@@ -222,7 +241,8 @@ export function ComposerAddMenu({
                     <span className="popover__item-hint">{item.chunkCount} 段</span>
                   </button>
                 )
-              })
+              })}
+              </>
             )}
             <MenuSeparator />
             <MenuItem label="返回" onClick={() => setView('root')} />

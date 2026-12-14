@@ -416,9 +416,158 @@ pub fn results_to_context(results: &[SearchResult]) -> String {
     context
 }
 
+/// 抓取页面时的硬上限：防止一个超长页面把整轮工具结果撑爆。
+const FETCH_MAX_BYTES: u64 = 2 * 1024 * 1024;
+
+/// 只允许公网 http(s) 页面。收紧到这一步是必要的：模型给出的 URL 不可信，
+/// 若不拦截，工具就会变成探测 `127.0.0.1` 本机服务/云元数据的通道。
+fn public_http_url(raw: &str) -> bool {
+    let Some(rest) = raw
+        .strip_prefix("https://")
+        .or_else(|| raw.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    // userinfo（user@host）不能用来绕过主机名检查。
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    let host = if let Some(inner) = host_port.strip_prefix('[') {
+        inner.split(']').next().unwrap_or("").to_ascii_lowercase()
+    } else {
+        host_port.split(':').next().unwrap_or("").to_ascii_lowercase()
+    };
+    if host.is_empty() {
+        return false;
+    }
+    if host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+    {
+        return false;
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        let blocked = match ip {
+            std::net::IpAddr::V4(addr) => {
+                addr.is_loopback()
+                    || addr.is_private()
+                    || addr.is_link_local()
+                    || addr.is_unspecified()
+                    || addr.is_multicast()
+            }
+            std::net::IpAddr::V6(addr) => {
+                let first = addr.segments()[0];
+                addr.is_loopback()
+                    || addr.is_unspecified()
+                    || addr.is_multicast()
+                    // fc00::/7 唯一本地 + fe80::/10 链路本地。
+                    || (first & 0xfe00) == 0xfc00
+                    || (first & 0xffc0) == 0xfe80
+            }
+        };
+        if blocked {
+            return false;
+        }
+    }
+    true
+}
+
+/// 把 HTML 转成模型可读的正文：先还原段落换行，再去脚本/样式/标签，
+/// 最后按字符预算截断。返回（最终 URL, 正文）。
+pub async fn fetch_page(url: &str, max_chars: usize) -> AppResult<(String, String)> {
+    let url = url.trim();
+    if !public_http_url(url) {
+        return Err(AppError::Config(
+            "只支持抓取公网 http/https 页面；内网地址、localhost 与非 http 协议已被拒绝".into(),
+        ));
+    }
+    // 重定向策略是 Client 级别的，这里用独立客户端逐跳复用同一套白名单，
+    // 不去改动主对话共享的 http 客户端（搜索/下载仍走原来的连接池）。
+    let client = Client::builder()
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if public_http_url(attempt.url().as_str()) {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        }))
+        .timeout(std::time::Duration::from_secs(SEARCH_TIMEOUT_SECS + 5))
+        .build()
+        .map_err(|e| AppError::Http(format!("抓取客户端初始化失败: {e}")))?;
+    let mut resp = client
+        .get(url)
+        .header("Accept", "text/html,application/xhtml+xml,text/plain,*/*")
+        .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+        .header("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0 Safari/537.36")
+        .send()
+        .await
+        .map_err(|e| AppError::Http(format!("抓取页面失败: {e}")))?;
+    if !resp.status().is_success() {
+        return Err(AppError::Http(format!(
+            "抓取页面返回 HTTP {}",
+            resp.status()
+        )));
+    }
+    let final_url = resp.url().to_string();
+    let mut body = Vec::new();
+    let mut oversized = false;
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| AppError::Http(format!("读取页面失败: {e}")))?
+    {
+        if body.len() as u64 + chunk.len() as u64 > FETCH_MAX_BYTES {
+            oversized = true;
+            break;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let html = String::from_utf8_lossy(&body);
+    let with_breaks = regex::Regex::new(r"(?i)</(p|div|li|h[1-6]|tr|section|article)>|<br\s*/?>")
+        .map(|re| re.replace_all(&html, "\n").into_owned())
+        .unwrap_or_else(|_| html.to_string());
+    let plain = strip_tags(&with_breaks);
+    let mut lines: Vec<String> = plain
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.len() >= 2)
+        .map(str::to_string)
+        .collect();
+    lines.dedup();
+    let mut text = lines.join("\n");
+    let budget = max_chars.clamp(1000, 40_000);
+    if text.chars().count() > budget {
+        text = text.chars().take(budget).collect();
+        text.push_str("\n…（页面正文已按长度截断）");
+    }
+    if oversized {
+        text.push_str("\n…（页面体积超过 2MB，仅抓取了前部）");
+    }
+    Ok((final_url, text))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fetch_url_rejects_internal_targets() {
+        for url in [
+            "http://localhost:8080/admin",
+            "http://127.0.0.1:3000",
+            "https://192.168.1.1/",
+            "http://10.0.0.1/latest/meta-data",
+            "http://169.254.169.254/",
+            "file:///etc/passwd",
+            "https://user@127.0.0.1/",
+            "https://service.internal/",
+        ] {
+            assert!(!public_http_url(url), "{url} 不应被抓取");
+        }
+        for url in ["https://example.com/docs", "http://www.rust-lang.org/"] {
+            assert!(public_http_url(url), "{url} 应被允许");
+        }
+    }
 
     #[test]
     fn rejects_html_redirect_instead_of_reporting_no_results() {

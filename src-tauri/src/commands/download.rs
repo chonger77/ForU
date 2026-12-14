@@ -30,6 +30,28 @@ pub async fn download_cancel(state: State<'_, AppState>, task_id: String) -> App
     Ok(state.downloads.cancel(&task_id))
 }
 
+/// 下载中心的磁盘概览：让用户在下载前就知道放不放得下。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadDiskSpace {
+    pub models_dir: String,
+    pub models_free_bytes: Option<u64>,
+    pub downloads_dir: String,
+    pub downloads_free_bytes: Option<u64>,
+}
+
+#[tauri::command]
+pub async fn download_disk_space(state: State<'_, AppState>) -> AppResult<DownloadDiskSpace> {
+    let models = state.models_dir();
+    let downloads = state.downloads_dir();
+    Ok(DownloadDiskSpace {
+        models_dir: models.to_string_lossy().to_string(),
+        models_free_bytes: downloader::available_disk_bytes(&models),
+        downloads_dir: downloads.to_string_lossy().to_string(),
+        downloads_free_bytes: downloader::available_disk_bytes(&downloads),
+    })
+}
+
 /// 删除任务留下的未完成文件（`.part` / `.part.segN` / `.segmeta` / `.src`）。
 ///
 /// 任务仍在运行时先取消并等它退出下载池，否则下载循环会在文件删完之后继续把字节

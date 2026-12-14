@@ -302,6 +302,8 @@ interface ModelsState {
   cancelDownload: (taskId: string) => Promise<void>
   pauseDownload: (taskId: string) => Promise<void>
   resumeDownload: (taskId: string) => Promise<void>
+  /** 启动时自动续传上次未完成的下载（设置里可关闭）。 */
+  autoResumeDownloads: () => Promise<void>
   /** 从下载列表移除任务（仅 UI 记录；活动任务会先取消后端下载）。 */
   removeDownload: (taskId: string) => Promise<void>
   scan: () => Promise<void>
@@ -1170,6 +1172,19 @@ export const useModelsStore = create<ModelsState>((set, get) => ({
     } catch (error) {
       rollback()
       useUiStore.getState().toast('error', `继续失败：${errorMessage(error)}`)
+    }
+  },
+
+  autoResumeDownloads: async () => {
+    // 只恢复「上次处于活跃态」的任务：它们被快照降级为 paused + recovered。
+    // 逐个串行发起，避免启动瞬间同时向多个源探测造成网络抖动。
+    const recovered = Object.values(get().downloads).filter(
+      (item) => item.recovered && item.status === 'paused' && item.reqReliable !== false,
+    )
+    for (const item of recovered) {
+      // 用户可能中途手动取消了某个恢复任务，下一轮循环前重新确认状态。
+      if (get().downloads[item.taskId]?.status !== 'paused') continue
+      await get().resumeDownload(item.taskId)
     }
   },
 

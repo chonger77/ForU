@@ -18,6 +18,7 @@ test-reports/
 
 # 本地工具缓存
 .mimocode/
+.trae-html-share-packages/
 
 # 本地 Python 虚拟环境（含下载的推理依赖，非源码）
 .venv/

@@ -54,7 +54,7 @@ vi.mock('./settings', () => ({
   useSettingsStore: { getState: () => settingsState },
 }))
 
-const { useChatStore } = await import('./chat')
+const { useChatStore, extractWorkspaceRefs } = await import('./chat')
 
 const SESSION_ID = 'sess-batch-1'
 
@@ -458,5 +458,17 @@ describe('chat store 状态机与文件夹标签', () => {
 
     await useChatStore.getState().send('看图', {} as AppSettings)
     expect(useChatStore.getState().pendingImages).toHaveLength(0)
+  })
+})
+
+describe('工作区 @ 引用提取', () => {
+  it('中文标点粘连时只取路径本身，保留行号与 git 特殊引用', () => {
+    expect(extractWorkspaceRefs('请看 @src/a.rs，还有 @src/b.rs:1-20 和 @git:diff，以及 @notes.md。'))
+      .toEqual(['src/a.rs', 'src/b.rs:1-20', 'git:diff', 'notes.md'])
+  })
+
+  it('重复引用去重且最多 8 个', () => {
+    const text = Array.from({ length: 10 }, (_, i) => `@f${i}.ts`).join(' ')
+    expect(extractWorkspaceRefs(`${text} @f0.ts`)).toHaveLength(8)
   })
 })

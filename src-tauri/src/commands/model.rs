@@ -57,6 +57,175 @@ pub async fn model_catalog() -> AppResult<Vec<CatalogModel>> {
     Ok(registry::catalog())
 }
 
+/// 模型能力档案：静态能力（视觉 / MTP 加速 / 工具）+ 推荐量化 + 机器适配评分。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelProfile {
+    pub model_id: String,
+    /// 同目录存在 mmproj 视觉投影。
+    pub vision: bool,
+    /// 同目录存在 MTP / 草稿权重，加载时会启用投机解码。
+    pub mtp: bool,
+    /// 工具调用是否已实测支持；None = 尚未实测（只有加载过的模型才有结论）。
+    pub tools: Option<bool>,
+    pub tools_note: String,
+    /// 结合本机可用内存给出的推荐量化；无法推断时为 None。
+    pub recommended_quant: Option<String>,
+    /// 0-100 的适配分：越高越轻松。
+    pub fit_score: u32,
+    /// easy / comfortable / tight / impossible
+    pub fit_level: String,
+    pub fit_label: String,
+    pub fit_detail: String,
+}
+
+/// 各量化档位每 10 亿参数约占用的 GB（含少量元数据开销）。
+fn quant_gb_per_billion(quant: &str) -> f64 {
+    let q = quant.to_ascii_uppercase();
+    if q.contains("Q8") {
+        1.06
+    } else if q.contains("Q6") {
+        0.84
+    } else if q.contains("Q5") {
+        0.75
+    } else if q.contains("Q4") {
+        0.62
+    } else if q.contains("Q3") {
+        0.50
+    } else if q.contains("Q2") {
+        0.40
+    } else if q.contains("F32") {
+        4.0
+    } else {
+        2.0
+    }
+}
+
+/// 在可用内存的 70% 预算内，挑能放下的最高质量量化。
+fn recommend_quant(params_b: f64, usable_gb: f64) -> String {
+    let budget = usable_gb * 0.7;
+    for quant in ["Q8_0", "Q6_K", "Q5_K_M", "Q4_K_M", "Q3_K_M", "Q2_K"] {
+        if params_b * quant_gb_per_billion(quant) <= budget {
+            return quant.to_string();
+        }
+    }
+    "Q2_K".to_string()
+}
+
+/// 判断主模型同目录是否有 MTP / 草稿权重（与加载器的投机解码判定一致）。
+fn has_draft_weight(model: &ModelRecord) -> bool {
+    let Some(path) = model.path.as_deref().filter(|value| !value.is_empty()) else {
+        return false;
+    };
+    let target = Path::new(path);
+    let dir = if target.is_dir() {
+        target.to_path_buf()
+    } else {
+        match target.parent() {
+            Some(parent) => parent.to_path_buf(),
+            None => return false,
+        }
+    };
+    let own = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if name == own || !name.ends_with(".gguf") {
+            continue;
+        }
+        let tokens: Vec<&str> = name
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|token| !token.is_empty())
+            .collect();
+        if tokens.iter().any(|token| *token == "mtp" || *token == "draft") {
+            return true;
+        }
+    }
+    false
+}
+
+/// 生成全部本机模型的能力档案。工具能力只有已加载模型有实测结论，
+/// 其余标注「加载后实测」——不臆测支持与否。
+#[tauri::command]
+pub async fn model_profiles(state: State<'_, AppState>) -> AppResult<Vec<ModelProfile>> {
+    let db = state.db.clone();
+    let models = db::call(&db, move |conn| store::list_models(conn)).await?;
+    let usable_gb = state.hw.usable_memory_bytes as f64 / 1024.0 / 1024.0 / 1024.0;
+    let capabilities = state.engine.capabilities();
+    let active_id = state.engine.status().model_id;
+    let profiles = tokio::task::spawn_blocking(move || {
+        models
+            .into_iter()
+            .map(|model| {
+                let is_active = active_id.as_deref() == Some(model.id.as_str());
+                let tools = if is_active {
+                    Some(capabilities.model_tools || capabilities.tools)
+                } else {
+                    None
+                };
+                let size_gb = model.size_bytes.unwrap_or(0).max(0) as f64 / 1024.0 / 1024.0 / 1024.0;
+                // 运行时开销（KV 缓存 / 计算图 / 临时缓冲）按权重的 18% 估算。
+                let required_gb = if size_gb > 0.0 { size_gb * 1.18 } else { 0.0 };
+                let ratio = if usable_gb > 0.0 { required_gb / usable_gb } else { 0.0 };
+                let (level, label) = if required_gb <= 0.0 {
+                    ("unknown", "未知")
+                } else if ratio <= 0.5 {
+                    ("easy", "轻松运行")
+                } else if ratio <= 0.75 {
+                    ("comfortable", "空间合适")
+                } else if ratio <= 0.95 {
+                    ("tight", "比较吃紧")
+                } else {
+                    ("impossible", "可能放不下")
+                };
+                let fit_score = if required_gb <= 0.0 {
+                    0
+                } else {
+                    (100.0 - ratio * 80.0).clamp(5.0, 98.0).round() as u32
+                };
+                let fit_detail = if required_gb <= 0.0 {
+                    "文件体积未知，无法估算内存占用".to_string()
+                } else {
+                    format!(
+                        "约需 {:.1} GB（含运行时开销），本机可用 {:.1} GB",
+                        required_gb, usable_gb
+                    )
+                };
+                let recommended_quant = model
+                    .params_b
+                    .filter(|value| *value > 0.0)
+                    .map(|params| recommend_quant(params, usable_gb))
+                    .filter(|quant| model.quant.as_deref() != Some(quant.as_str()));
+                ModelProfile {
+                    model_id: model.id.clone(),
+                    vision: model.has_projector,
+                    mtp: has_draft_weight(&model),
+                    tools,
+                    tools_note: if tools.is_some() {
+                        "已实测".to_string()
+                    } else {
+                        "加载后实测".to_string()
+                    },
+                    recommended_quant,
+                    fit_score,
+                    fit_level: level.to_string(),
+                    fit_label: label.to_string(),
+                    fit_detail,
+                }
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .map_err(|e| AppError::Config(format!("生成模型档案失败: {e}")))?;
+    Ok(profiles)
+}
+
 #[tauri::command]
 pub async fn model_recommend(state: State<'_, AppState>) -> AppResult<serde_json::Value> {
     let recommended = registry::recommend(&state.hw);

@@ -6,6 +6,7 @@ pub mod ollama;
 pub mod openai_compat;
 pub mod providers;
 pub mod probe;
+pub mod protocol;
 pub mod reaper;
 pub mod registry;
 pub mod services;

@@ -109,9 +109,16 @@ fn begin_exit_cleanup(app_handle: &tauri::AppHandle, state: &state::AppState) {
     let engine = state.engine.clone();
     let downloads = state.downloads.clone();
     let services = state.services.clone();
+    let api = state.api.clone();
     let db = state.db.clone();
     std::thread::spawn(move || {
+        // 1. 取消在途下载，避免退出后 .part 文件继续写盘。
         downloads.cancel_all();
+        // 2. 关闭本应用对外暴露的 API 服务（axum 监听任务），释放端口。
+        //    必须在 exit 前发信号，否则整个清理线程只有几秒且端口靠进程退出才释放。
+        api.stop_sync();
+        // 3. 模型与服务并行收尾：内置推理引擎（含所有残留子进程）与外部服务
+        //    （含 Ollama 驻留模型卸载、本应用 spawn 的服务进程停止）。
         let (tx, rx) = mpsc::channel();
         let engine_tx = tx.clone();
         std::thread::spawn(move || {
@@ -119,7 +126,7 @@ fn begin_exit_cleanup(app_handle: &tauri::AppHandle, state: &state::AppState) {
             let _ = engine_tx.send(());
         });
         std::thread::spawn(move || {
-            services.stop_all_with_timeout(Duration::from_secs(4));
+            services.stop_all_on_exit(Duration::from_secs(4));
             let _ = tx.send(());
         });
 
@@ -240,6 +247,35 @@ pub fn run() {
             std::thread::spawn(move || engine::reaper::reap_orphans(&pid_file));
 
             let app_state = state::AppState::new(&app.handle(), conn, paths)?;
+
+            // MCP：后台连接用户已配置的服务器并缓存工具清单。失败只影响工具可用性，
+            // 不阻塞应用启动（第三方服务可能尚未运行，用户可在设置页手动重试）。
+            {
+                let data_dir = app_state.paths.data_dir.clone();
+                tauri::async_runtime::spawn(async move {
+                    infra::mcp::set_data_dir(&data_dir);
+                    infra::lsp::set_data_dir(&data_dir);
+                    if let Err(error) = infra::mcp::refresh().await {
+                        log::warn!("MCP 工具刷新失败：{}", error.message());
+                    }
+                });
+            }
+
+            // 下载策略：并发数与限速沿用上次保存的配置（保存时由 settings_set 热更新）。
+            {
+                let db = app_state.db.clone();
+                let downloads = app_state.downloads.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Ok(settings) =
+                        infra::db::call(&db, |conn| Ok(commands::settings::load(conn))).await
+                    {
+                        downloads.set_concurrency(settings.download_concurrency as usize);
+                        infra::downloader::set_rate_limit_bps(
+                            settings.download_rate_limit_kbps as u64 * 1024,
+                        );
+                    }
+                });
+            }
 
             // 空闲自动卸载守护：定期读取设置中的 idleTimeoutMinutes，
             // 若引擎就绪且超过阈值无对话活动，则自动停止引擎释放内存。
@@ -407,10 +443,12 @@ pub fn run() {
             commands::chat::chat_cancel,
             commands::chat::chat_compress,
             commands::chat::chat_summary_get,
+            commands::chat::chat_plan_get,
             commands::chat::session_generate_title,
             commands::session::session_list,
             commands::session::session_create,
             commands::session::session_fork,
+            commands::session::session_copy,
             commands::session::session_detail,
             commands::session::messages_truncate,
             commands::session::messages_restore,
@@ -436,9 +474,53 @@ pub fn run() {
             commands::session::session_export,
             commands::session::session_export_save,
             commands::session::rag_preview,
+            commands::workspace::workspace_scan,
+            commands::workspace::workspace_mentions,
+            commands::workspace::agent_approval_respond,
+            commands::workspace::agent_undo_batch,
+            commands::workspace::workspace_git_check,
+            commands::workspace::workspace_git_diff,
+            commands::workspace::workspace_git_hunks,
+            commands::workspace::workspace_revert_hunk,
+            commands::workspace::workspace_task_run,
+            commands::workspace::workspace_diagnostics,
+            commands::workspace::workspace_diagnostics_command,
+            commands::workspace::workspace_read_file,
+            commands::workspace::workspace_list_files,
+            commands::workspace::workspace_git_stage,
+            commands::workspace::workspace_git_commit,
+            commands::workspace::workspace_create_rules,
+            commands::workspace::workspace_memory_get,
+            commands::workspace::workspace_memory_set,
+            commands::workspace::checkpoint_list,
+            commands::workspace::checkpoint_create,
+            commands::workspace::checkpoint_diff,
+            commands::workspace::checkpoint_restore,
+            commands::workspace::checkpoint_delete,
+            commands::workspace::checkpoint_clear,
+            commands::workspace::agent_check_state,
+            commands::workspace::agent_check_clear,
+            commands::workspace::workspace_write_file,
+            commands::mcp::mcp_list_servers,
+            commands::mcp::mcp_save_servers,
+            commands::mcp::mcp_refresh,
+            commands::mcp::mcp_statuses,
+            commands::mcp::mcp_tools,
+            commands::lsp::lsp_list_servers,
+            commands::lsp::lsp_save_servers,
+            commands::lsp::lsp_refresh,
+            commands::lsp::lsp_statuses,
+            commands::worktree::worktree_list,
+            commands::worktree::worktree_status,
+            commands::worktree::worktree_diff,
+            commands::worktree::worktree_create,
+            commands::worktree::worktree_switch,
+            commands::worktree::worktree_merge,
+            commands::worktree::worktree_remove,
             commands::model::model_list,
             commands::model::model_scan,
             commands::model::model_catalog,
+            commands::model::model_profiles,
             commands::model::model_recommend,
             commands::model::model_import,
             commands::model::model_delete,
@@ -446,6 +528,7 @@ pub fn run() {
             commands::model::model_external,
             commands::download::download_start,
             commands::download::download_cancel,
+            commands::download::download_disk_space,
             commands::download::download_purge,
             commands::download::download_pause,
             commands::download::download_resume,
@@ -458,6 +541,7 @@ pub fn run() {
             commands::download::download_open_task_dir,
             commands::settings::settings_get,
             commands::settings::settings_set,
+            commands::settings::db_vacuum,
             commands::settings::autostart_enabled,
             commands::settings::autostart_set,
             commands::settings::onboarding_state,

@@ -32,9 +32,14 @@ pub async fn session_config_set(
 pub async fn session_list(
     state: State<'_, AppState>,
     query: Option<String>,
+    limit: Option<usize>,
+    offset: Option<usize>,
 ) -> AppResult<Vec<SessionSummary>> {
     let db = state.db.clone();
-    db::call(&db, move |conn| store::list_sessions(conn, query.as_deref())).await
+    db::call(&db, move |conn| {
+        store::list_sessions_page(conn, query.as_deref(), limit.unwrap_or(300), offset.unwrap_or(0))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -50,8 +55,9 @@ pub async fn session_create(
     .await
 }
 
-/// 从已有会话派生新会话：复制历史消息到新会话，原会话保持不变。
-/// `upto_message_id` 可选，表示只复制到该条消息（含）为止，用于"从这里分支继续"。
+/// 从已有会话派生新会话（分支）：复制历史消息到新会话，写入血缘，原会话保持不变。
+/// `upto_message_id` 可选，表示分叉点；助手消息会自动回退到用户提问。
+/// 未传 title 时由 store 按分叉点内容智能命名。
 #[tauri::command]
 pub async fn session_fork(
     state: State<'_, AppState>,
@@ -61,11 +67,26 @@ pub async fn session_fork(
 ) -> AppResult<SessionRecord> {
     let db = state.db.clone();
     db::call(&db, move |conn| {
-        let base = store::get_session(conn, &source_id)?
-            .map(|s| s.title)
-            .unwrap_or_else(|| "对话".into());
-        let new_title = title.unwrap_or_else(|| format!("{base} · 分支"));
-        store::fork_session(conn, &source_id, upto_message_id.as_deref(), &new_title)
+        store::fork_session(
+            conn,
+            &source_id,
+            upto_message_id.as_deref(),
+            title.as_deref().unwrap_or(""),
+        )
+    })
+    .await
+}
+
+/// 顶栏"复制会话"：复制全部消息为独立副本，不写血缘（与派生分支区分）。
+#[tauri::command]
+pub async fn session_copy(
+    state: State<'_, AppState>,
+    source_id: String,
+    title: Option<String>,
+) -> AppResult<SessionRecord> {
+    let db = state.db.clone();
+    db::call(&db, move |conn| {
+        store::copy_session(conn, &source_id, title.as_deref().unwrap_or(""))
     })
     .await
 }

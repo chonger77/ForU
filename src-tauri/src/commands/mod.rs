@@ -7,13 +7,16 @@ pub mod diagnostics;
 pub mod download;
 pub mod hw;
 pub mod library;
+pub mod lsp;
+pub mod mcp;
 pub mod mirrors;
 pub mod model;
 pub mod providers;
 pub mod runtime;
 pub mod session;
 pub mod settings;
-
+pub mod worktree;
+pub mod workspace;
 use tauri::State;
 
 use crate::engine::adapter::Capabilities;

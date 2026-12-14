@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
 use tauri::{AppHandle, Manager};
+use tokio::sync::oneshot;
 
 use crate::constants::{
     APP_DIR_NAME, CACHE_DIR_NAME, DB_FILE_NAME, DIAGNOSTICS_DIR_NAME, DOWNLOAD_SEGMENTS,
@@ -72,6 +73,160 @@ impl RequestTraceLog {
             .lock()
             .map(|q| q.iter().rev().cloned().collect())
             .unwrap_or_default()
+    }
+}
+
+/// 上次诊断的指纹快照：用于「与上次相比新增/已修复」的对比（去重缓存）。
+/// 只存稳定指纹，不存整份报告，内存开销可以忽略。
+#[derive(Debug, Clone, Default)]
+pub struct DiagnosticsSnapshot {
+    pub command: String,
+    pub keys: HashSet<String>,
+}
+
+/// 按会话保存最近一次诊断指纹。
+#[derive(Default)]
+pub struct DiagnosticsCache {
+    inner: Mutex<HashMap<String, DiagnosticsSnapshot>>,
+}
+
+impl DiagnosticsCache {
+    pub fn get(&self, session_id: &str) -> Option<DiagnosticsSnapshot> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|map| map.get(session_id).cloned())
+    }
+
+    pub fn remember(&self, session_id: &str, command: &str, keys: HashSet<String>) {
+        if let Ok(mut map) = self.inner.lock() {
+            map.insert(
+                session_id.to_string(),
+                DiagnosticsSnapshot {
+                    command: command.to_string(),
+                    keys,
+                },
+            );
+        }
+    }
+
+    pub fn clear(&self, session_id: &str) {
+        if let Ok(mut map) = self.inner.lock() {
+            map.remove(session_id);
+        }
+    }
+}
+
+/// 用户对一次工具操作审批的选择。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApprovalDecision {
+    /// 仅本次允许。
+    Allow,
+    /// 本会话内允许这一类操作（write / run）。
+    AllowSession,
+    /// 拒绝本次操作（可附带用户补充说明，回灌给模型调整方案）。
+    Deny(Option<String>),
+}
+
+impl ApprovalDecision {
+    pub fn parse(raw: &str, reason: Option<String>) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "allow" | "once" => Self::Allow,
+            "allow_session" | "allow-session" | "session" | "always" => Self::AllowSession,
+            _ => Self::Deny(
+                reason
+                    .map(|text| text.trim().to_string())
+                    .filter(|text| !text.is_empty()),
+            ),
+        }
+    }
+}
+
+/// 工具操作审批代理。
+///
+/// 后端在写文件/执行命令前登记一个 oneshot 等待器并向前端推送审批请求；
+/// 用户点击后由 `agent_approval_respond` 唤醒等待中的聊天流。
+/// 这样审批不会占用线程，也不会让模型拿到「假装成功」的结果。
+/// 本会话内某类操作的放行额度。用户点一次「本会话允许此类」不是无限放行，
+/// 而是放行有限次数；额度用尽后重新逐次确认，避免一次误点等于永久授权。
+#[derive(Debug, Clone, Copy)]
+struct AllowQuota {
+    remaining: u32,
+}
+
+#[derive(Default)]
+pub struct ApprovalBroker {
+    waiters: Mutex<HashMap<String, oneshot::Sender<ApprovalDecision>>>,
+    /// 本会话内已放行的操作类别与剩余额度：session_id -> {category -> quota}。
+    /// 只存在内存里，重启应用后恢复为逐次确认。
+    allow: Mutex<HashMap<String, HashMap<String, AllowQuota>>>,
+}
+
+/// 一次「本会话允许此类」放行的操作次数上限。
+const SESSION_ALLOW_BUDGET: u32 = 20;
+
+impl ApprovalBroker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register(&self, id: &str) -> AppResult<oneshot::Receiver<ApprovalDecision>> {
+        let (tx, rx) = oneshot::channel();
+        let mut waiters = self
+            .waiters
+            .lock()
+            .map_err(|_| crate::error::AppError::Config("审批状态锁异常".into()))?;
+        waiters.insert(id.to_string(), tx);
+        Ok(rx)
+    }
+
+    /// 回应一次审批；返回 false 表示该请求已超时或已被处理。
+    pub fn respond(&self, id: &str, decision: ApprovalDecision) -> bool {
+        let sender = self
+            .waiters
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(id));
+        match sender {
+            Some(tx) => tx.send(decision).is_ok(),
+            None => false,
+        }
+    }
+
+    /// 等待超时/取消后清理登记，避免后续回应命中过期请求。
+    pub fn forget(&self, id: &str) {
+        if let Ok(mut map) = self.waiters.lock() {
+            map.remove(id);
+        }
+    }
+
+    /// 用户点了「本会话允许此类」：给该类别发放有限额度。重复点击会补充额度，
+    /// 但不是永久授权——额度用尽后必须重新确认。
+    pub fn allow_session(&self, session_id: &str, category: &str) {
+        if let Ok(mut map) = self.allow.lock() {
+            let quotas = map.entry(session_id.to_string()).or_default();
+            quotas
+                .entry(category.to_string())
+                .and_modify(|quota| quota.remaining = SESSION_ALLOW_BUDGET)
+                .or_insert(AllowQuota { remaining: SESSION_ALLOW_BUDGET });
+        }
+    }
+
+    /// 检查该类操作是否仍在放行额度内，并消耗一次额度。
+    /// 用「检查即消耗」而非单纯查询：调用方每次执行前都会询问，额度随实际执行递减。
+    pub fn take_allowed(&self, session_id: &str, category: &str) -> bool {
+        if let Ok(mut map) = self.allow.lock() {
+            if let Some(quota) = map
+                .get_mut(session_id)
+                .and_then(|quotas| quotas.get_mut(category))
+            {
+                if quota.remaining > 0 {
+                    quota.remaining -= 1;
+                    return true;
+                }
+            }
+        }
+        false
     }
 }
 
@@ -395,6 +550,10 @@ pub struct AppState {
     pub api: Arc<crate::api_server::ApiServer>,
     /// 最近 N 轮请求的诊断记录（内存、脱敏）。
     pub traces: Arc<RequestTraceLog>,
+    /// 工具操作审批：写文件/执行命令前等待用户确认。
+    pub approvals: Arc<ApprovalBroker>,
+    /// 最近一次结构化诊断的指纹：用于新增/已修复对比与去重。
+    pub diagnostics: Arc<DiagnosticsCache>,
 }
 
 impl AppState {
@@ -443,6 +602,8 @@ impl AppState {
             services: Arc::new(ServicePool::new()),
             api: Arc::new(crate::api_server::ApiServer::new()),
             traces: Arc::new(RequestTraceLog::default()),
+            approvals: Arc::new(ApprovalBroker::new()),
+            diagnostics: Arc::new(DiagnosticsCache::default()),
         })
     }
 

@@ -2,12 +2,6 @@ import { memo, useEffect, useRef, useState } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import { open } from '@tauri-apps/plugin-dialog'
 import { errorMessage, ipc } from '../../lib/ipc'
-import {
-  displayTps,
-  EMPTY_THROUGHPUT,
-  formatDuration,
-  formatTps,
-} from '../../lib/throughput'
 import type { AttachmentRecord, MessageRecord, ToolCallEntry } from '../../lib/types'
 import { formatBytes, formatTime, MAX_MESSAGE_CHARS, shortModelName } from '../../lib/utils'
 import { fileKind, kindLabel } from '../../lib/fileKind'
@@ -27,7 +21,6 @@ import {
   TrashIcon,
   UserIcon,
   XIcon,
-  ZapIcon,
 } from '../ui/icons'
 import { ImageLightbox, type LightboxImage } from './ImageLightbox'
 import { AttachmentPreview, type PreviewTarget } from './AttachmentPreview'
@@ -35,6 +28,8 @@ import { Markdown } from './Markdown'
 import { THINKING_LABELS } from '../../lib/thinking'
 import { ThinkingBlock } from './ThinkingBlock'
 import { ToolCallCard } from './ToolCallCard'
+import { AGENT_TOOL_NAMES } from '../../lib/agentTools'
+import { AgentActivity } from './AgentActivity'
 
 const NO_TOOL_CALLS: ToolCallEntry[] = []
 /** 消息被删除但父列表 id 尚未刷新的过渡帧使用的稳定占位，避免 undefined 访问。 */
@@ -132,6 +127,7 @@ function parseStoredCalls(json: string | null): ToolCallEntry[] {
         name,
         arguments: args,
         result: item.result,
+        durationMs: typeof item.durationMs === 'number' ? item.durationMs : undefined,
       }
     })
   } catch {
@@ -206,7 +202,6 @@ function escapeHtml(text: string): string {
 
 export const MessageBubble = memo(function MessageBubble({
   messageId,
-  isLastAssistant = false,
   waitingLabel,
   onRegenerate,
   onSkipThinking,
@@ -216,13 +211,12 @@ export const MessageBubble = memo(function MessageBubble({
   onDelete,
 }: {
   messageId: string
-  isLastAssistant?: boolean
   waitingLabel?: string
   onRegenerate?: (messageId: string) => void
   /** 思考中跳过本轮思考，关闭思考后重发。 */
   onSkipThinking?: (messageId: string) => void
   /** 返回是否成功：失败时保留编辑态与用户改动。 */
-  onEdit?: (messageId: string, newContent: string, images?: string[]) => Promise<boolean>
+  onEdit?: (messageId: string, newContent: string, images?: string[], attachmentIds?: string[]) => Promise<boolean>
   onResend?: (messageId: string) => void
   onFork?: (messageId: string) => void
   onDelete?: (messageId: string) => void
@@ -241,34 +235,37 @@ export const MessageBubble = memo(function MessageBubble({
   const streaming = live.streaming
   const thinking = live.thinking
   const liveToolCalls = live.toolCalls
-  const throughput = useChatStore((s) =>
-    streaming || isLastAssistant ? s.throughput : EMPTY_THROUGHPUT,
-  )
   const [copied, setCopied] = useState(false)
   const [editing, setEditing] = useState(false)
   const [editImages, setEditImages] = useState<EditImage[]>([])
+  /** 编辑态里保留的原消息附件（如 md 文件）：可查看、可移除，避免「只看到图片」。 */
+  const [editFiles, setEditFiles] = useState<AttachmentRecord[]>([])
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null)
   const [filePreview, setFilePreview] = useState<PreviewTarget | null>(null)
   const composingRef = useRef(false)
-  const composedAtRef = useRef(0)
+  const justComposedRef = useRef(false)
+  const composeTimerRef = useRef<number | null>(null)
   const toast = useUiStore((s) => s.toast)
   // 提交编辑：只有真正成功才退出编辑态；失败时保留用户改动，避免
   // 「图片超额 / IPC 失败 / 会话已切换」时原文与新内容一起消失。
   const submitEdit = async () => {
     const text = editText.trim()
     const images = editImages.map((item) => item.dataUrl)
+    const fileIds = editFiles.map((item) => item.id)
     const sameText = text === message.content
     const sameImages = images.length === userImages.length
       && images.every((src, index) => src === userImages[index]?.src)
-    if (!text && images.length === 0) {
+    const sameFiles = fileIds.length === userFiles.length
+      && fileIds.every((id, index) => id === userFiles[index]?.id)
+    if (!text && images.length === 0 && fileIds.length === 0) {
       setEditing(false)
       return
     }
-    if (sameText && sameImages) {
+    if (sameText && sameImages && sameFiles) {
       setEditing(false)
       return
     }
-    const ok = await onEdit?.(message.id, text, images)
+    const ok = await onEdit?.(message.id, text, images, fileIds)
     if (ok !== false) setEditing(false)
   }
   // 消息可能已被删除（父列表 id 尚未刷新的一帧）：安全降级为空消息，
@@ -286,16 +283,19 @@ export const MessageBubble = memo(function MessageBubble({
     : streamModelName
       ? shortModelName(streamModelName)
       : null
-  const showRate = !isUser && throughput.elapsedMs > 0 && !!message.content
-
+  // 整轮耗时（含工具执行）：来自后端落库，刷新后依然能看到这轮花了多久。
+  const elapsedText = (() => {
+    const ms = message.elapsedMs
+    if (!ms || ms <= 0 || isUser) return ''
+    if (ms < 1000) return `${Math.max(1, Math.round(ms))}ms`
+    if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`
+    const minutes = Math.floor(ms / 60_000)
+    return `${minutes}m ${Math.round((ms % 60_000) / 1000)}s`
+  })()
   const exactTokens = message.tokenCount != null && message.tokenCount > 0 ? message.tokenCount : null
-  const estimatedTokens = Math.round(throughput.totalTokens)
-  const shownTokens = exactTokens ?? (throughput.exact ? estimatedTokens : null)
-  const tokenLabel = shownTokens === null
-    ? (estimatedTokens > 0 ? `~${estimatedTokens} tokens` : null)
-    : `${shownTokens} tokens`
-  const rateValue = displayTps(throughput, streaming)
   const calls = liveToolCalls.length > 0 ? liveToolCalls : parseStoredCalls(message.toolCallsJson)
+  const agentCalls = calls.filter((call) => AGENT_TOOL_NAMES.has(call.name))
+  const otherCalls = calls.filter((call) => !AGENT_TOOL_NAMES.has(call.name))
   const thinkingText = message.thinking ?? (streaming ? thinking : '')
   // 随消息发送的图片：正文里以卡片形式内联显示，可点击查看大图。
   const userImages = (() => {
@@ -327,7 +327,7 @@ export const MessageBubble = memo(function MessageBubble({
   // 纯图片消息没有正文可读：正文位换成图片卡片，不显示「（图片）」占位。
   const hasBodyText = message.content.trim().length > 0 && message.content !== IMAGE_ONLY_TEXT
 
-  /** 编辑态：进入编辑时把原图搬进可增删的列表。 */
+  /** 编辑态：进入编辑时把原图与原附件搬进可增删的列表。 */
   const startEdit = () => {
     setEditText(message.content === IMAGE_ONLY_TEXT ? '' : message.content)
     setEditImages(userImages.map((item, index) => ({
@@ -335,6 +335,7 @@ export const MessageBubble = memo(function MessageBubble({
       name: item.name,
       dataUrl: item.src,
     })))
+    setEditFiles([...userFiles])
     setEditing(true)
   }
 
@@ -487,6 +488,14 @@ export const MessageBubble = memo(function MessageBubble({
               </span>
             </>
           ) : null}
+          {!isUser && elapsedText ? (
+            <>
+              <span className="msg__meta-sep" aria-hidden>·</span>
+              <span className="msg__elapsed" title="本轮从提问到回答结束的总耗时（含工具执行）">
+                用时 {elapsedText}
+              </span>
+            </>
+          ) : null}
           <span className="msg__time">{formatTime(message.createdAt)}</span>
           {streaming ? <span className="msg__streaming-label">生成中</span> : null}
         </div>
@@ -500,7 +509,13 @@ export const MessageBubble = memo(function MessageBubble({
           />
         ) : null}
 
-        {calls.map((call) => <ToolCallCard key={call.id} call={call} />)}
+        {otherCalls.map((call) => <ToolCallCard key={call.id} call={call} />)}
+        <AgentActivity
+          calls={agentCalls}
+          streaming={streaming}
+          elapsedMs={message.elapsedMs}
+          messageId={message.id}
+        />
 
         {isUser ? (
           <>
@@ -513,10 +528,22 @@ export const MessageBubble = memo(function MessageBubble({
                   rows={Math.min(12, Math.max(2, editText.split('\n').length))}
                   onChange={(e) => setEditText(e.target.value.slice(0, MAX_MESSAGE_CHARS))}
                   onPaste={(e) => void onEditPaste(e)}
-                  onCompositionStart={() => { composingRef.current = true }}
+                  onCompositionStart={() => {
+                    composingRef.current = true
+                    justComposedRef.current = false
+                    if (composeTimerRef.current !== null) {
+                      window.clearTimeout(composeTimerRef.current)
+                      composeTimerRef.current = null
+                    }
+                  }}
                   onCompositionEnd={() => {
                     composingRef.current = false
-                    composedAtRef.current = Date.now()
+                    justComposedRef.current = true
+                    if (composeTimerRef.current !== null) window.clearTimeout(composeTimerRef.current)
+                    composeTimerRef.current = window.setTimeout(() => {
+                      justComposedRef.current = false
+                      composeTimerRef.current = null
+                    }, 80)
                   }}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' && !e.shiftKey) {
@@ -526,7 +553,7 @@ export const MessageBubble = memo(function MessageBubble({
                         e.nativeEvent.isComposing ||
                         e.keyCode === 229 ||
                         composingRef.current ||
-                        Date.now() - composedAtRef.current < 80
+                        justComposedRef.current
                       ) return
                       e.preventDefault()
                       void submitEdit()
@@ -536,7 +563,7 @@ export const MessageBubble = memo(function MessageBubble({
                     }
                   }}
                 />
-                {/* 图片随消息一起编辑：可删、可再加（选文件或直接粘贴）。 */}
+                {/* 图片与文件随消息一起编辑：可删、可再加（选文件或直接粘贴）。 */}
                 <div className="message-edit__images">
                   {editImages.map((img) => (
                     <div key={img.id} className="message-edit__image" title={img.name}>
@@ -550,6 +577,19 @@ export const MessageBubble = memo(function MessageBubble({
                       </button>
                     </div>
                   ))}
+                  {editFiles.map((file) => (
+                    <div key={file.id} className="message-edit__file" title={file.path}>
+                      <FileTextIcon size={13} />
+                      <span className="message-edit__file-name">{file.name}</span>
+                      <button
+                        type="button"
+                        aria-label={`移除附件 ${file.name}`}
+                        onClick={() => setEditFiles((prev) => prev.filter((item) => item.id !== file.id))}
+                      >
+                        <XIcon size={11} />
+                      </button>
+                    </div>
+                  ))}
                   <button type="button" className="message-edit__add" onClick={() => void pickEditImages()}>
                     <PaperclipIcon size={13} />
                     添加图片
@@ -557,7 +597,8 @@ export const MessageBubble = memo(function MessageBubble({
                 </div>
                 <div className="message-edit__actions">
                   <button type="button" className="btn btn--primary btn--sm"
-                    disabled={(!editText.trim() && editImages.length === 0) || (editText.trim() === message.content && editImages.length === userImages.length)}
+                    disabled={(!editText.trim() && editImages.length === 0 && editFiles.length === 0)
+                      || (editText.trim() === message.content && editImages.length === userImages.length && editFiles.length === userFiles.length)}
                     onClick={() => void submitEdit()}>
                     发送修改
                   </button>
@@ -566,36 +607,40 @@ export const MessageBubble = memo(function MessageBubble({
                 </div>
               </div>
             ) : (
-              /* 正文与图片同处一个行内流：文字照常排版，图片作为卡片嵌在文字之间，
-                 点一下即可查看大图（原先是图片单独一排、还带一句「（图片）」占位）。 */
+              /* 附件在上、正文在下：图片与文件是「先给模型看的东西」，
+                 排在文字后面会让每次发送都像文字被图片截断。 */
               <div className="msg__user-body">
+                {userImages.length > 0 || userFiles.length > 0 ? (
+                  <div className="msg__user-attachments">
+                    {userImages.map((img, index) => (
+                      <button
+                        key={`${img.src.slice(-24)}-${index}`}
+                        type="button"
+                        className="msg-image-chip"
+                        title={`查看 ${img.name}`}
+                        onClick={() => setLightboxIndex(index)}
+                      >
+                        <span className="msg-image-chip__thumb">
+                          <img src={img.src} alt="" />
+                        </span>
+                        <span className="msg-image-chip__name">{img.name}</span>
+                      </button>
+                    ))}
+                    {userFiles.map((file) => (
+                      <MessageFileChip
+                        key={file.id}
+                        file={file}
+                        onOpen={() => setFilePreview({
+                          name: file.name,
+                          path: file.path,
+                          mime: file.mime,
+                          sizeBytes: file.sizeBytes,
+                        })}
+                      />
+                    ))}
+                  </div>
+                ) : null}
                 {hasBodyText ? <span className="msg__user-text">{message.content}</span> : null}
-                {userImages.map((img, index) => (
-                  <button
-                    key={`${img.src.slice(-24)}-${index}`}
-                    type="button"
-                    className="msg-image-chip"
-                    title={`查看 ${img.name}`}
-                    onClick={() => setLightboxIndex(index)}
-                  >
-                    <span className="msg-image-chip__thumb">
-                      <img src={img.src} alt="" />
-                    </span>
-                    <span className="msg-image-chip__name">{img.name}</span>
-                  </button>
-                ))}
-                {userFiles.map((file) => (
-                  <MessageFileChip
-                    key={file.id}
-                    file={file}
-                    onOpen={() => setFilePreview({
-                      name: file.name,
-                      path: file.path,
-                      mime: file.mime,
-                      sizeBytes: file.sizeBytes,
-                    })}
-                  />
-                ))}
               </div>
             )}
           </>
@@ -617,32 +662,9 @@ export const MessageBubble = memo(function MessageBubble({
           <div className="muted">（模型未返回内容）</div>
         )}
 
-        {showRate ? (
-          <div className={`rate-bar${streaming ? ' rate-bar--live' : ''}`}>
-            <span className="rate-bar__item rate-bar__item--primary" title="本次输出速率（tokens / 秒）">
-              <ZapIcon size={11} />
-              {formatTps(rateValue)} tok/s
-            </span>
-            {tokenLabel ? (
-              <>
-                <span className="rate-bar__sep" />
-                <span className="rate-bar__item" title="本次输出 token 数">{tokenLabel}</span>
-              </>
-            ) : null}
-            <span className="rate-bar__sep" />
-            <span className="rate-bar__item" title="解码耗时：首字到末字，不含首字延迟">{formatDuration(throughput.elapsedMs)}</span>
-            {streaming && throughput.peak > 0 ? (
-              <>
-                <span className="rate-bar__sep" />
-                <span className="rate-bar__item" title="本次峰值速率">峰值 {formatTps(throughput.peak)}</span>
-              </>
-            ) : null}
-          </div>
-        ) : null}
-
-            {!streaming && message.content ? (
-              <div className="msg__actions">
-                {isUser && !editing ? (
+        {!streaming && message.content ? (
+          <div className="msg__actions">
+            {isUser && !editing ? (
               <button type="button" className="msg__action" title="编辑文字与图片后重新生成"
                 onClick={startEdit}>
                 <PencilIcon size={14} /><span>编辑</span>
@@ -684,7 +706,7 @@ export const MessageBubble = memo(function MessageBubble({
                 <TrashIcon size={14} /><span>删除</span>
               </button>
             ) : null}
-            {!showRate && exactTokens !== null ? (
+            {exactTokens !== null ? (
               <span className="msg__tokens">{exactTokens} tokens</span>
             ) : null}
           </div>
@@ -703,9 +725,9 @@ export const MessageBubble = memo(function MessageBubble({
   )
 }, (prev, next) => (
   prev.messageId === next.messageId &&
-  prev.isLastAssistant === next.isLastAssistant &&
   prev.waitingLabel === next.waitingLabel &&
   prev.onRegenerate === next.onRegenerate &&
+  prev.onSkipThinking === next.onSkipThinking &&
   prev.onEdit === next.onEdit &&
   prev.onResend === next.onResend &&
   prev.onFork === next.onFork &&

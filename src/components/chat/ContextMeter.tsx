@@ -1,78 +1,269 @@
-import { estimatePromptTokens } from '../../lib/contextEstimate'
+import { useRef, useState } from 'react'
+import { estimatePromptBreakdown } from '../../lib/contextEstimate'
 import { useChatStore } from '../../stores/chat'
 import { useModelsStore } from '../../stores/models'
 import { useSettingsStore } from '../../stores/settings'
+import { useUiStore } from '../../stores/ui'
+import { BrainIcon, ChevronRightIcon, InfoIcon, RefreshIcon, SettingsIcon } from '../ui/icons'
+import { Popover } from '../ui/Popover'
 
 /**
- * 上下文占用指示器：收在输入框工具栏左侧的一个紧凑胶囊。
+ * 上下文智能 HUD：工具栏里是一枚紧凑占用胶囊，点开是完整的「记忆面板」。
  *
- * 生成前用「历史 + 草稿 + 附件 + 图片 + 系统提示」粗估，生成后切到引擎返回的
- * 精确 prompt tokens。这样用户按下发送前就能看到窗口压力，而不是事后才发现
- * 历史被静默截断。
+ * 设计要点：
+ * - 真实约束是 token 窗口，不是「消息条数」——所以主视图是窗口占用环。
+ * - 历史不会被丢弃：最近 N 条原文 + 更早消息的压缩摘要（若存在）一起送入模型。
+ * - 发送前分项预估、生成后切到引擎精确值；一键压缩把早期消息换成摘要腾出窗口。
  */
 export function ContextMeter() {
+  const anchorRef = useRef<HTMLButtonElement>(null)
+  const [open, setOpen] = useState(false)
+
   const promptTokens = useChatStore((s) => s.promptTokens)
+  const cachedTokens = useChatStore((s) => s.cachedTokens)
+  const contextTrend = useChatStore((s) => s.contextTrend)
+  const contextUsage = useChatStore((s) => s.contextUsage)
   const messages = useChatStore((s) => s.messages)
   const draft = useChatStore((s) => s.draft)
   const attachments = useChatStore((s) => s.attachments)
   const stagedIds = useChatStore((s) => s.stagedAttachmentIds)
   const pendingImages = useChatStore((s) => s.pendingImages)
   const sessionConfig = useChatStore((s) => s.sessionConfig)
+  const summary = useChatStore((s) => s.summary)
+  const compressing = useChatStore((s) => s.compressing)
+  const streaming = useChatStore((s) => s.streaming)
+  const compressContext = useChatStore((s) => s.compressContext)
   const activeCtx = useModelsStore((s) => s.engine.activeCtx ?? 0)
   // MLX 等运行时的「对话上下文软上限」：发送前估算应以它为窗口。
   const ctxLimit = useModelsStore((s) => s.engine.ctxLimit ?? 0)
   const settings = useSettingsStore((s) => s.settings)
+  const setView = useUiStore((s) => s.setView)
 
   // 窗口取值优先级：软上限 > 后端实际采用值 > 会话覆盖 > 全局设置。
-  // 全都没配时按 8K 兜底，仅用于发送前估算；标题会注明「按默认估算」。
   const configuredCtx = ctxLimit || activeCtx || sessionConfig?.numCtx || settings.numCtx || 0
   const ctxAssumed = configuredCtx <= 0
   const ctx = configuredCtx || 8192
 
   const exact = promptTokens !== null && promptTokens > 0
+  // 提示缓存命中：只有运行时真的回报了才有意义，没回报就老实显示「未提供」，
+  // 不能拿本地估算冒充命中率（不同后端的缓存语义差异很大）。
+  const cacheKnown = exact && cachedTokens !== null && cachedTokens > 0
+  const cachePercent = cacheKnown && promptTokens
+    ? Math.min(100, Math.round((cachedTokens! / promptTokens) * 100))
+    : 0
   const behaviorMode = sessionConfig?.useGlobal === false
     ? (sessionConfig.behaviorMode || settings.behaviorMode)
     : settings.behaviorMode
   const systemPrompt = behaviorMode === 'custom'
     ? (sessionConfig?.useGlobal === false ? sessionConfig.systemPrompt : settings.systemPrompt)
     : ''
-  const estimate = estimatePromptTokens({
+  const breakdown = estimatePromptBreakdown({
     messages,
     draft,
     attachments,
     stagedAttachmentIds: stagedIds,
     pendingImages,
     systemPrompt,
+    summaryText: summary?.summary ?? '',
     contextMessages: settings.contextMessages,
   })
-  const tokens = exact ? (promptTokens ?? 0) : estimate
-  if (tokens <= 0) return null
+  // Agent 模式的固定注入开销：发送前预估看不到它们，不补上就会严重低估——
+  // 工具定义（20+ 个工具的 schema）+ 计划/规则/记忆块 + 工作区文件清单
+  // （按文件数近似，每个文件贡献路径与大小约 12 tokens）。
+  const workspacePath = sessionConfig?.workspacePath ?? ''
+  const agentActive = (sessionConfig?.agentMode ?? false) && !!workspacePath
+  const workspaceSummary = useChatStore((s) => s.workspaceSummary)
+  const agentOverhead = agentActive
+    ? 1800 + 600 + Math.min(2000, (workspaceSummary?.fileCount ?? 0) * 12)
+    : 0
+  breakdown.system += agentOverhead
+  breakdown.total += agentOverhead
+  const tokens = exact ? (promptTokens ?? 0) : breakdown.total
+  if (tokens <= 0 && !summary) return null
 
   const ratio = tokens / ctx
   const percent = Math.min(100, Math.max(0, Math.round(ratio * 100)))
-  const warn = ratio > 0.85
-  const danger = ratio > 0.97
-  const label = exact ? '上下文' : '上下文 · 预估'
+  const status = ratio > 0.97 ? 'danger' : ratio > 0.85 ? 'warn' : 'ok'
+  const statusLabel = status === 'danger' ? '接近上限' : status === 'warn' ? '开始吃紧' : '空间充足'
+  const contextMessages = Math.min(60, Math.max(4, settings.contextMessages))
+
+  // 分项占比按「预估总额」归一；精确值来自引擎时仍展示构成比例供理解。
+  // 有后端上报的真实请求分段时优先用它：它把「工具结果」也算进来了，
+  // 而发送前预估看不到工具返回值，长任务里这块往往才是吃掉窗口的大头。
+  const parts = contextUsage
+    ? contextUsage.segments
+        .filter((segment) => segment.tokens > 0)
+        .map((segment) => ({
+          // 复用既有配色：系统→摘要色、历史→近期消息色、工具→资料色、输入→草稿色。
+          key:
+            segment.label === '工具结果'
+              ? 'files'
+              : segment.label === '系统提示'
+                ? 'summary'
+                : segment.label === '历史对话'
+                  ? 'recent'
+                  : 'draft',
+          label: segment.label,
+          value: segment.tokens,
+        }))
+    : [
+        { key: 'recent', label: '近期消息', value: breakdown.recent + breakdown.historyImages },
+        { key: 'summary', label: '历史摘要', value: breakdown.system },
+        { key: 'draft', label: '草稿与图片', value: breakdown.draft + breakdown.pendingImages },
+        { key: 'files', label: '资料片段', value: breakdown.attachments },
+      ].filter((part) => part.value > 0)
+  const partTotal = parts.reduce((sum, part) => sum + part.value, 0) || 1
+
+  const canCompress = !streaming && !compressing && messages.length >= 8
+  const compressedCount = summary?.compressedCount ?? 0
+
+  const openSettings = () => {
+    setOpen(false)
+    setView('settings')
+  }
+  const runCompress = () => {
+    if (!canCompress) return
+    void compressContext()
+  }
 
   return (
-    <div
-      className={`context-meter${warn ? ' context-meter--warn' : ''}${danger ? ' context-meter--danger' : ''}`}
-      role="meter"
-      aria-valuemin={0}
-      aria-valuemax={ctx}
-      aria-valuenow={tokens}
-      aria-label="上下文占用"
-      title={`${exact ? '本轮实际' : '发送前预估'}约 ${tokens.toLocaleString()} tokens / 窗口 ${ctx.toLocaleString()}${ctxAssumed ? '（未配置，按默认估算）' : ''}（${percent}%）。`
-        + '包含历史消息、草稿、图片、待发送附件与系统提示；生成后按引擎返回的精确值显示。'
-        + (danger ? '\n已接近上限：建议新建会话、减少历史消息或移除大附件。' : '')}
-    >
-      <span
-        className="context-meter__ring"
-        style={{ background: `conic-gradient(currentColor ${percent}%, var(--color-border-subtle) 0)` }}
-        aria-hidden
-      />
-      <span className="context-meter__label">{label}</span>
-      <span className="context-meter__value">{percent === 0 && tokens > 0 ? '<1%' : `${percent}%`}</span>
-    </div>
+    <>
+      <button
+        ref={anchorRef}
+        type="button"
+        className={`context-meter context-meter--${status}${open ? ' context-meter--open' : ''}`}
+        aria-label={`上下文占用 ${percent}%，点击查看记忆详情`}
+        aria-expanded={open}
+        title={`${exact ? '本轮实际' : '发送前预估'}约 ${tokens.toLocaleString()} tokens / 窗口 ${ctx.toLocaleString()}${ctxAssumed ? '（未配置，按默认估算）' : ''}（${percent}%）`}
+        onClick={() => setOpen((v) => !v)}
+      >
+        <span className="context-meter__label">上下文</span>
+        {/* 单层细条进度：不再用圆环嵌在胶囊里（圈套圈），一条线读起来更直接。 */}
+        <span className="context-meter__bar" aria-hidden>
+          <i style={{ width: `${Math.min(100, percent)}%` }} />
+        </span>
+        <span className="context-meter__value">{percent === 0 && tokens > 0 ? '<1%' : `${percent}%`}</span>
+      </button>
+
+      <Popover
+        open={open}
+        onClose={() => setOpen(false)}
+        anchorRef={anchorRef}
+        align="end"
+        width={364}
+        className="popover--context"
+      >
+        <div className="ctxpanel">
+          <div className="ctxpanel__head">
+            <span className="ctxpanel__title"><BrainIcon size={14} />上下文智能</span>
+            <span className={`ctxpanel__state ctxpanel__state--${status}`}>{statusLabel}</span>
+          </div>
+
+          <div className="ctxpanel__gauge">
+            <div className="ctxpanel__gauge-main">
+              <span className="ctxpanel__gauge-value">{exact ? tokens.toLocaleString() : `≈ ${tokens.toLocaleString()}`}</span>
+              <span className="ctxpanel__gauge-unit">/ {ctx.toLocaleString()} tokens</span>
+            </div>
+            <span className="ctxpanel__gauge-note">
+              {exact ? '引擎精确统计' : ctxAssumed ? '发送前预估 · 窗口按默认值' : '发送前预估'}
+            </span>
+          </div>
+
+          <div className="ctxpanel__track" role="meter" aria-valuemin={0} aria-valuemax={ctx} aria-valuenow={tokens} aria-label="上下文窗口占用">
+            <span className={`ctxpanel__track-fill ctxpanel__track-fill--${status}`} style={{ width: `${percent}%` }} />
+          </div>
+
+          <div className="ctxpanel__section-label">
+            窗口构成{contextUsage ? ' · 本轮实际请求' : ' · 发送前预估'}
+          </div>
+          <div className="ctxpanel__parts">
+            {parts.map((part) => (
+              <div className="ctxpanel__part" key={part.key}>
+                <span className="ctxpanel__part-dot" data-part={part.key} aria-hidden />
+                <span className="ctxpanel__part-label">{part.label}</span>
+                <span className="ctxpanel__part-value">≈ {Math.round(part.value).toLocaleString()}</span>
+                <span className="ctxpanel__part-bar" aria-hidden>
+                  <i data-part={part.key} style={{ width: `${Math.max(2, (part.value / partTotal) * 100)}%` }} />
+                </span>
+              </div>
+            ))}
+          </div>
+
+          {contextTrend.length > 1 ? (
+            <>
+              <div className="ctxpanel__section-label">占用趋势（最近 {contextTrend.length} 轮）</div>
+              <div className="ctxpanel__trend" aria-hidden>
+                {contextTrend.map((value, index) => {
+                  const peak = Math.max(...contextTrend, 1)
+                  const height = Math.max(8, Math.round((value / peak) * 100))
+                  const danger = value / ctx > 0.85
+                  return (
+                    <span
+                      className={`ctxpanel__trend-bar${danger ? ' ctxpanel__trend-bar--warn' : ''}`}
+                      key={`trend-${index}-${value}`}
+                      style={{ height: `${height}%` }}
+                      title={`第 ${index + 1} 轮：${value.toLocaleString()} tokens`}
+                    />
+                  )
+                })}
+              </div>
+              <div className="ctxpanel__trend-note">
+                首轮 {contextTrend[0].toLocaleString()} → 最近 {contextTrend[contextTrend.length - 1].toLocaleString()} tokens
+                {contextTrend[contextTrend.length - 1] > contextTrend[0]
+                  ? ` · 增长 ${(contextTrend[contextTrend.length - 1] - contextTrend[0]).toLocaleString()}`
+                  : ' · 已回落'}
+              </div>
+            </>
+          ) : null}
+
+          <div className="ctxpanel__section-label">记忆状态</div>
+          <div className="ctxpanel__memory">
+            <div className="ctxpanel__memory-row">
+              <span>会话消息</span>
+              <strong>{messages.length} 条</strong>
+              <em>全部保留在数据库</em>
+            </div>
+            <div className="ctxpanel__memory-row">
+              <span>本轮携带</span>
+              <strong>最近 {contextMessages} 条</strong>
+              <em>原文输入模型</em>
+            </div>
+            <div className="ctxpanel__memory-row">
+              <span>压缩摘要</span>
+              <strong>{compressedCount > 0 ? `${compressedCount} 条` : '未压缩'}</strong>
+              <em>{compressedCount > 0 ? '更早内容仍参与推理' : '更早内容完整保留'}</em>
+            </div>
+            <div className="ctxpanel__memory-row">
+              <span>提示缓存</span>
+              <strong>{cacheKnown ? `${cachedTokens!.toLocaleString()} tokens` : '未提供'}</strong>
+              <em>{cacheKnown ? `命中 ${cachePercent}% · 这部分无需重新 prefill` : '当前运行时不回报命中数据'}</em>
+            </div>
+          </div>
+
+          <div className="ctxpanel__note">
+            <InfoIcon size={12} />
+            <span>更早的对话不会丢失：压缩后以摘要继续提供给模型；需要更长记忆时可压缩或调高窗口。</span>
+          </div>
+
+          <div className="ctxpanel__actions">
+            <button
+              type="button"
+              className="btn btn--ghost btn--sm"
+              disabled={!canCompress}
+              title={streaming ? '生成结束后可压缩' : messages.length < 8 ? '消息较少，暂不需要压缩' : '把早期消息压缩为摘要，腾出窗口'}
+              onClick={runCompress}
+            >
+              <RefreshIcon size={13} />
+              {compressing ? '压缩中…' : '压缩早期消息'}
+            </button>
+            <button type="button" className="btn btn--ghost btn--sm" onClick={openSettings}>
+              <SettingsIcon size={13} />
+              调整窗口
+              <ChevronRightIcon size={12} />
+            </button>
+          </div>
+        </div>
+      </Popover>
+    </>
   )
 }

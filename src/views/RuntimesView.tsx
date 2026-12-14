@@ -441,10 +441,10 @@ export function RuntimesView() {
                   <p>固定版本可避免上游升级后 CLI 参数变化导致启动失败；需要新特性时在这里改版本号再升级。</p>
                 </div>
               </div>
-              <div className="settings-card">
+              <div className="settings-card settings-card--grid">
                 {pinned('mistralrsVersion', 'mistral.rs 版本', '例如 v0.9.5')}
                 {pinned('mlxVersion', 'mlx-lm 版本', '留空跟随最新版')}
-                {pinned('mlxVlmVersion', 'mlx-vlm 版本', '例如 0.8.4；留空跟随内置下限（需 ≥ 0.8.4 才有 MiniCPM5 等新架构）')}
+                {pinned('mlxVlmVersion', 'mlx-vlm 版本', '留空跟随内置下限（≥ 0.8.4）')}
                 {pinned('onnxVersion', 'onnxruntime-genai 版本', '例如 0.20.0')}
               </div>
             </section>
@@ -455,7 +455,8 @@ export function RuntimesView() {
               </div>
               <div className="settings-card runtime-presets">
                 <Button variant="primary" size="sm" onClick={() => void applyDomesticPreset()}>国内网络优化</Button>
-                <Button variant="ghost" size="sm" onClick={() => void resetNetwork()}>恢复默认（国内外通用）</Button>
+                <Button variant="ghost" size="sm" onClick={() => void resetNetwork()}>恢复默认</Button>
+                <span className="runtime-presets__hint">国内优化会切到 gh-proxy / 清华源 / npmmirror 等镜像；恢复默认改回官方源。</span>
               </div>
             </section>
           </>

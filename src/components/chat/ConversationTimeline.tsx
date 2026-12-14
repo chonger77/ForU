@@ -76,15 +76,20 @@ export function ConversationTimeline() {
         onMouseLeave={() => { setOpen(false); setActiveId(null) }}
       >
         {/* 收起态把手：每条用户消息一条横线，竖排均匀铺开，末条深色代表最新。
-            悬浮展开成列表时由 CSS 淡出。 */}
-        <span className="ctimeline__handle" aria-hidden="true">
+            悬浮展开成列表时由 CSS 淡出；点击也能直接展开（不依赖精细悬浮）。 */}
+        <button
+          type="button"
+          className="ctimeline__handle"
+          aria-label="展开对话记录"
+          onClick={() => setOpen(true)}
+        >
           {turns.slice(-40).map((turn) => (
             <span
               key={turn.id}
               className={`ctimeline__handle-line${turn.id === turns[turns.length - 1]?.id ? ' ctimeline__handle-line--last' : ''}`}
             />
           ))}
-        </span>
+        </button>
         <div className="ctimeline__list" key={currentId ?? 'none'}>
           {turns.map((turn) => (
             <button

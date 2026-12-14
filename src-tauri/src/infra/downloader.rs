@@ -2,8 +2,8 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures_util::stream::FuturesUnordered;
@@ -11,7 +11,7 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 use tokio::io::AsyncWriteExt;
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 use crate::constants::{
     DOWNLOAD_CHUNK_BYTES, DOWNLOAD_CONCURRENCY, DOWNLOAD_LARGE_FILE_BYTES, DOWNLOAD_PROBE_TIMEOUT_SECS,
@@ -27,7 +27,7 @@ use crate::types::ModelRecord;
 /// 查询目标目录所在文件系统的可用字节数。用 statvfs 读取（macOS/Linux），
 /// 失败返回 None（不阻断下载）。Windows 无 statvfs，回退 None 跳过预检。
 #[cfg(unix)]
-fn available_disk_bytes(path: &Path) -> Option<u64> {
+pub(crate) fn available_disk_bytes(path: &Path) -> Option<u64> {
     use std::ffi::CString;
     let probe = if path.exists() { path } else { Path::new("/") };
     let cpath = CString::new(probe.as_os_str().as_encoded_bytes()).ok()?;
@@ -42,7 +42,7 @@ fn available_disk_bytes(path: &Path) -> Option<u64> {
 }
 
 #[cfg(not(unix))]
-fn available_disk_bytes(_path: &Path) -> Option<u64> {
+pub(crate) fn available_disk_bytes(_path: &Path) -> Option<u64> {
     None
 }
 
@@ -236,10 +236,81 @@ fn dedup_key_of(req: &DownloadRequest, file_name: &str) -> String {
     format!("{}|{}|{}", source, file, req.download_only)
 }
 
+/// 全局下载限速闸门：所有任务（含多分段并发）共享同一份带宽预算，
+/// 这样「限速 2 MB/s」不会因为开了 3 个任务变成 6 MB/s。
+pub struct RateGate {
+    /// 每秒允许的字节数；0 = 不限速。
+    bps: AtomicU64,
+    /// (窗口起点, 本窗口已放行字节)。
+    window: Mutex<(Instant, u64)>,
+}
+
+impl RateGate {
+    fn new() -> Self {
+        Self {
+            bps: AtomicU64::new(0),
+            window: Mutex::new((Instant::now(), 0)),
+        }
+    }
+
+    pub fn set_limit_bps(&self, bps: u64) {
+        self.bps.store(bps, Ordering::Relaxed);
+        if let Ok(mut window) = self.window.lock() {
+            *window = (Instant::now(), 0);
+        }
+    }
+
+    /// 记录本次收到的字节数；超出当前秒预算时短暂让步。
+    /// 单次最多睡 0.5s，保证暂停/取消的响应速度不受限速影响。
+    pub async fn consume(&self, bytes: u64) {
+        let limit = self.bps.load(Ordering::Relaxed);
+        if limit == 0 || bytes == 0 {
+            return;
+        }
+        let wait = {
+            let Ok(mut window) = self.window.lock() else {
+                return;
+            };
+            let now = Instant::now();
+            if now.duration_since(window.0) >= Duration::from_secs(1) {
+                window.0 = now;
+                window.1 = 0;
+            }
+            window.1 = window.1.saturating_add(bytes);
+            let expected = window.1 as f64 / limit as f64;
+            let elapsed = window.0.elapsed().as_secs_f64();
+            if expected > elapsed {
+                (expected - elapsed).min(0.5)
+            } else {
+                0.0
+            }
+        };
+        if wait > 0.0 {
+            tokio::time::sleep(Duration::from_secs_f64(wait)).await;
+        }
+    }
+}
+
+static RATE_GATE: OnceLock<RateGate> = OnceLock::new();
+
+/// 进程级限速闸门：下载循环无需层层传参即可共享限速配置。
+pub fn rate_gate() -> &'static RateGate {
+    RATE_GATE.get_or_init(RateGate::new)
+}
+
+/// 设置全局限速（字节/秒）；0 表示不限速。保存设置与启动时各调用一次。
+pub fn set_rate_limit_bps(bps: u64) {
+    rate_gate().set_limit_bps(bps);
+}
+
 /// 下载池：任务暂停/取消、并发闸门、任务名索引。
 pub struct DownloadPool {
     tasks: Mutex<HashMap<String, TaskEntry>>,
     sem: Arc<Semaphore>,
+    /// 当前生效的并发数（与信号量的总许可一致）。
+    concurrency: AtomicUsize,
+    /// 降并发时「预留」的许可：先占住，等下次升并发再归还，避免立即抬升。
+    held: Arc<tokio::sync::Mutex<Vec<OwnedSemaphorePermit>>>,
 }
 
 impl DownloadPool {
@@ -247,6 +318,42 @@ impl DownloadPool {
         Self {
             tasks: Mutex::new(HashMap::new()),
             sem: Arc::new(Semaphore::new(DOWNLOAD_CONCURRENCY)),
+            concurrency: AtomicUsize::new(DOWNLOAD_CONCURRENCY),
+            held: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+        }
+    }
+
+    /// 调整同时进行的下载任务数（1-8）。运行中的任务不受影响，新任务按新额度排队。
+    pub fn set_concurrency(&self, permits: usize) {
+        let permits = permits.clamp(1, 8);
+        let previous = self.concurrency.swap(permits, Ordering::SeqCst);
+        if permits == previous {
+            return;
+        }
+        let sem = self.sem.clone();
+        let held = self.held.clone();
+        if permits > previous {
+            let extra = permits - previous;
+            tokio::spawn(async move {
+                // 优先归还此前为降并发预留的许可，再为主线补发新增部分。
+                let mut guard = held.lock().await;
+                let returnable = guard.len().min(extra);
+                guard.drain(..returnable);
+                drop(guard);
+                if extra > returnable {
+                    sem.add_permits(extra - returnable);
+                }
+            });
+        } else {
+            let surplus = previous - permits;
+            tokio::spawn(async move {
+                // 逐个回收：任务结束时自然会释放，无需打断正在下载的文件。
+                for _ in 0..surplus {
+                    if let Ok(permit) = sem.clone().acquire_owned().await {
+                        held.lock().await.push(permit);
+                    }
+                }
+            });
         }
     }
 
@@ -2130,6 +2237,8 @@ async fn fetch_one_segment(
                     Some(Ok(chunk)) => {
                         buffer.extend_from_slice(&chunk);
                         reported += chunk.len() as u64;
+                        // 全局限速：多分段并发共享同一预算，不按段各跑一份。
+                        rate_gate().consume(chunk.len() as u64).await;
                         if buffer.len() >= DOWNLOAD_CHUNK_BYTES {
                             file.write_all(&buffer).await?;
                             buffer.clear();
@@ -2655,6 +2764,8 @@ async fn fetch_to_part_with_progress(
                     match maybe {
                         Some(Ok(chunk)) => {
                             buffer.extend_from_slice(&chunk);
+                            // 全局限速：与分段路径共用同一份每秒预算。
+                            rate_gate().consume(chunk.len() as u64).await;
                             if buffer.len() >= DOWNLOAD_CHUNK_BYTES {
                                 file.write_all(&buffer).await?;
                                 written += buffer.len() as u64;

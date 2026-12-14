@@ -5,18 +5,68 @@ import { modelSupports } from '../../lib/capabilities'
 import { useChatStore } from '../../stores/chat'
 import { useModelsStore } from '../../stores/models'
 import { useUiStore } from '../../stores/ui'
-import { ConfirmDialog } from '../ui/Dialog'
+import { ConfirmDialog, Dialog } from '../ui/Dialog'
+import { Button } from '../ui/primitives'
 import type { ModelRecord } from '../../lib/types'
 import {
-  BoxIcon,
   CheckIcon,
   ChevronDownIcon,
+  CpuIcon,
   PlayIcon,
   RefreshIcon,
   StopIcon,
 } from '../ui/icons'
 
+/** 加载参数：与模型库页共用同一份「上次使用」记忆，切换入口不会互相覆盖。 */
+const MODEL_CTX_KEY = 'foru.modelCtx.v1'
+
+function readSavedCtx(modelId: string): number | null {
+  try {
+    const raw = localStorage.getItem(MODEL_CTX_KEY)
+    if (!raw) return null
+    const map = JSON.parse(raw) as Record<string, unknown>
+    const value = map[modelId]
+    return typeof value === 'number' && value >= 512 ? value : null
+  } catch {
+    return null
+  }
+}
+
+function writeSavedCtx(modelId: string, ctx: number | null) {
+  try {
+    const raw = localStorage.getItem(MODEL_CTX_KEY)
+    const map = raw ? JSON.parse(raw) as Record<string, number> : {}
+    if (ctx === null) delete map[modelId]
+    else map[modelId] = ctx
+    localStorage.setItem(MODEL_CTX_KEY, JSON.stringify(map))
+  } catch {
+    // 仅记忆偏好，写入失败不影响加载
+  }
+}
+
+const CTX_CHOICES = [
+  { value: 4096, label: '4K', hint: '省内存' },
+  { value: 8192, label: '8K', hint: '推荐' },
+  { value: 16384, label: '16K', hint: '长文' },
+  { value: 32768, label: '32K', hint: '吃内存' },
+] as const
+
+/** 生成风格预设：加载时顺手把采样参数调成对应档位，避免加载完再翻一遍设置。 */
+const STYLE_PRESETS = [
+  { id: 'precise', label: '精确', hint: '低温度，答案更稳', temperature: 0.2, topP: 0.9, topK: 20 },
+  { id: 'balanced', label: '平衡', hint: '默认，通用对话', temperature: 0.7, topP: 0.95, topK: 40 },
+  { id: 'creative', label: '创意', hint: '更发散，适合写作', temperature: 1.0, topP: 0.98, topK: 60 },
+] as const
+
 type ProviderConfig = ReturnType<typeof useModelsStore.getState>['providers'][number]
+
+/** 格式标签的短名：safetensors 太长，在窄弹层里缩写为 SAFE。 */
+const FORMAT_BADGE: Record<string, string> = {
+  mlx: 'MLX',
+  gguf: 'GGUF',
+  safetensors: 'SAFE',
+  onnx: 'ONNX',
+}
 
 type ModelEntry = {
   id: string
@@ -29,10 +79,11 @@ type ModelEntry = {
 type ServiceEntry = { id: string; name: string; config?: ProviderConfig }
 
 /**
- * 模型行：两行式布局。
+ * 模型行：单行布局 —— 格式标签 + 名称 + 大小。
  *
- * 第一行完整显示模型名（允许换行，绝不省略），第二行才是来源 / 量化 / 大小。
- * 这样同一仓库下的多个模型、多个量化都能一眼区分，不会再被截成同一段前缀。
+ * 名称过长时的处理：中间的名称区 `min-width:0` + 省略号，完整名称与来源 repo
+ * 放进 title 供悬停查看；格式标签与体积是 flex:none，永不被挤压。
+ * 这样一行内既保住「MLX / GGUF」这类关键区分信息，也不会让长名字撑破弹层。
  */
 function ModelRow({
   record,
@@ -49,33 +100,23 @@ function ModelRow({
 }) {
   const name = modelDisplayName(record)
   const source = modelSourceName(record)
-  const meta = [
-    // 标题已经就是完整仓库名时不再重复显示来源。
-    source && source !== name ? source : null,
-    record.quant || record.format?.toUpperCase(),
-    record.sizeBytes > 0 ? formatBytes(record.sizeBytes) : null,
-  ].filter((part): part is string => Boolean(part))
+  const formatKey = (record.format || '').toLowerCase()
+  const badge = FORMAT_BADGE[formatKey] ?? (record.format || 'MODEL').toUpperCase().slice(0, 6)
+  const size = record.sizeBytes > 0 ? formatBytes(record.sizeBytes) : null
+  // 名称可能被省略，把完整名称 / 仓库 / 量化都留在 tooltip 里。
+  const fullTitle = [record.name, source && source !== record.name ? source : null,
+    record.quant, size].filter(Boolean).join(' · ')
   return (
     <button
       type="button"
       className={`cmp-model${active && !busy ? ' cmp-model--active' : ''}${busy ? ' cmp-model--busy' : ''}`}
       disabled={disabled || busy}
-      title={disabled ? '正在生成，暂时不能切换模型' : record.name}
+      title={disabled ? '正在生成，暂时不能切换模型' : fullTitle}
       onClick={onPick}
     >
-      <BoxIcon size={13} className="cmp-model__icon" />
-      <span className="cmp-model__text">
-        <span className="cmp-model__name">{name}</span>
-        {busy ? (
-          <span className="cmp-model__meta">加载中…</span>
-        ) : meta.length > 0 ? (
-          <span className="cmp-model__meta">
-            {meta.map((part, index) => (
-              <span key={`${part}-${index}`}>{part}</span>
-            ))}
-          </span>
-        ) : null}
-      </span>
+      <span className={`cmp-model__badge cmp-model__badge--${formatKey}`}>{badge}</span>
+      <span className="cmp-model__name">{busy ? '加载中…' : name}</span>
+      {size ? <span className="cmp-model__size">{size}</span> : null}
       {busy ? <RefreshIcon size={13} className="spin" /> : active ? <CheckIcon size={13} /> : null}
     </button>
   )
@@ -116,6 +157,11 @@ export function ChatModelPicker() {
   const setModelOpen = useUiStore((s) => s.setModelPickerOpen)
 
   const [shutdownOpen, setShutdownOpen] = useState(false)
+  /** 点某个本地模型后的「二级加载面板」：先定上下文窗口，再真正加载。 */
+  const [loadTarget, setLoadTarget] = useState<ModelRecord | null>(null)
+  const [ctxDraft, setCtxDraft] = useState(8192)
+  const [customCtx, setCustomCtx] = useState('')
+  const [stylePreset, setStylePreset] = useState<'precise' | 'balanced' | 'creative'>('balanced')
   const modelPopoverRef = useRef<HTMLSpanElement>(null)
   const modelMenuRef = useRef<HTMLDivElement>(null)
 
@@ -156,14 +202,39 @@ export function ChatModelPicker() {
   const modelsForService = (serviceId: string) =>
     allModels.filter((m) => m.source === serviceId || m.config?.id === serviceId)
 
-  /** 选择本地模型：显式点击一律重新发起切换，避免失败残留的勾选导致「点不动」。 */
+  /** 选择本地模型：先进入二级面板定加载参数（上下文窗口），确认后才切换。 */
   const pickLocalModel = (record: import('../../lib/types').ModelRecord) => {
     if (streaming) {
       toast('info', '正在生成：本轮结束或停止后才能切换模型')
       return
     }
+    const saved = readSavedCtx(record.id)
+    setCtxDraft(saved ?? 8192)
+    setCustomCtx(String(saved ?? 8192))
+    setLoadTarget(record)
     setModelOpen(false)
-    void switchTo(record)
+  }
+
+  /** 二级面板确认：强制重新加载（即使同模型已加载，也要让新的上下文窗口生效）。 */
+  const confirmLoad = () => {
+    if (!loadTarget) return
+    const ctx = Math.max(512, Math.min(1_048_576, Math.floor(ctxDraft) || 8192))
+    writeSavedCtx(loadTarget.id, ctx)
+    // 采样参数属于会话级设置：按所选风格一并写入，减少加载后再调一遍。
+    const preset = STYLE_PRESETS.find((item) => item.id === stylePreset)
+    if (preset && preset.id !== 'balanced') {
+      void useChatStore.getState().updateSessionConfig({
+        temperature: preset.temperature,
+        topP: preset.topP,
+        topK: preset.topK,
+      })
+    }
+    const targetName = modelDisplayName(loadTarget)
+    setLoadTarget(null)
+    // 明确告诉用户「确认 = 正在按新窗口重新加载」：之前 forceReload=false 时
+    // 同模型会被后端短路跳过，窗口改了却不生效，用户完全无从察觉。
+    toast('info', `正在重新加载「${targetName}」（窗口 ${Math.round(ctx / 1024)}K）…`)
+    void switchTo(loadTarget, true, ctx)
   }
 
   /** 启动服务但保持弹窗打开：服务进入运行态后会自动平铺出它的模型。 */
@@ -424,6 +495,99 @@ export function ChatModelPicker() {
           ) : null}
         </span>
       </span>
+
+      <Dialog
+        open={!!loadTarget}
+        onOpenChange={(open) => { if (!open) setLoadTarget(null) }}
+        title="加载模型"
+        description={loadTarget
+          ? `为「${modelDisplayName(loadTarget)}」设置加载参数，确认后开始加载（会先卸载当前模型）。`
+          : undefined}
+        icon={<CpuIcon size={18} />}
+        tone="info"
+        width={480}
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setLoadTarget(null)}>取消</Button>
+            <Button
+              variant="primary"
+              loading={!!loadTarget && busyId === loadTarget.id}
+              onClick={confirmLoad}
+            >
+              加载模型
+            </Button>
+          </>
+        }
+      >
+        <div className="load-params">
+          <div className="load-params__row">
+            <span className="load-params__label">上下文窗口</span>
+            <span className="load-params__value">{Math.round(ctxDraft / 1024)}K tokens</span>
+          </div>
+          <div className="load-params__chips">
+            {CTX_CHOICES.map((choice) => (
+              <button
+                key={choice.value}
+                type="button"
+                className={`load-chip${ctxDraft === choice.value ? ' load-chip--active' : ''}`}
+                onClick={() => { setCtxDraft(choice.value); setCustomCtx(String(choice.value)) }}
+              >
+                <strong>{choice.label}</strong>
+                <small>{choice.hint}</small>
+              </button>
+            ))}
+            <label className={`load-chip load-chip--custom${CTX_CHOICES.some((c) => c.value === ctxDraft) ? '' : ' load-chip--active'}`}>
+              <span>自定义</span>
+              <input
+                type="number"
+                min={512}
+                max={1048576}
+                step={1024}
+                value={customCtx}
+                aria-label="自定义上下文窗口 tokens"
+                className="load-chip__input"
+                onChange={(event) => {
+                  setCustomCtx(event.target.value)
+                  const next = Number(event.target.value)
+                  if (Number.isFinite(next) && next >= 512) setCtxDraft(next)
+                }}
+              />
+            </label>
+          </div>
+          <div className="load-params__row load-params__row--gap">
+            <span className="load-params__label">生成风格</span>
+            <span className="load-params__value">{STYLE_PRESETS.find((item) => item.id === stylePreset)?.label}</span>
+          </div>
+          <div className="load-params__styles">
+            {STYLE_PRESETS.map((preset) => (
+              <button
+                key={preset.id}
+                type="button"
+                className={`load-style${stylePreset === preset.id ? ' load-style--active' : ''}`}
+                onClick={() => setStylePreset(preset.id)}
+              >
+                <strong>{preset.label}</strong>
+                <small>{preset.hint}</small>
+              </button>
+            ))}
+          </div>
+          <span className="load-params__hint">风格只影响采样参数（温度 / Top P / Top K），之后仍可在右侧「行为」面板逐项微调。</span>
+
+          <ul className="load-params__notes">
+            <li><strong>作用</strong>：模型一次能记住的 token 总量，包含系统提示词、历史消息和本次回复。</li>
+            <li><strong>推荐</strong>：8K 起步（约 6000 汉字）；16GB 内存跑 7B/8B 的 4bit 模型建议不超过 16K。</li>
+            <li><strong>代价</strong>：窗口越大 KV 缓存越占内存、加载越慢，推理速度基本不变。</li>
+          </ul>
+          {loadTarget ? (
+            <div className="load-params__facts">
+              {loadTarget.format ? <span>{loadTarget.format.toUpperCase()}</span> : null}
+              {loadTarget.quant ? <span>{loadTarget.quant}</span> : null}
+              {loadTarget.sizeBytes > 0 ? <span>{formatBytes(loadTarget.sizeBytes)}</span> : null}
+              <span className="muted">超过模型自身上限的部分会被自动截断</span>
+            </div>
+          ) : null}
+        </div>
+      </Dialog>
 
       <ConfirmDialog
         open={shutdownOpen}

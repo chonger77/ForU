@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { open } from '@tauri-apps/plugin-dialog'
 import { errorMessage, ipc } from '../lib/ipc'
-import type { CatalogModel, FileRole, FitAssessment, ModelRecord, ProviderConfig, ResolvedModel } from '../lib/types'
+import type { CatalogModel, FileRole, FitAssessment, ModelProfile, ModelRecord, OnlineModel, ProviderConfig, ResolvedModel } from '../lib/types'
 import { basenameOf, canonicalRepoUrl, downloadOriginUrl, etaText, formatBytes, formatCompact, modelOriginUrl, quantLabel, speedText } from '../lib/utils'
 import { useModelsStore } from '../stores/models'
 import { useRuntimeStore } from '../stores/runtime'
@@ -131,6 +131,8 @@ export function ModelsView() {
   const autoExpanded = useRef(false)
   const [providerQuery, setProviderQuery] = useState('')
   const [localModelQuery, setLocalModelQuery] = useState('')
+  /** 本机模型能力档案：视觉 / MTP / 工具实测、推荐量化与适配评分。 */
+  const [profiles, setProfiles] = useState<Record<string, ModelProfile>>({})
   const [importMenuOpen, setImportMenuOpen] = useState(false)
   // 加载本机模型前的上下文设置弹窗。GGUF 设置真实窗口，MLX 设置软上限。
   const [loadTarget, setLoadTarget] = useState<ModelRecord | null>(null)
@@ -254,6 +256,21 @@ export function ModelsView() {
     }
   }, [hasActiveDownload])
 
+  // 本机模型能力档案：切到「本机模型」或模型/激活态变化时刷新。
+  // 档案只是增强信息，失败不打扰用户（下次切页会重试）。
+  useEffect(() => {
+    if (tab !== 'local' || local.length === 0) return
+    const timer = window.setTimeout(() => {
+      void ipc.modelProfiles()
+        .then((list) => {
+          setProfiles(Object.fromEntries(list.map((profile) => [profile.modelId, profile])))
+        })
+        .catch(() => undefined)
+    }, 0)
+    return () => window.clearTimeout(timer)
+  }, [tab, local.length, activeId])
+
+
   const online = useModelsStore((s) => s.online)
   const onlineLoading = useModelsStore((s) => s.onlineLoading)
   const onlineSource = useModelsStore((s) => s.onlineSource)
@@ -262,6 +279,26 @@ export function ModelsView() {
   const searchOnline = useModelsStore((s) => s.searchOnline)
   const setOnlineSource = useModelsStore((s) => s.setOnlineSource)
   const [onlineInput, setOnlineInput] = useState('')
+  // 下载中心探索能力：排序、隐藏已下载、模型详情。
+  const [onlineSort, setOnlineSort] = useState<'relevance' | 'downloads' | 'likes' | 'updated'>('relevance')
+  const [hideDownloadedOnline, setHideDownloadedOnline] = useState(false)
+  const [onlineDetail, setOnlineDetail] = useState<OnlineModel | null>(null)
+  const [diskSpace, setDiskSpace] = useState<{
+    modelsDir: string
+    modelsFreeBytes: number | null
+    downloadsDir: string
+    downloadsFreeBytes: number | null
+  } | null>(null)
+
+  // 进入下载页时读取磁盘空间：下载前就能判断放不放得下。
+  useEffect(() => {
+    if (tab !== 'download') return
+    let alive = true
+    void ipc.downloadDiskSpace()
+      .then((value) => { if (alive) setDiskSpace(value) })
+      .catch(() => { if (alive) setDiskSpace(null) })
+    return () => { alive = false }
+  }, [tab])
 
   // 粘贴模型链接 → 解析 → 选择变体下载。已知平台（HF/hf-mirror/ModelScope）走目录 API，
   // 其它平台粘贴文件直链（.gguf/.safetensors 等）也能解析下载。
@@ -701,6 +738,32 @@ export function ModelsView() {
       item.fileName === name && !['done', 'error', 'cancelled'].includes(item.status)
     ))
   }
+  // ---- 下载中心聚合信息 ----
+  const runningDownloads = downloadList.filter((item) => item.status === 'downloading' || item.status === 'starting')
+  const pausedDownloads = downloadList.filter((item) => item.status === 'paused')
+  const aggregateSpeed = runningDownloads.reduce((sum, item) => sum + (item.speedBps || 0), 0)
+  const remainingBytes = runningDownloads.reduce(
+    (sum, item) => sum + Math.max(0, (item.total ?? item.received) - item.received),
+    0,
+  )
+  const remainingSecs = aggregateSpeed > 0 ? remainingBytes / aggregateSpeed : null
+
+  // ---- 在线搜索结果：排序 + 隐藏已下载 ----
+  const visibleOnline = online
+    .filter((model) => !hideDownloadedOnline || !downloaded(model.file))
+    .slice()
+    .sort((a, b) => {
+      switch (onlineSort) {
+        case 'downloads':
+          return (b.downloads ?? -1) - (a.downloads ?? -1)
+        case 'likes':
+          return (b.likes ?? -1) - (a.likes ?? -1)
+        case 'updated':
+          return (Date.parse(b.updatedAt ?? '') || 0) - (Date.parse(a.updatedAt ?? '') || 0)
+        default:
+          return 0
+      }
+    })
   const retryDownload = (item: DownloadItem) => {
     // 轮询重建的任务拿不到原始请求（req 里 url 只是文件名），重试必然失败。
     if (item.reqReliable === false && !item.recovered) {
@@ -903,6 +966,41 @@ export function ModelsView() {
                 </Button>
               ) : null}
             </div>
+            <div className="download-overview">
+              <div className="download-overview__main">
+                <div className="download-overview__title">
+                  <strong>{runningDownloads.length}</strong> 个进行中
+                  {pausedDownloads.length > 0 ? <span> · {pausedDownloads.length} 个已暂停</span> : null}
+                </div>
+                <div className="download-overview__meta">
+                  {aggregateSpeed > 0 ? <span>总速度 {speedText(aggregateSpeed)}</span> : <span>等待任务开始…</span>}
+                  {remainingBytes > 0 ? <span>剩余 {formatBytes(remainingBytes)} · {etaText(remainingSecs)}</span> : null}
+                  {diskSpace?.modelsFreeBytes != null ? (
+                    <span title={diskSpace.modelsDir}>可用空间 {formatBytes(diskSpace.modelsFreeBytes)}</span>
+                  ) : null}
+                </div>
+              </div>
+              <div className="download-overview__actions">
+                {runningDownloads.length > 0 ? (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => runningDownloads.forEach((item) => void pauseDownload(item.taskId))}
+                  >
+                    <PauseIcon size={12} />全部暂停
+                  </Button>
+                ) : null}
+                {pausedDownloads.length > 0 ? (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => pausedDownloads.forEach((item) => void resumeDownload(item.taskId))}
+                  >
+                    <PlayIcon size={12} />全部继续
+                  </Button>
+                ) : null}
+              </div>
+            </div>
             <div className="choice-list">
               {downloadList.map((item) => {
                 const running = item.status === 'downloading' || item.status === 'starting' || item.status === 'verifying'
@@ -1097,6 +1195,42 @@ export function ModelsView() {
                       {model.quant ? <Badge>{model.quant}</Badge> : null}
                       {model.paramsB ? <Badge>{model.paramsB}B</Badge> : null}
                       {model.hasProjector ? <Badge tone="accent">含视觉投影</Badge> : null}
+                      {(() => {
+                        const profile = profiles[model.id]
+                        if (!profile) return null
+                        return (
+                          <>
+                            {profile.mtp ? (
+                              <Badge tone="accent" title="同目录含 MTP / 草稿权重，加载时自动启用投机解码">
+                                MTP 加速
+                              </Badge>
+                            ) : null}
+                            {profile.vision && !model.hasProjector ? (
+                              <Badge tone="accent" title="已检测到视觉投影，可识别图片">视觉</Badge>
+                            ) : null}
+                            {profile.tools === true ? (
+                              <Badge tone="success" title="最近一次加载实测支持工具调用">工具调用</Badge>
+                            ) : profile.tools === false ? (
+                              <Badge tone="warning" title="最近一次实测不支持工具调用">无工具调用</Badge>
+                            ) : (
+                              <Badge tone="neutral" title="工具能力需要加载一次后实测，静态文件无法判断">工具未实测</Badge>
+                            )}
+                            {profile.fitScore > 0 ? (
+                              <Badge tone={fitTone[profile.fitLevel] ?? 'neutral'} title={profile.fitDetail}>
+                                适配 {profile.fitScore} · {profile.fitLabel}
+                              </Badge>
+                            ) : null}
+                            {profile.recommendedQuant ? (
+                              <Badge
+                                tone="warning"
+                                title={`按本机可用内存 ${usableGb.toFixed(1)}GB 更合适的量化：${profile.recommendedQuant}`}
+                              >
+                                建议 {profile.recommendedQuant}
+                              </Badge>
+                            ) : null}
+                          </>
+                        )
+                      })()}
                       {model.id === activeId && activeCtx ? (
                         <Badge tone="accent">上下文 {formatCtxLabel(activeCtx)}</Badge>
                       ) : null}
@@ -1175,51 +1309,103 @@ export function ModelsView() {
                     onKeyDown={(event) => { if (event.key === 'Enter') void searchOnline(onlineInput) }}
                   />
                 </label>
+                <div className="source-switch" role="group" aria-label="搜索来源">
+                  {([
+                    { id: 'both', label: '全部' },
+                    { id: 'hf', label: 'Hugging Face' },
+                    { id: 'modelscope', label: 'ModelScope' },
+                  ] as const).map((s) => (
+                    <button
+                      key={s.id}
+                      type="button"
+                      className={`source-switch__item${onlineSource === s.id ? ' source-switch__item--active' : ''}`}
+                      aria-pressed={onlineSource === s.id}
+                      onClick={() => {
+                        setOnlineSource(s.id)
+                        if (onlineQuery) void searchOnline(onlineQuery, s.id)
+                      }}
+                    >{s.label}</button>
+                  ))}
+                </div>
                 <Button variant="primary" loading={onlineLoading} onClick={() => void searchOnline(onlineInput)}>
                   <SearchIcon size={14} />搜索
                 </Button>
               </div>
-              <div className="online-search__filters">
-                <span className="muted">来源：</span>
-                {([
-                  { id: 'both', label: '全部' },
-                  { id: 'hf', label: 'Hugging Face' },
-                  { id: 'modelscope', label: 'ModelScope' },
-                ] as const).map((s) => (
-                  <button key={s.id} type="button" className={`tab${onlineSource === s.id ? ' tab--active' : ''}`} onClick={() => {
-                    setOnlineSource(s.id)
-                    if (onlineQuery) void searchOnline(onlineQuery, s.id)
-                  }}>{s.label}</button>
-                ))}
-              </div>
             </div>
 
-            <div className="link-resolve" ref={linkCardRef}>
-              <div className="link-resolve__title">已有模型链接？直接粘贴</div>
-              <div className="link-resolve__modes" role="group" aria-label="下载用途">
-                <button
-                  type="button"
-                  className={`link-resolve__mode${linkMode === 'library' ? ' link-resolve__mode--active' : ''}`}
-                  aria-pressed={linkMode === 'library'}
-                  onClick={() => setLinkMode('library')}
-                  title="下载后加入本地模型库，可在本软件直接运行"
-                >
-                  下载并加入模型库
-                </button>
-                <button
-                  type="button"
-                  className={`link-resolve__mode${linkMode === 'files' ? ' link-resolve__mode--active' : ''}`}
-                  aria-pressed={linkMode === 'files'}
-                  onClick={() => setLinkMode('files')}
-                  title="只把文件下载到本地，不加入模型库、不在本软件运行"
-                >
-                  仅下载文件
-                </button>
-                <span className="link-resolve__mode-hint">
-                  {linkMode === 'files' ? '文件保存在 ~/.foru/downloads，不会出现在模型列表' : '支持 GGUF / MLX / Safetensors / ONNX 等可运行格式'}
-                </span>
+            {online.length === 0 && !onlineLoading ? (
+              <div className="online-suggestions">
+                <span>试试：</span>
+                {['Qwen3-Coder', 'GLM-4.6', 'DeepSeek-R1', 'Gemma 3', 'Llama 3.3', 'MiniMax-M2'].map((keyword) => (
+                  <button
+                    type="button"
+                    className="online-suggestion"
+                    key={keyword}
+                    onClick={() => {
+                      setOnlineInput(keyword)
+                      void searchOnline(keyword)
+                    }}
+                  >
+                    {keyword}
+                  </button>
+                ))}
               </div>
-              <div className="online-search__bar">
+            ) : null}
+
+            {online.length > 0 ? (
+              <div className="online-toolbar">
+                <span className="online-toolbar__count">
+                  {visibleOnline.length} 个结果{hideDownloadedOnline ? `（已隐藏 ${online.length - visibleOnline.length} 个已下载）` : ''}
+                </span>
+                <label className="online-toolbar__field">
+                  排序
+                  <select
+                    aria-label="搜索结果排序"
+                    value={onlineSort}
+                    onChange={(event) => setOnlineSort(event.target.value as typeof onlineSort)}
+                  >
+                    <option value="relevance">相关性</option>
+                    <option value="downloads">下载量</option>
+                    <option value="likes">点赞数</option>
+                    <option value="updated">最近更新</option>
+                  </select>
+                </label>
+                <label className="online-toolbar__toggle">
+                  <input
+                    type="checkbox"
+                    checked={hideDownloadedOnline}
+                    onChange={(event) => setHideDownloadedOnline(event.target.checked)}
+                  />
+                  隐藏已下载
+                </label>
+              </div>
+            ) : null}
+
+            <div className="link-resolve" ref={linkCardRef}>
+              <div className="link-resolve__top">
+                <div className="link-resolve__title">已有模型链接？直接粘贴</div>
+                <div className="link-resolve__modes" role="group" aria-label="下载用途">
+                  <button
+                    type="button"
+                    className={`link-resolve__mode${linkMode === 'library' ? ' link-resolve__mode--active' : ''}`}
+                    aria-pressed={linkMode === 'library'}
+                    onClick={() => setLinkMode('library')}
+                    title="下载后加入本地模型库，可在本软件直接运行"
+                  >
+                    下载并加入模型库
+                  </button>
+                  <button
+                    type="button"
+                    className={`link-resolve__mode${linkMode === 'files' ? ' link-resolve__mode--active' : ''}`}
+                    aria-pressed={linkMode === 'files'}
+                    onClick={() => setLinkMode('files')}
+                    title="只把文件下载到本地，不加入模型库、不在本软件运行"
+                  >
+                    仅下载文件
+                  </button>
+                </div>
+              </div>
+              <div className="link-resolve__bar">
                 <label className="search-field">
                   <BoxIcon size={13} />
                   <input
@@ -1234,6 +1420,9 @@ export function ModelsView() {
                 <Button variant="primary" loading={resolving} onClick={() => void resolveLink()}>
                   {resolving ? '解析中…' : '解析'}
                 </Button>
+              </div>
+              <div className="link-resolve__mode-hint">
+                {linkMode === 'files' ? '文件保存在 ~/.foru/downloads，不会出现在模型列表' : '支持 GGUF / MLX / Safetensors / ONNX 等可运行格式'}
               </div>
 
               {resolving ? (
@@ -1493,15 +1682,17 @@ export function ModelsView() {
                 <span>{onlineError}</span>
                 {onlineQuery ? <Button size="sm" variant="ghost" onClick={() => void searchOnline(onlineQuery)}><RefreshIcon size={13} />重试</Button> : null}
               </div>
-            ) : online.length === 0 ? (
+            ) : visibleOnline.length === 0 ? (
               <EmptyState
                 icon={<SearchIcon size={18} />}
-                title={onlineLoading ? '正在搜索…' : onlineQuery ? '没有找到匹配的模型' : '在线搜索 GGUF 模型'}
-                description="从 Hugging Face 与 ModelScope 公开目录实时搜索，可一键下载到本地。不需要账号，网络不通时自动尝试镜像。"
+                title={onlineLoading ? '正在搜索…' : onlineQuery ? '没有匹配的模型' : '在线搜索 GGUF 模型'}
+                description={hideDownloadedOnline && online.length > 0
+                  ? '当前结果都已经下载到本地，取消「隐藏已下载」可以继续查看。'
+                  : '从 Hugging Face 与 ModelScope 公开目录实时搜索，可一键下载到本地。不需要账号，网络不通时自动尝试镜像。'}
               />
             ) : (
               <div className="model-grid">
-                {online.map((model) => (
+                {visibleOnline.map((model) => (
                   <div key={model.id} className="catalog-card">
                     <div className="catalog-card__head">
                       <div className="catalog-card__name truncate" title={model.repo}>{model.name}</div>
@@ -1512,16 +1703,25 @@ export function ModelsView() {
                       {model.paramsB ? <Badge>{model.paramsB}B</Badge> : null}
                       {model.likes !== null ? <Badge>♥ {model.likes}</Badge> : null}
                       {model.downloads !== null ? <Badge>↓ {formatCompact(model.downloads)}</Badge> : null}
+                      {model.updatedAt ? <span className="catalog-card__updated">更新于 {model.updatedAt.slice(0, 10)}</span> : null}
                     </div>
+                    {model.tags.length > 0 ? (
+                      <div className="catalog-card__tags">
+                        {model.tags.slice(0, 3).map((tag) => <span key={tag}>{tag}</span>)}
+                      </div>
+                    ) : null}
                     <div className="catalog-card__foot">
                       <span className="muted mono truncate">{model.file ?? 'GGUF'}</span>
-                      {downloaded(model.file) ? (
-                        <Badge tone="success"><CheckIcon size={11} />已下载</Badge>
-                      ) : activeDownloadFor(model.file) ? (
-                        <Badge tone="accent">{activeDownloadFor(model.file)?.status === 'paused' ? '已暂停' : activeDownloadFor(model.file)?.status === 'verifying' ? '校验中' : activeDownloadFor(model.file)?.status === 'starting' ? '排队中' : '下载中'}</Badge>
-                      ) : (
-                        <Button size="sm" variant="primary" onClick={() => void downloadOnline(model)}><DownloadIcon size={12} />下载</Button>
-                      )}
+                      <div className="catalog-card__actions">
+                        <Button size="sm" variant="ghost" onClick={() => setOnlineDetail(model)}>详情</Button>
+                        {downloaded(model.file) ? (
+                          <Badge tone="success"><CheckIcon size={11} />已下载</Badge>
+                        ) : activeDownloadFor(model.file) ? (
+                          <Badge tone="accent">{activeDownloadFor(model.file)?.status === 'paused' ? '已暂停' : activeDownloadFor(model.file)?.status === 'verifying' ? '校验中' : activeDownloadFor(model.file)?.status === 'starting' ? '排队中' : '下载中'}</Badge>
+                        ) : (
+                          <Button size="sm" variant="primary" onClick={() => void downloadOnline(model)}><DownloadIcon size={12} />下载</Button>
+                        )}
+                      </div>
                     </div>
                   </div>
                 ))}
@@ -1627,6 +1827,70 @@ export function ModelsView() {
             ? '仅对 GGUF 模型（内置 llama.cpp）生效。窗口越大 KV 缓存越占内存，放不下时加载会失败，可调小后重试；修改窗口需要重新加载模型。'
             : 'MLX 等运行时没有上下文参数，此项是应用侧软上限：按估算 tokens 裁剪历史并收紧输出预算，不改变模型自身窗口；估算有少量误差。'}
         </p>
+      </Dialog>
+
+      <Dialog
+        open={onlineDetail !== null}
+        onOpenChange={(open) => { if (!open) setOnlineDetail(null) }}
+        title={onlineDetail?.name ?? ''}
+        description={onlineDetail?.repo ?? ''}
+        width={520}
+        footer={
+          <>
+            <Button
+              variant="ghost"
+              onClick={() => {
+                if (onlineDetail) {
+                  void ipc.openExternal(
+                    onlineDetail.source === 'hf'
+                      ? `https://huggingface.co/${onlineDetail.repo}`
+                      : `https://modelscope.cn/models/${onlineDetail.repo}`,
+                  ).catch((error) => toast('error', `打开页面失败：${errorMessage(error)}`))
+                }
+              }}
+            >
+              在浏览器打开
+            </Button>
+            <Button variant="ghost" onClick={() => setOnlineDetail(null)}>关闭</Button>
+            {onlineDetail && downloaded(onlineDetail.file) ? (
+              <Button variant="subtle" disabled><CheckIcon size={13} />已下载</Button>
+            ) : (
+              <Button
+                variant="primary"
+                onClick={() => {
+                  if (onlineDetail) {
+                    void downloadOnline(onlineDetail)
+                    setOnlineDetail(null)
+                  }
+                }}
+              >
+                <DownloadIcon size={13} />下载
+              </Button>
+            )}
+          </>
+        }
+      >
+        {onlineDetail ? (
+          <div className="online-detail">
+            <div className="online-detail__row"><span>来源</span><strong>{onlineDetail.source === 'hf' ? 'Hugging Face' : 'ModelScope'}</strong></div>
+            <div className="online-detail__row"><span>参数量</span><strong>{onlineDetail.paramsB ? `${onlineDetail.paramsB}B` : '未知'}</strong></div>
+            <div className="online-detail__row"><span>下载量</span><strong>{onlineDetail.downloads !== null ? formatCompact(onlineDetail.downloads) : '未知'}</strong></div>
+            <div className="online-detail__row"><span>点赞数</span><strong>{onlineDetail.likes !== null ? onlineDetail.likes.toLocaleString() : '未知'}</strong></div>
+            <div className="online-detail__row"><span>最近更新</span><strong>{onlineDetail.updatedAt ? onlineDetail.updatedAt.slice(0, 10) : '未知'}</strong></div>
+            <div className="online-detail__row"><span>默认文件</span><strong className="mono">{onlineDetail.file ?? '需进入仓库选择'}</strong></div>
+            {onlineDetail.tags.length > 0 ? (
+              <div className="online-detail__row online-detail__row--tags">
+                <span>标签</span>
+                <div className="online-detail__tags">
+                  {onlineDetail.tags.map((tag) => <span key={tag}>{tag}</span>)}
+                </div>
+              </div>
+            ) : null}
+            <p className="provider-form__note">
+              下载前会自动检查磁盘空间，并支持断点续传、镜像回退与 sha256 校验；完成后可直接在「本地文件」里加载运行。
+            </p>
+          </div>
+        ) : null}
       </Dialog>
 
       <ProviderEditor

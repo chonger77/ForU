@@ -434,8 +434,7 @@ export function MirrorsView() {
     <div className="mx-view" data-view="mirrors">
       <header className="mx-hero">
         <div className="mx-hero__copy">
-          <span className="mx-eyebrow"><GlobeIcon size={12} /> 网络与换源</span>
-          <h1>网络慢，先把源换对</h1>
+          <h1>网络与换源</h1>
           <p>GitHub 加速、Homebrew 与开发工具镜像统一管理。所有改动只写入 ForU 托管区块，自动备份，随时可回滚。</p>
           <div className="mx-hero__action">
             <Button variant="primary" loading={busy === 'full'} disabled={blocked} onClick={() => void applyWith(recommendedConfig(config), '一键全量配置')}>

@@ -143,6 +143,7 @@ mod tests {
                     images_json: None,
                     attachment_ids_json: None,
                     model: None,
+                    elapsed_ms: None,
                 };
                 store::insert_message(&conn, &msg).unwrap();
             }

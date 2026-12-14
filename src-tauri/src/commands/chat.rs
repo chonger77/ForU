@@ -17,12 +17,14 @@ use crate::constants::{
 };
 use crate::engine::adapter::{
     cancellable, stream_is_corrupted, CancelToken, ChatDone, ChatMessage, ChatReq, Delta,
-    ImageData,
+    EngineAdapter, ImageData,
 };
 use crate::error::{AppError, AppResult};
 use crate::infra::db;
+use crate::infra::diagnostics::{self, DiagnosticReport};
 use crate::infra::fsutil::{now_ms, truncate_chars};
 use crate::infra::store;
+use crate::infra::workspace::{self, AgentPermission, Workspace};
 use crate::state::{AppState, RequestTrace};
 use crate::types::{ChatSummaryRecord, MessageRecord};
 
@@ -76,6 +78,16 @@ fn vision_input_error(raw: &str, model: Option<&str>) -> Option<String> {
 /// 历史回传时若把占位符当真实文本发给模型，会让模型"看到"一个没有图的
 /// "（图片）"字样，加重困惑/幻觉。统一清洗成空串。
 const IMAGE_PLACEHOLDER: &str = "（图片）";
+
+/// 续跑标记：前端「继续执行」按钮发送的前缀。用零宽字符避免用户误输入命中，
+/// 后端剥离后再判空（纯续跑时 content 为空，但历史里已有工具轨迹可续）。
+const CONTINUE_MARKER: &str = "\u{200B}foru:continue\u{200B}";
+const CONTINUE_HINT: &str = concat!(
+    "这是一次续跑。上一段工作因工具轮次上限或手动停止而中断，",
+    "上下文里已经保留了此前执行的工具调用与结果（读过的文件、跑过的命令、改过的代码）。",
+    "请先基于这些已有结果判断进度：已完成的部分不要重做，不要重复读取同样的文件或重跑同样的命令；",
+    "直接从中断处继续未完成的步骤，必要时再调用工具验证。若任务已实际完成，直接总结结果。",
+);
 
 /// 历史图片回传预算：默认只回传最近若干轮带图消息，且总量受限，
 /// 避免长会话里历史图片反复回传导致请求体膨胀（base64 体积约为原图 4/3）。
@@ -325,16 +337,66 @@ pub enum ChatEvent {
         meta: ChatEventMeta,
         message: String,
     },
+    /// 工具轮次已用完：前端据此在消息下展示「继续执行」入口，
+    /// 让长任务不必由用户重新描述上下文。
+    RoundLimit {
+        meta: ChatEventMeta,
+        message: String,
+    },
+    /// 工具即将执行：前端先渲染「正在读取 / 正在执行命令」的进行中状态，
+    /// 不等整个工具结束才出现卡片。
+    ToolCallStart {
+        meta: ChatEventMeta,
+        calls: Value,
+    },
+    /// 写文件/执行命令前请求用户确认；前端弹出审批卡并阻塞本轮工具执行。
+    ApprovalRequest {
+        meta: ChatEventMeta,
+        request: Value,
+    },
+    /// 审批已结束（允许/拒绝/超时），前端据此关闭审批卡。
+    ApprovalResolved {
+        meta: ChatEventMeta,
+        request_id: String,
+    },
     ToolCall {
         meta: ChatEventMeta,
         calls: Value,
         results: Value,
+    },
+    /// 智能体调用 update_plan 更新任务步骤后立即推送，供前端实时任务栏同步。
+    PlanUpdate {
+        meta: ChatEventMeta,
+        steps: Vec<Value>,
+    },
+    /// 本轮请求的上下文构成（估算 token）：前端用于「预算与引用溯源」提示。
+    ContextUsage {
+        meta: ChatEventMeta,
+        segments: Vec<ContextSegment>,
+        total: u64,
+        limit: u64,
+    },
+    /// 写操作后自动诊断的结果：前端诊断面板据此分组展示，并可一键让模型修复。
+    Diagnostics {
+        meta: ChatEventMeta,
+        report: DiagnosticReport,
+    },
+    /// 工具执行中的增量输出（目前只有 run_command）：前端把日志实时追加到
+    /// 对应卡片，不必等命令整体结束。
+    ToolProgress {
+        meta: ChatEventMeta,
+        call_id: String,
+        /// stdout / stderr。
+        stream: String,
+        chunk: String,
     },
     Done {
         meta: ChatEventMeta,
         message: MessageRecord,
         prompt_tokens: Option<i64>,
         completion_tokens: Option<i64>,
+        /// 命中提示缓存的 token 数；运行时不上报时为 null。
+        cached_tokens: Option<i64>,
     },
     Error {
         meta: ChatEventMeta,
@@ -480,6 +542,516 @@ fn web_search_tool_def() -> Value {
     })
 }
 
+/// 与 web_search 配套的正文抓取工具：搜索只给摘要，需要读原文时用本工具。
+fn web_fetch_tool_def() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": "web_fetch",
+            "description": "抓取指定公网网页的正文（去掉脚本和标签，按长度截断），用于阅读搜索结果里的原文、官方文档或用户给出的链接。一次只抓一个 URL；搜索摘要已经够用就不要调用。内网地址、localhost 与非 http 协议会被拒绝。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "要抓取的完整 http/https 链接" },
+                    "max_chars": { "type": "integer", "description": "最多保留多少字正文，默认 12000" }
+                },
+                "required": ["url"]
+            }
+        }
+    })
+}
+
+/// 本地工作区工具定义。仅在会话开启智能体、且模型支持工具调用时注入。
+/// 权限决定暴露哪些工具：只读不暴露写入，写入不暴露命令执行。
+fn agent_tool_defs(permission: AgentPermission) -> Value {
+    let mut tools = vec![
+        json!({
+            "type": "function",
+            "function": {
+                "name": "memory_read",
+                "description": "读取本项目的长期记忆（.foru/MEMORY.md）。每轮开头已自动注入记忆摘要，通常不必主动调用；只有需要核对某条约定的原文、或确认某件事是否已记录时才调用。返回全部条目。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {},
+                    "required": []
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "memory_write",
+                "description": "把一条跨会话长期有效的信息写入项目记忆 .foru/MEMORY.md，后续会话会自动参考，用户也能直接编辑这个文件。适合记录项目约定、关键架构决策、反复踩过的坑与正确的构建/验证命令。不要记本次任务的临时进度、用户自己能看到的代码内容或一次性实验。相同内容不会重复写入。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "category": {
+                            "type": "string",
+                            "enum": ["convention", "decision", "bugfix", "context"],
+                            "description": "convention=项目约定 / decision=架构决策 / bugfix=踩坑与修复经验 / context=其它长期背景"
+                        },
+                        "content": { "type": "string", "description": "一句话写清这条记忆，最多 1200 字；要能被未来会话直接执行或遵守" }
+                    },
+                    "required": ["content"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "update_plan",
+                "description": "维护当前任务的步骤清单，让用户实时看到你做到哪一步。任务超过两步、或需要多次读写文件时，先调用本工具列出计划；每完成一步都要再次调用并更新状态。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "steps": {
+                            "type": "array",
+                            "description": "按执行顺序排列的步骤；同一时间只应有一个 in_progress",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "title": { "type": "string", "description": "一步要做什么，尽量具体" },
+                                    "status": { "type": "string", "enum": ["pending", "in_progress", "completed"], "description": "步骤状态" }
+                                },
+                                "required": ["title", "status"]
+                            }
+                        }
+                    },
+                    "required": ["steps"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "delegate_task",
+                "description": "把一项独立的只读调查交给子智能体：它有自己的上下文，只能读文件、搜索和看符号，最后只把结论带回来。适合「要在大量文件里找线索」「一次把几个模块并行捋清楚」这类会占满上下文的工作。任务描述要具体：写清目标、要看的目录或文件、以及要回答的问题。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "task": { "type": "string", "description": "交给子智能体的具体任务：目标、范围、要回答的问题" },
+                        "max_rounds": { "type": "integer", "description": "最多允许它自己调几轮工具，默认 6，上限 12" }
+                    },
+                    "required": ["task"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "list_files",
+                "description": "列出本地工作区里的目录与文件。开始分析或修改项目时先调用它了解结构；path 为相对工作区的路径，省略表示根目录。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "相对工作区根目录的路径，例如 src 或 src-tauri/src；省略表示根目录" },
+                        "depth": { "type": "integer", "description": "递归深度 1-4，默认 1" }
+                    },
+                    "required": []
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "读取工作区内某个文本文件的内容。需要查看实现、配置或文档时调用；不要臆测文件内容。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "相对工作区根目录的文件路径" },
+                        "offset": { "type": "integer", "description": "起始行号（1-based），省略从第一行开始" },
+                        "limit": { "type": "integer", "description": "最多读取的行数" }
+                    },
+                    "required": ["path"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "search_files",
+                "description": "在工作区内跨文件搜索文本或正则。返回命中的文件、行号以及附近上下文片段，定位函数、变量、配置项时优先用它。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "要搜索的文本或正则表达式" },
+                        "glob": { "type": "string", "description": "可选的文件通配，例如 src/**/*.ts 或 *.md" },
+                        "case_sensitive": { "type": "boolean", "description": "是否区分大小写，默认 false" },
+                        "context": { "type": "integer", "description": "每条命中附带的前后行数，默认 1，最多 8" }
+                    },
+                    "required": ["query"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "code_index",
+                "description": "查看代码结构与符号定义：给 path（文件）返回该文件的符号大纲（函数/类/结构体/接口/常量 + 行号）；给 path（目录）或省略 path 并配合 query，在整个工作区按符号名检索定义位置。比 search_files 更快更聚焦（按文件缓存），需要知道「某个东西定义在哪」时优先用它；要看具体实现再 read_file。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "相对工作区根目录的文件或目录路径；省略表示整个工作区" },
+                        "query": { "type": "string", "description": "按符号名过滤，大小写不敏感的子串匹配" },
+                        "limit": { "type": "integer", "description": "最多返回多少个符号，默认 80" }
+                    },
+                    "required": []
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "find_references",
+                "description": "查找一个符号（函数/变量/类/常量名）在整个工作区里的所有引用位置，按词边界精确匹配，不会把 foo 匹配成 foobar。返回每处的路径、行号、列号、代码片段，并区分定义与调用点。改函数签名、重命名、删除某个符号前，先用它找全所有调用点，避免漏改——这是 search_files（纯文本子串）做不到的。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "symbol": { "type": "string", "description": "要查找的符号名，只写标识符本身（如 buildManifest），不要带括号、点号或引号" },
+                        "path": { "type": "string", "description": "可选：限定在单个文件或目录内查找；省略表示整个工作区" },
+                        "glob": { "type": "string", "description": "可选的文件通配，例如 src/**/*.ts 或 *.rs" },
+                        "include_definitions": { "type": "boolean", "description": "是否包含定义行，默认 false（只看引用调用点）" },
+                        "context": { "type": "integer", "description": "每条命中附带的前后行数，默认 1，最多 8" },
+                        "limit": { "type": "integer", "description": "最多返回多少处，默认 80" }
+                    },
+                    "required": ["symbol"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "read_many_files",
+                "description": "一次读取多个文件（最多 16 个）。需要同时对照入口、配置和实现等若干文件时优先用它，省去逐文件读取的多轮推理。每个文件都做工作区沙箱校验，结果会标明是否因预算截断。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "paths": {
+                            "type": "array",
+                            "description": "相对工作区根目录的文件路径列表，例如 [\"src/main.ts\", \"package.json\"]",
+                            "items": { "type": "string" }
+                        }
+                    },
+                    "required": ["paths"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "git_log",
+                "description": "查看最近的 Git 提交历史（只读，无需 shell 权限）。追溯某个行为/改动何时引入时用它；传 path 则只看该文件的历史。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "可选：只看某个文件或目录的历史" },
+                        "limit": { "type": "integer", "description": "返回多少条，默认 12，最多 30" }
+                    },
+                    "required": []
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "git_status",
+                "description": "查看工作区的 Git 分支、未提交改动文件列表与增删行数统计（只读，无需 shell 权限）。做代码审查或准备修改前，先用它确认工作区现状。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {},
+                    "required": []
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "git_diff",
+                "description": "查看工作区或暂存区的 Git Diff（只读，无需 shell 权限）。审查改动或定位回归问题时优先使用。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "可选：只查看某个文件或子目录的 diff，省略表示整个仓库" },
+                        "staged": { "type": "boolean", "description": "是否只看已暂存区（--cached），默认 false" }
+                    },
+                    "required": []
+                }
+            }
+        }),
+    ];
+    if permission.can_write() {
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "write_file",
+                "description": "新建文件或整体覆盖工作区内的文件。仅在需要创建新文件时使用；修改已有文件优先用 edit_file，避免覆盖无关内容。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "相对工作区根目录的文件路径" },
+                        "content": { "type": "string", "description": "完整文件内容" }
+                    },
+                    "required": ["path", "content"]
+                }
+            }
+        }));
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "edit_file",
+                "description": "对已有文件做字符串替换，修改代码时优先用它。优先用 edits 一次提交多处修改（减少轮次）；也可只传 old_string/new_string 改一处。old_string 应尽量与原文一致（含缩进），行尾空白或缩进有细微差异时会自动兜底。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "相对工作区根目录的文件路径" },
+                        "edits": {
+                            "type": "array",
+                            "description": "批量编辑列表，按顺序应用；任一处失败则整个文件不落盘",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "old_string": { "type": "string", "description": "要被替换的原文片段" },
+                                    "new_string": { "type": "string", "description": "替换后的新内容" },
+                                    "replace_all": { "type": "boolean", "description": "是否替换全部匹配，默认 false" }
+                                },
+                                "required": ["old_string", "new_string"]
+                            }
+                        },
+                        "old_string": { "type": "string", "description": "单处替换时要被替换的原文片段" },
+                        "new_string": { "type": "string", "description": "单处替换后的新内容" },
+                        "replace_all": { "type": "boolean", "description": "是否替换全部匹配，默认 false" }
+                    },
+                    "required": ["path"]
+                }
+            }
+        }));
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "apply_patch",
+                "description": "一次提交跨多个文件的修改（事务化）：所有补丁先在内存里全部校验，任一处匹配失败则整个补丁不落盘并返回失败位置，全部成功才统一写入。修改已有文件用 edits，新建文件或整体重写用 content。改多个文件时优先用它，比逐个 edit_file 少很多轮次。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "patches": {
+                            "type": "array",
+                            "description": "按顺序应用的补丁列表；每个文件最终只落盘一次",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "path": { "type": "string", "description": "相对工作区根目录的文件路径" },
+                                    "edits": {
+                                        "type": "array",
+                                        "description": "对该文件的若干处替换，按顺序应用",
+                                        "items": {
+                                            "type": "object",
+                                            "properties": {
+                                                "old_string": { "type": "string", "description": "要被替换的原文片段" },
+                                                "new_string": { "type": "string", "description": "替换后的新内容" },
+                                                "replace_all": { "type": "boolean", "description": "是否替换全部匹配，默认 false" }
+                                            },
+                                            "required": ["old_string", "new_string"]
+                                        }
+                                    },
+                                    "content": { "type": "string", "description": "整体写入的完整内容（新建或重写），与 edits 二选一" }
+                                },
+                                "required": ["path"]
+                            }
+                        }
+                    },
+                    "required": ["patches"]
+                }
+            }
+        }));
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "move_file",
+                "description": "在工作区内移动或重命名文件/目录；目标位置已有内容时先备份再覆盖，原内容可从备份恢复。调整目录结构时用它，禁止用 run_command 执行 mv。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "from": { "type": "string", "description": "相对工作区根目录的原路径" },
+                        "to": { "type": "string", "description": "相对工作区根目录的目标路径" }
+                    },
+                    "required": ["from", "to"]
+                }
+            }
+        }));
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "copy_file",
+                "description": "在工作区内复制文件；目标位置已有内容时先备份再覆盖，原内容可从备份恢复。用它创建同源文件，禁止用 run_command 执行 cp。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "from": { "type": "string", "description": "相对工作区根目录的源文件路径" },
+                        "to": { "type": "string", "description": "相对工作区根目录的目标文件路径" }
+                    },
+                    "required": ["from", "to"]
+                }
+            }
+        }));
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "make_dir",
+                "description": "在工作区内创建目录（已存在则直接返回成功）。新建文件所在目录通常会被写入工具自动创建，只有需要先建空目录时才调用。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "相对工作区根目录的目录路径" }
+                    },
+                    "required": ["path"]
+                }
+            }
+        }));
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "delete_file",
+                "description": "安全删除工作区内的单个文件（删除前会自动备份到应用数据目录，支持一键撤销）。严禁直接用 run_command 执行 rm 删除文件。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "相对工作区根目录的文件路径" }
+                    },
+                    "required": ["path"]
+                }
+            }
+        }));
+    }
+    if permission.can_run() {
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "run_command",
+                "description": "在工作区根目录执行 shell 命令（构建、测试、git、包管理等），返回退出码与输出。命令有超时与危险命令拦截。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "command": { "type": "string", "description": "要执行的命令，例如 pnpm build 或 git status" },
+                        "timeout_secs": { "type": "integer", "description": "超时秒数，受设置里的上限约束" }
+                    },
+                    "required": ["command"]
+                }
+            }
+        }));
+    }
+    Value::Array(tools)
+}
+
+/// 追加「语言服务器 + git worktree」工具。只在会话确实有工作区时加入 worktree 工具，
+/// 避免非 Git 项目里模型反复尝试一个必然失败的目录工具。
+fn append_integration_tool_defs(
+    out: &mut Vec<Value>,
+    permission: AgentPermission,
+    workspace: Option<&Workspace>,
+) {
+    out.extend(crate::infra::lsp::tool_definitions());
+    if !workspace
+        .map(|ws| crate::infra::worktree::is_git_repo(&ws.root))
+        .unwrap_or(false)
+    {
+        return;
+    }
+    out.push(json!({
+        "type": "function",
+        "function": {
+            "name": "worktree_list",
+            "description": "列出本项目的 git 隔离工作目录（任务分支）及各自的改动状态、是否正被本会话使用。需要并行处理多个互不干扰的任务时先调用它。",
+            "parameters": { "type": "object", "properties": {}, "required": [] }
+        }
+    }));
+    out.push(json!({
+        "type": "function",
+        "function": {
+            "name": "worktree_status",
+            "description": "查看某个隔离目录或全部分支的 git 状态：分支、提交、未提交改动数。合并前先确认没有未提交内容。",
+            "parameters": {
+                "type": "object",
+                "properties": { "name": { "type": "string", "description": "可选：任务名；省略表示全部" } },
+                "required": []
+            }
+        }
+    }));
+    out.push(json!({
+        "type": "function",
+        "function": {
+            "name": "worktree_diff",
+            "description": "查看某个隔离分支相对主线的改动统计，确认任务完成后合并前用它做最后审查。",
+            "parameters": {
+                "type": "object",
+                "properties": { "name": { "type": "string", "description": "任务名" } },
+                "required": ["name"]
+            }
+        }
+    }));
+    if !permission.can_write() {
+        return;
+    }
+    out.push(json!({
+        "type": "function",
+        "function": {
+            "name": "worktree_create",
+            "description": "创建一个隔离的 git worktree 与专属分支，让当前任务在独立目录里工作，不污染主线。name 只含字母数字/下划线/短横线；activate=true 时本会话立即切换到该目录。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "任务名，例如 refactor_auth" },
+                    "base": { "type": "string", "description": "可选：基线分支或提交，默认 HEAD" },
+                    "activate": { "type": "boolean", "description": "是否立即让本会话切换到该目录，默认 false" }
+                },
+                "required": ["name"]
+            }
+        }
+    }));
+    out.push(json!({
+        "type": "function",
+        "function": {
+            "name": "worktree_switch",
+            "description": "把本会话的读写与命令执行切换到指定隔离目录；之后所有 read_file/edit_file/run_command 都落在该目录，主线不受影响。",
+            "parameters": {
+                "type": "object",
+                "properties": { "name": { "type": "string", "description": "已存在的任务名" } },
+                "required": ["name"]
+            }
+        }
+    }));
+    out.push(json!({
+        "type": "function",
+        "function": {
+            "name": "worktree_merge",
+            "description": "把某个隔离分支合并回当前主线（要求该目录没有未提交改动）。合并前建议先 worktree_diff 审查。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "任务名" },
+                    "deleteBranch": { "type": "boolean", "description": "合并成功后是否删除该分支，默认 false" }
+                },
+                "required": ["name"]
+            }
+        }
+    }));
+    out.push(json!({
+        "type": "function",
+        "function": {
+            "name": "worktree_remove",
+            "description": "清理一个隔离工作目录（有未提交改动时会拒绝，避免丢用户内容）。删除当前会话正在使用的目录会自动切回主线。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "任务名" },
+                    "deleteBranch": { "type": "boolean", "description": "是否同时删除分支，默认 false" }
+                },
+                "required": ["name"]
+            }
+        }
+    }));
+}
+
 /// 工具执行结果转成可入库的工具卡片数据：保留 name/arguments/result，
 /// 去掉只用于回灌模型的 context（避免重复占用 SQLite 空间）。
 fn tool_results_for_storage(results: &Value) -> Value {
@@ -501,78 +1073,179 @@ fn tool_results_for_storage(results: &Value) -> Value {
     Value::Array(items)
 }
 
-/// 从落库的 tool_calls_json 恢复助手轮的工具上下文。
-/// 落库结构混合了 OpenAI tool_call 分片（含 function）与工具结果
-/// （含 name/result）。下一次请求必须按 `assistant(tool_calls) → tool → assistant`
-/// 的合法顺序重建，否则模型对「搜索后追问」会失去依据。
-fn restore_tool_context(raw: Option<&str>) -> (Option<Value>, Vec<ChatMessage>) {
+/// 历史工具结果裁剪上限：多轮编码会话跨轮回灌时，把过长的旧文件预览/diff/输出
+/// 压缩成可理解摘要，避免前几轮的 read_file/run_command 迅速撑爆上下文窗口。
+const HISTORY_TOOL_RESULT_MAX_CHARS: usize = 3200;
+
+fn clip_str_chars(text: &str, max_chars: usize) -> String {
+    let mut out: String = text.chars().take(max_chars).collect();
+    if text.chars().count() > max_chars {
+        out.push_str("\n…（历史工具输出已折叠）");
+    }
+    out
+}
+
+/// 保留头尾、折叠中间。编译错误 / 测试失败栈总在输出尾部，单纯取头部会把
+/// 真正需要修复的信息全部丢掉，导致模型下一轮只能猜测。首尾各留一半预算，
+/// 中间用醒目的省略标记说明被折叠的字符数。
+fn clip_str_head_tail(text: &str, max_chars: usize) -> String {
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text.to_string();
+    }
+    // 给省略标记留出字符预算，保证结果严格不超过 max_chars。
+    const MARKER: &str = "\n…（中间已折叠，尾部是关键错误）…\n";
+    let marker_len = MARKER.chars().count();
+    let budget = max_chars.saturating_sub(marker_len);
+    let head_len = budget / 2;
+    let tail_len = budget.saturating_sub(head_len);
+    let head: String = text.chars().take(head_len).collect();
+    let tail: String = text.chars().skip(total.saturating_sub(tail_len)).collect();
+    format!("{head}{MARKER}{tail}")
+}
+
+/// 日志 / 诊断类字段：错误栈在尾部，必须保留尾部。
+const TAIL_IMPORTANT_KEYS: &[&str] = &["stdout", "stderr", "diff", "error"];
+/// 文件内容 / 摘要类字段：关键信息在开头，保留头部即可。
+const HEAD_IMPORTANT_KEYS: &[&str] = &["preview", "summary", "content", "result"];
+
+fn compact_tool_result_for_history(result: &Value) -> String {
+    let Some(obj) = result.as_object() else {
+        return clip_str_chars(&result.to_string(), HISTORY_TOOL_RESULT_MAX_CHARS);
+    };
+    let mut compact = obj.clone();
+    // 字段级预算放宽到 2400：编码闭环里一段完整的编译错误常常超过 600 字，
+    // 旧上限等于把错误栈砍掉，模型看不到上一轮的失败原因。
+    const FIELD_LIMIT: usize = 2400;
+    for key in TAIL_IMPORTANT_KEYS.iter().chain(HEAD_IMPORTANT_KEYS.iter()) {
+        if let Some(Value::String(text)) = compact.get(*key) {
+            if text.chars().count() > FIELD_LIMIT {
+                let clipped = if TAIL_IMPORTANT_KEYS.contains(key) {
+                    clip_str_head_tail(text, FIELD_LIMIT)
+                } else {
+                    clip_str_chars(text, FIELD_LIMIT)
+                };
+                compact.insert((*key).to_string(), Value::String(clipped));
+            }
+        }
+    }
+    // 整体上限也按头尾折叠：JSON 序列化后末尾的字段同样可能含关键结论。
+    let serialized = Value::Object(compact).to_string();
+    if serialized.chars().count() > HISTORY_TOOL_RESULT_MAX_CHARS {
+        return clip_str_head_tail(&serialized, HISTORY_TOOL_RESULT_MAX_CHARS);
+    }
+    serialized
+}
+
+/// 按轮次（round）从落库的 `tool_calls_json` 重建合法的 `assistant(tool_calls) → tool` 序列。
+/// 这样跨轮追问时模型仍能看到「先查后改再测试」的真实因果顺序，而不会把所有轮次拍扁成一次并发调用。
+fn restore_tool_rounds(raw: Option<&str>, builtin: bool) -> Vec<(Value, Vec<ChatMessage>)> {
     let Some(raw) = raw else {
-        return (None, Vec::new());
+        return Vec::new();
     };
     let Ok(Value::Array(items)) = serde_json::from_str::<Value>(raw) else {
-        return (None, Vec::new());
+        return Vec::new();
     };
-    let mut calls = Vec::new();
-    let mut results = Vec::new();
-    // 落库结构只含工具结果卡片（id/name/arguments/result），不带 assistant 侧的
-    // function call。为每个结果记录元数据，跨轮恢复时据此合成配对的 tool_call，
-    // 保证 role=tool 消息前一定有 assistant(tool_calls)，否则严格 OpenAI 后端会
-    // 因 "tool_call_id 不匹配" 返回 400。
-    let mut result_meta: Vec<(String, String, String)> = Vec::new();
+    // 按 round 升序分组（未标注 round 的旧数据归入 round 0）。
+    let mut rounds: std::collections::BTreeMap<u64, Vec<Value>> = std::collections::BTreeMap::new();
     for item in items {
-        // 兼容修复前的混合数组：直接含带 function 的 assistant call 分片。
-        // 这种条目没有 name+result，不会与结果卡片混淆。
-        if item.get("function").is_some()
-            && !(item.get("name").is_some() && item.get("result").is_some())
-        {
-            calls.push(item);
-        } else if item.get("name").is_some() && item.get("result").is_some() {
-            let id = item
-                .get("id")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or("call_0")
-                .to_string();
-            let name = item
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let args = item
-                .get("arguments")
-                .map(|v| v.to_string())
-                .unwrap_or_else(|| "{}".to_string());
-            result_meta.push((id.clone(), name, args));
-            let payload = item
-                .get("result")
-                .map(|v| v.to_string())
-                .unwrap_or_else(|| "{}".to_string());
-            results.push(ChatMessage {
-                role: "tool".into(),
-                content: payload,
-                images: None,
-                tool_calls: None,
-                tool_call_id: Some(id),
-            });
+        let round = item.get("round").and_then(|v| v.as_u64()).unwrap_or(0);
+        rounds.entry(round).or_default().push(item);
+    }
+    let mut out = Vec::with_capacity(rounds.len());
+    for (_round, round_items) in rounds {
+        let mut calls = Vec::new();
+        let mut results = Vec::new();
+        let mut result_values = Vec::new();
+        let mut result_meta: Vec<(String, String, String)> = Vec::new();
+        for item in round_items {
+            if item.get("function").is_some()
+                && !(item.get("name").is_some() && item.get("result").is_some())
+            {
+                calls.push(item);
+            } else if item.get("name").is_some() && item.get("result").is_some() {
+                let id = item
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("call_0")
+                    .to_string();
+                let name = item
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let args = item
+                    .get("arguments")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "{}".to_string());
+                result_meta.push((id.clone(), name, args));
+                result_values.push(item.clone());
+                let payload = item
+                    .get("result")
+                    .map(compact_tool_result_for_history)
+                    .unwrap_or_else(|| "{}".to_string());
+                results.push(ChatMessage {
+                    role: "tool".into(),
+                    content: payload,
+                    images: None,
+                    tool_calls: None,
+                    tool_call_id: Some(id),
+                });
+            }
+        }
+        if calls.is_empty() {
+            for (id, name, args) in result_meta {
+                calls.push(json!({
+                    "id": id,
+                    "type": "function",
+                    "function": { "name": name, "arguments": args },
+                }));
+            }
+        }
+        if !calls.is_empty() || !results.is_empty() {
+            if builtin {
+                // 不支持原生 tool 消息的后端收到 role=tool 会直接 400：
+                // 历史轮次同样折叠成一条用户消息，模型才能接着上一轮的因果继续。
+                let payload = builtin_results_payload(
+                    &Value::Array(calls.clone()),
+                    &Value::Array(result_values),
+                    &[],
+                    false,
+                    true,
+                );
+                out.push((Value::Array(calls), vec![ChatMessage::text("user", payload)]));
+            } else {
+                out.push((Value::Array(calls), results));
+            }
         }
     }
-    // 仅当落库里没有原始 function call 时才合成，避免旧数据（function + result
-    // 共存）产生重复调用。name/arguments 足以重建合法的 function tool_call。
-    if calls.is_empty() {
-        for (id, name, args) in result_meta {
-            calls.push(json!({
-                "id": id,
-                "type": "function",
-                "function": { "name": name, "arguments": args },
-            }));
-        }
+    out
+}
+
+/// 兼容单轮调用接口（单元测试复用）。
+#[cfg_attr(not(test), allow(dead_code))]
+fn restore_tool_context(raw: Option<&str>) -> (Option<Value>, Vec<ChatMessage>) {
+    let mut rounds = restore_tool_rounds(raw, false);
+    if rounds.is_empty() {
+        return (None, Vec::new());
     }
-    let calls = if calls.is_empty() {
-        None
-    } else {
-        Some(Value::Array(calls))
-    };
-    (calls, results)
+    if rounds.len() == 1 {
+        let (calls, results) = rounds.remove(0);
+        return (Some(calls), results);
+    }
+    let mut all_calls = Vec::new();
+    let mut all_results = Vec::new();
+    for (calls, results) in rounds {
+        if let Value::Array(items) = calls {
+            all_calls.extend(items);
+        }
+        all_results.extend(results);
+    }
+    (
+        (!all_calls.is_empty()).then_some(Value::Array(all_calls)),
+        all_results,
+    )
 }
 
 /// 安全算术表达式求值：递归下降，只接受数字、四则运算、括号与白名单函数。
@@ -767,45 +1440,2766 @@ fn allowed_tool_names(tools: &Option<Value>) -> HashSet<String> {
         .unwrap_or_default()
 }
 
+/// 审批上下文：把「哪些操作需要用户确认」所需的依赖打包，
+/// 避免 execute_tools 的签名继续膨胀。None = 不做审批（测试/后台调用）。
+pub struct ApprovalContext<'a> {
+    pub approvals: &'a crate::state::ApprovalBroker,
+    pub channel: &'a Channel<ChatEvent>,
+    pub meta: &'a ChatEventMeta,
+    pub session_id: &'a str,
+    /// 会话级「自动批准工具操作」开关。
+    pub auto_approve: bool,
+    pub timeout_secs: u64,
+    /// 本轮使用的引擎：子智能体要复用它跑自己的对话循环。
+    /// None = 无引擎可委派（测试/后台调用），此时 delegate_task 直接报错。
+    pub engine: Option<&'a Arc<dyn EngineAdapter>>,
+    /// 子智能体专用引擎（设置里指定了独立服务商模型时存在），否则退回 engine。
+    pub subagent_engine: Option<&'a Arc<dyn EngineAdapter>>,
+}
+
+/// 工具执行期的进度通道：把 run_command 的 stdout/stderr 增量实时推给前端。
+/// 推送失败（通道已关闭）静默忽略——展示不能影响命令本身的执行结果。
+#[derive(Clone)]
+pub struct ToolProgressSink {
+    channel: Channel<ChatEvent>,
+    meta: ChatEventMeta,
+    call_id: String,
+}
+
+impl ToolProgressSink {
+    fn new(channel: &Channel<ChatEvent>, meta: &ChatEventMeta, call_id: &str) -> Self {
+        Self {
+            channel: channel.clone(),
+            meta: meta.clone(),
+            call_id: call_id.to_string(),
+        }
+    }
+
+    fn send(&self, stream: &str, chunk: &str) {
+        if chunk.is_empty() {
+            return;
+        }
+        let _ = self.channel.send(ChatEvent::ToolProgress {
+            meta: self.meta.clone(),
+            call_id: self.call_id.clone(),
+            stream: stream.to_string(),
+            chunk: chunk.to_string(),
+        });
+    }
+}
+
+/// 一段上下文的体积（估算 token）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextSegment {
+    pub label: String,
+    pub tokens: u64,
+}
+
+/// 把本轮 prompt 的分段体积推给前端：用户要能看出「历史 / 工具结果 / 系统提示」
+/// 各占多少，才知道模型为什么忘了某段内容、以及是不是该压缩会话了。
+fn emit_context_usage(
+    channel: &Channel<ChatEvent>,
+    meta: &ChatEventMeta,
+    messages: &[ChatMessage],
+    limit: u64,
+) {
+    let mut system = 0u64;
+    let mut history = 0u64;
+    let mut tools = 0u64;
+    let mut current = 0u64;
+    for message in messages {
+        let mut tokens = estimate_text_tokens(&message.content);
+        if let Some(calls) = message.tool_calls.as_ref() {
+            tokens += estimate_text_tokens(&calls.to_string());
+        }
+        match message.role.as_str() {
+            "system" => system += tokens,
+            "tool" => tools += tokens,
+            "user" => current += tokens,
+            _ => history += tokens,
+        }
+    }
+    let segments = vec![
+        ContextSegment {
+            label: "系统提示".into(),
+            tokens: system,
+        },
+        ContextSegment {
+            label: "历史对话".into(),
+            tokens: history,
+        },
+        ContextSegment {
+            label: "工具结果".into(),
+            tokens: tools,
+        },
+        ContextSegment {
+            label: "本轮输入".into(),
+            tokens: current,
+        },
+    ];
+    let _ = channel.send(ChatEvent::ContextUsage {
+        meta: meta.clone(),
+        segments,
+        total: system + history + tools + current,
+        limit,
+    });
+}
+
+/// 单次请求最多注入几个 @ 引用文件。
+const REF_MAX_FILES: usize = 8;
+/// 单个引用文件的大小上限：超过就只提示、不注入全文，避免一轮塞爆窗口。
+const REF_FILE_BYTES: usize = 48 * 1024;
+/// 所有引用文件的总量上限。
+const REF_TOTAL_BYTES: usize = 120 * 1024;
+
+/// 解析 `@path:start-end` 或 `@path#Lstart-Lend` 形式的局部行号引用。
+fn parse_ref_range(raw: &str) -> (&str, Option<(u32, u32)>) {
+    let trimmed = raw.trim();
+    if let Some((path, span)) = trimmed.rsplit_once("#L") {
+        let mut parts = span.split('-');
+        if let (Some(a), b) = (
+            parts.next().and_then(|s| s.trim_start_matches('L').parse::<u32>().ok()),
+            parts.next().and_then(|s| s.trim_start_matches('L').parse::<u32>().ok()),
+        ) {
+            if !path.is_empty() && a >= 1 {
+                let end = b.unwrap_or(a + 80).max(a);
+                return (path, Some((a, end)));
+            }
+        }
+    }
+    if let Some((path, span)) = trimmed.rsplit_once(':') {
+        let mut parts = span.split('-');
+        if let (Some(a), b) = (
+            parts.next().and_then(|s| s.parse::<u32>().ok()),
+            parts.next().and_then(|s| s.parse::<u32>().ok()),
+        ) {
+            if !path.is_empty() && a >= 1 {
+                let end = b.unwrap_or(a + 80).max(a);
+                return (path, Some((a, end)));
+            }
+        }
+    }
+    (trimmed, None)
+}
+
+/// 引用 token 的终止符：中文句子里 `@src/a.rs，还有` 这种粘连很常见，
+/// 只去掉末尾标点不够，必须在第一个中文/西文标点处截断。
+/// 注意保留 `.`（文件名）与 `:`（行号 / git:diff 特殊引用）。
+fn ref_token(raw: &str) -> &str {
+    let head = raw.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '，' | '。' | '；' | '、' | '！' | '？' | '（' | '）' | '【' | '】' | '「' | '」'
+                    | '『' | '』' | '《' | '》' | ',' | ';' | '!' | '?' | '(' | ')' | '[' | ']'
+                    | '{' | '}' | '<' | '>' | '"' | '\'' | '`'
+            )
+    })
+    .next()
+    .unwrap_or("");
+    head.trim_end_matches(|c: char| matches!(c, '.' | ':'))
+}
+
+/// 从输入文本中兜底提取 `@引用`（与前端 extractWorkspaceRefs 口径一致），并按顺序去重。
+fn merge_workspace_refs(explicit: &[String], content: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let mut push_ref = |raw: &str| {
+        let cleaned = ref_token(raw.trim());
+        if cleaned.is_empty() || !seen.insert(cleaned.to_string()) {
+            return;
+        }
+        out.push(cleaned.to_string());
+    };
+    for item in explicit {
+        push_ref(item);
+    }
+    for token in content.split_whitespace() {
+        if let Some(raw) = token.strip_prefix('@') {
+            push_ref(raw);
+        }
+    }
+    out
+}
+
+/// 把 @ 引用的工作区文件与特殊上下文（`@git:diff` / `@diag`）拼成一段资料。
+///
+/// 路径非法、不存在、过大或二进制的文件逐个给出说明：模型需要知道
+/// 「用户点名了这个文件，但我没看到内容」，才能自己决定要不要再读一次。
+fn build_workspace_refs_block(ws: &Workspace, refs: &[String]) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    let mut used = 0usize;
+    for raw_ref in refs.iter().take(REF_MAX_FILES) {
+        let raw_ref = raw_ref.trim();
+        if raw_ref.is_empty() {
+            continue;
+        }
+        if raw_ref.eq_ignore_ascii_case("git:diff") || raw_ref.eq_ignore_ascii_case("diff") {
+            match workspace::git_diff_text(&ws.root, None, false) {
+                Ok(diff) => {
+                    let clipped: String = diff.chars().take(16_000).collect();
+                    used += clipped.len();
+                    parts.push(format!("### @git:diff（工作区未提交变更）\n```diff\n{clipped}\n```"));
+                }
+                Err(error) => {
+                    parts.push(format!("### @git:diff\n（读取失败：{}）", error.message()));
+                }
+            }
+            continue;
+        }
+        if raw_ref.eq_ignore_ascii_case("git:status") {
+            let overview = workspace::git_overview(&ws.root);
+            let json_summary = serde_json::to_string_pretty(&overview).unwrap_or_default();
+            let clipped: String = json_summary.chars().take(8_000).collect();
+            parts.push(format!("### @git:status（工作区 Git 状态）\n```json\n{clipped}\n```"));
+            continue;
+        }
+        let (rel, range) = parse_ref_range(raw_ref);
+        let Ok(path) = ws.resolve(rel) else {
+            parts.push(format!("### {raw_ref}\n（不在工作区内或路径无效，未注入）"));
+            continue;
+        };
+        let Ok(meta) = std::fs::metadata(&path) else {
+            parts.push(format!("### {raw_ref}\n（文件不存在，未注入）"));
+            continue;
+        };
+        if let Some((start, end)) = range {
+            let limit = end.saturating_sub(start).saturating_add(1).min(400);
+            match workspace::read_file(ws, rel, Some(start), Some(limit)) {
+                Ok(val) => {
+                    let body = val["content"].as_str().unwrap_or("");
+                    used += body.len();
+                    parts.push(format!(
+                        "### {rel}（第 {}-{} 行）\n```\n{}\n```",
+                        val["startLine"].as_u64().unwrap_or(start as u64),
+                        val["endLine"].as_u64().unwrap_or(end as u64),
+                        body.trim_end()
+                    ));
+                }
+                Err(error) => {
+                    parts.push(format!("### {raw_ref}\n（读取失败：{}）", error.message()));
+                }
+            }
+            continue;
+        }
+        if meta.len() as usize > REF_FILE_BYTES {
+            parts.push(format!(
+                "### {rel}\n（超过 {} KB，未注入全文；可用 `read_file` 或 `@{rel}:1-120` 读取片段）",
+                REF_FILE_BYTES / 1024
+            ));
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            parts.push(format!("### {rel}\n（读取失败，未注入）"));
+            continue;
+        };
+        if used + bytes.len() > REF_TOTAL_BYTES {
+            parts.push("（引用总量已达上限，其余文件未注入）".to_string());
+            break;
+        }
+        used += bytes.len();
+        let text = String::from_utf8_lossy(&bytes);
+        if text.contains('\u{0}') {
+            parts.push(format!("### {rel}\n（二进制文件，未注入）"));
+            continue;
+        }
+        parts.push(format!("### {rel}\n```\n{}\n```", text.trim_end()));
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "用户显式引用了以下工作区上下文，请优先基于这些内容回答（被点名不代表一定与问题相关）：\n\n{}",
+        parts.join("\n\n")
+    ))
+}
+
+/// 输出协议层体检：清理模板控制标记，并把异常以 Notice 形式提示用户。
+///
+/// 清理发生在整轮生成之后，此时前端已经按 delta 显示过原文，
+/// 所以必须再发一次 Replace 把整段正文替换成干净版本，否则用户看到的仍是旧的。
+fn protocol_sanitize(
+    mut done: ChatDone,
+    on_event: &Channel<ChatEvent>,
+    meta: &ChatEventMeta,
+) -> ChatDone {
+    let anomalies = crate::engine::protocol::inspect(&done);
+    let mut replaced = false;
+    // 出口再拆一次内嵌思考标签：不同适配器的流式实现不会都覆盖到，
+    // 统一在这里兜底，保证「标签绝不出现在正文里」这条约束对每个模型成立。
+    let (content, inline_thinking) = crate::engine::protocol::split_reasoning(&done.content);
+    if let Some(inline) = inline_thinking {
+        done.content = content;
+        done.thinking = Some(match done.thinking.take() {
+            Some(existing) => format!("{existing}{inline}"),
+            None => inline,
+        });
+        replaced = true;
+    }
+    let (cleaned, touched) = crate::engine::protocol::strip_control_markers(&done.content);
+    if touched {
+        done.content = cleaned;
+        replaced = true;
+    }
+    if replaced {
+        let _ = on_event.send(ChatEvent::Replace {
+            meta: meta.clone(),
+            text: done.content.clone(),
+            thinking: done.thinking.clone().unwrap_or_default(),
+        });
+    }
+    for anomaly in anomalies {
+        let _ = on_event.send(ChatEvent::Notice {
+            meta: meta.clone(),
+            message: anomaly.detail,
+        });
+    }
+    done
+}
+
+/// 判断该工具是否需要审批，以及属于哪一类操作。
+/// 本轮工具调用里是否含「会改动工作区」的操作，用于决定是否自动建检查点。
+/// run_command / 写能力的 MCP 工具也算：它们可能在结果里没有可撤销的 backup。
+fn calls_mutate_workspace(calls: &Value) -> bool {
+    let Some(array) = calls.as_array() else {
+        return false;
+    };
+    array.iter().any(|call| {
+        let name = call
+            .pointer("/function/name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        matches!(
+            approval_category(name),
+            Some("write") | Some("run")
+        ) || (name.starts_with("mcp__") && !crate::infra::mcp::is_read_only_tool(name))
+    })
+}
+
+fn approval_category(tool: &str) -> Option<&'static str> {
+    match tool {
+        "write_file" | "edit_file" | "apply_patch" | "delete_file" | "move_file" | "copy_file"
+        | "make_dir" | "memory_write" => Some("write"),
+        "worktree_create" | "worktree_switch" | "worktree_merge" | "worktree_remove" => {
+            Some("write")
+        }
+        "run_command" => Some("run"),
+        // 第三方 MCP 工具一律按有副作用处理；只读工具会在预检阶段被跳过。
+        _ if tool.starts_with("mcp__") && !crate::infra::mcp::is_read_only_tool(tool) => {
+            Some("write")
+        }
+        _ => None,
+    }
+}
+
+/// 从写工具参数里取出会改动的工作区相对路径，供外部编辑冲突检查与写入后重新记指纹。
+fn write_targets(name: &str, args: &Value) -> Vec<String> {
+    let single = |key: &str| -> Vec<String> {
+        args.get(key)
+            .and_then(|value| value.as_str())
+            .filter(|text| !text.trim().is_empty())
+            .map(str::to_string)
+            .into_iter()
+            .collect()
+    };
+    match name {
+        "write_file" | "edit_file" | "delete_file" | "make_dir" => single("path"),
+        "move_file" | "copy_file" => [single("from"), single("to")].concat(),
+        "apply_patch" => args
+            .get("patches")
+            .and_then(|value| value.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        item.get("path")
+                            .and_then(|value| value.as_str())
+                            .filter(|text| !text.trim().is_empty())
+                            .map(str::to_string)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        // 项目记忆由专门模块原子替换，用户也在面板里直接编辑，不参与指纹比对。
+        _ => Vec::new(),
+    }
+}
+
+/// 构造审批请求载荷：包含前端渲染确认卡所需的全部信息。
+fn approval_payload(id: &str, tool: &str, category: &str, args: &Value) -> Value {
+    let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    let command = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
+    let preview = match tool {
+        "write_file" => args
+            .get("content")
+            .and_then(|v| v.as_str())
+            .map(|content| content.chars().take(4000).collect::<String>())
+            .unwrap_or_default(),
+        "delete_file" => format!("将删除工作区文件：{path}（删除前自动备份，可一键撤销）"),
+        "move_file" | "copy_file" => {
+            let from = args.get("from").and_then(|v| v.as_str()).unwrap_or("");
+            let to = args.get("to").and_then(|v| v.as_str()).unwrap_or("");
+            format!(
+                "将{}：{from} → {to}（目标已存在时会先备份）",
+                if tool == "move_file" { "移动/重命名" } else { "复制" }
+            )
+        }
+        "make_dir" => format!("将创建目录：{path}"),
+        "edit_file" => {
+            if let Some(edits) = args.get("edits").and_then(|v| v.as_array()) {
+                edits
+                    .iter()
+                    .take(8)
+                    .map(|item| {
+                        let old = item.get("old_string").and_then(|v| v.as_str()).unwrap_or("");
+                        let new = item.get("new_string").and_then(|v| v.as_str()).unwrap_or("");
+                        let cut = |text: &str| -> String { text.chars().take(600).collect() };
+                        format!("- {}\n+ {}", cut(old), cut(new))
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n---\n")
+            } else {
+                let old = args.get("old_string").and_then(|v| v.as_str()).unwrap_or("");
+                let new = args.get("new_string").and_then(|v| v.as_str()).unwrap_or("");
+                let cut = |text: &str| -> String { text.chars().take(1200).collect() };
+                format!("- {}\n+ {}", cut(old), cut(new))
+            }
+        }
+        "run_command" => command.to_string(),
+        "worktree_create" => format!(
+            "将创建隔离工作目录 {}（基线 {}），用于把本任务与主线隔开",
+            args.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+            args.get("base").and_then(|v| v.as_str()).filter(|v| !v.is_empty()).unwrap_or("HEAD")
+        ),
+        "worktree_switch" => format!(
+            "本会话将切换到隔离目录 {}，之后的读写与命令都在该目录执行",
+            args.get("name").and_then(|v| v.as_str()).unwrap_or("")
+        ),
+        "worktree_merge" => format!(
+            "将隔离分支 {} 合并回主线（要求该目录没有未提交改动）",
+            args.get("name").and_then(|v| v.as_str()).unwrap_or("")
+        ),
+        "worktree_remove" => format!(
+            "将删除隔离工作目录 {}（有未提交改动时会被拒绝）",
+            args.get("name").and_then(|v| v.as_str()).unwrap_or("")
+        ),
+        // 补丁涉及多个文件：审批卡直接列出「写入/修改 + 路径」，比单个 path 更有用。
+        "apply_patch" => args
+            .get("patches")
+            .and_then(|v| v.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|item| {
+                        let path = item.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                        let kind = if item.get("content").is_some() {
+                            "写入"
+                        } else {
+                            "修改"
+                        };
+                        format!("{kind} {path}")
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default(),
+        // 第三方 MCP 工具：把调用参数原样展示，用户能看清即将发生什么。
+        _ if tool.starts_with("mcp__") => serde_json::to_string_pretty(args)
+            .unwrap_or_else(|_| args.to_string())
+            .chars()
+            .take(2000)
+            .collect(),
+        _ => String::new(),
+    };
+    json!({
+        "id": id,
+        "category": category,
+        "tool": tool,
+        "path": path,
+        "command": command,
+        "preview": preview,
+        "args": args,
+    })
+}
+
+/// 等待用户确认一次写文件/执行命令。
+///
+/// 返回 Some(原因) = 拒绝（把原因回灌给模型，让它换方案）；
+/// 返回 None = 允许；Err = 本轮被用户停止。
+async fn await_approval(
+    ctx: &ApprovalContext<'_>,
+    tool: &str,
+    args: &Value,
+    cancel: &CancelToken,
+) -> AppResult<Option<String>> {
+    let category = approval_category(tool).unwrap_or("write");
+    let id = uuid::Uuid::new_v4().to_string();
+    let rx = ctx.approvals.register(&id)?;
+    let _ = ctx.channel.send(ChatEvent::ApprovalRequest {
+        meta: ctx.meta.clone(),
+        request: approval_payload(&id, tool, category, args),
+    });
+    let limit = ctx.timeout_secs.clamp(30, 900);
+    let mut timed_out = false;
+    let outcome = match tokio::time::timeout(
+        Duration::from_secs(limit),
+        cancellable(cancel, rx),
+    )
+    .await
+    {
+        Ok(Ok(Ok(decision))) => Ok(decision),
+        // 发送端被丢弃（登记被清理）：按拒绝处理，绝不默认放行。
+        Ok(Ok(Err(_))) => Ok(crate::state::ApprovalDecision::Deny(None)),
+        Ok(Err(error)) => Err(error),
+        Err(_) => {
+            timed_out = true;
+            Ok(crate::state::ApprovalDecision::Deny(None))
+        }
+    };
+    // 无论结果如何都要清理登记并关闭前端审批卡，避免残留弹窗。
+    ctx.approvals.forget(&id);
+    let _ = ctx.channel.send(ChatEvent::ApprovalResolved {
+        meta: ctx.meta.clone(),
+        request_id: id,
+    });
+    match outcome {
+        Ok(crate::state::ApprovalDecision::Allow) => Ok(None),
+        Ok(crate::state::ApprovalDecision::AllowSession) => {
+            ctx.approvals.allow_session(ctx.session_id, category);
+            Ok(None)
+        }
+        Ok(crate::state::ApprovalDecision::Deny(reason)) => Ok(Some(if timed_out {
+            format!("等待用户确认超时（{limit} 秒），已跳过该操作")
+        } else if let Some(feedback) = reason {
+            format!(
+                "用户拒绝了该操作，并给出明确修改指导：「{feedback}」。请先严格按照用户要求调整方案后再继续。"
+            )
+        } else {
+            "用户拒绝了该操作。请先向用户说明为什么需要这样做，或换一种不需要执行该操作的方案".to_string()
+        })),
+        Err(error) => Err(error),
+    }
+}
+
+/// 当前后端已知的全部工具名。用于把模型偶发的 camelCase / kebab-case /
+/// 前后缀偏差纠正回工具定义里的名字，避免一次命名抖动就整轮失败。
+const KNOWN_TOOL_NAMES: &[&str] = &[
+    "get_time",
+    "calculate",
+    "web_search",
+    "update_plan",
+    "list_files",
+    "read_file",
+    "search_files",
+    "code_index",
+    "find_references",
+    "read_many_files",
+    "memory_read",
+    "memory_write",
+    "git_log",
+    "web_fetch",
+    "git_status",
+    "git_diff",
+    "move_file",
+    "copy_file",
+    "make_dir",
+    "write_file",
+    "edit_file",
+    "apply_patch",
+    "delete_file",
+    "run_command",
+    "delegate_task",
+    "lsp_definition",
+    "lsp_references",
+    "lsp_hover",
+    "lsp_document_symbols",
+    "lsp_workspace_symbols",
+    "lsp_diagnostics",
+    "worktree_list",
+    "worktree_status",
+    "worktree_diff",
+    "worktree_create",
+    "worktree_switch",
+    "worktree_merge",
+    "worktree_remove",
+];
+
+/// 把模型返回的近似工具名归一化为真实工具名。
+///
+/// 本地小模型常见三类偏差：`readFile`（camelCase）、`read-file`（kebab）、
+/// `tool_read_file`（带前缀）。先做 snake_case 归一，再按「包含关系 → 编辑距离」
+/// 逐级兜底；全部落空时原样返回，由调用方按「未提供该工具」报错。
+fn normalize_tool_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut snake = String::with_capacity(trimmed.len() + 4);
+    let mut prev_lower = false;
+    for ch in trimmed.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if ch.is_ascii_uppercase() && prev_lower && !snake.ends_with('_') {
+                snake.push('_');
+            }
+            snake.push(ch.to_ascii_lowercase());
+            prev_lower = ch.is_ascii_lowercase() || ch.is_ascii_digit();
+        } else if !snake.is_empty() && !snake.ends_with('_') {
+            snake.push('_');
+            prev_lower = false;
+        }
+    }
+    let snake = snake.trim_matches('_').to_string();
+    if snake.is_empty() {
+        return trimmed.to_string();
+    }
+    // MCP 工具名是 `mcp__server__tool`，绝不能参与内置工具的模糊匹配，
+    // 否则 `mcp__files__read_file` 会被「纠正」成内置的 read_file。
+    if trimmed.starts_with("mcp__") {
+        return if crate::infra::mcp::is_known_tool(&snake) {
+            snake
+        } else {
+            trimmed.to_string()
+        };
+    }
+    if KNOWN_TOOL_NAMES.contains(&snake.as_str()) {
+        return snake;
+    }
+    // 包含关系：tool_read_file / read_file_tool / readfile。取最长匹配，避免
+    // `read` 这种短词抢走 read_file 与 read_file 之外的名字。
+    let mut best: Option<&str> = None;
+    for known in KNOWN_TOOL_NAMES {
+        let compact = known.replace('_', "");
+        if (snake.contains(known) || snake.contains(&compact))
+            && best.map(|current| known.len() > current.len()).unwrap_or(true)
+        {
+            best = Some(known);
+        }
+    }
+    if let Some(name) = best {
+        return name.to_string();
+    }
+    // 编辑距离兜底：容忍 1-2 个字符的拼写偏差（read_fil / serach_files）。
+    let mut closest: Option<(usize, &str)> = None;
+    for known in KNOWN_TOOL_NAMES {
+        let distance = edit_distance(&snake, known);
+        let limit = if known.len() >= 8 { 2 } else { 1 };
+        if distance <= limit && closest.map(|(best, _)| distance < best).unwrap_or(true) {
+            closest = Some((distance, known));
+        }
+    }
+    match closest {
+        Some((_, name)) => name.to_string(),
+        None => snake,
+    }
+}
+
+/// 标准 Levenshtein 距离，用来做工具名模糊匹配。字符串都很短，无需优化。
+fn edit_distance(a: &str, b: &str) -> usize {
+    let left: Vec<char> = a.chars().collect();
+    let right: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=right.len()).collect();
+    let mut current = vec![0usize; right.len() + 1];
+    for (i, lc) in left.iter().enumerate() {
+        current[0] = i + 1;
+        for (j, rc) in right.iter().enumerate() {
+            let cost = usize::from(lc != rc);
+            current[j + 1] = (prev[j] + cost).min(prev[j + 1] + 1).min(current[j] + 1);
+        }
+        std::mem::swap(&mut prev, &mut current);
+    }
+    prev[right.len()]
+}
+
+/// 宽容修复模型给出的非标准 JSON：
+/// ```json 围栏、前后闲话、智能引号、全角标点、尾逗号、单引号伪 JSON。
+///
+/// 这些偏差在本地小模型里非常常见，能修就修比整轮失败代价低得多；
+/// 修不出来时返回 None，由调用方回灌一条可行动的报错让模型重试。
+fn repair_json_loose(raw: &str) -> Option<Value> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Some(json!({}));
+    }
+    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+        return Some(value);
+    }
+    // 掐掉围栏与前后说明文字，只保留最外层对象。
+    let start = trimmed.find('{')?;
+    let end = trimmed.rfind('}')?;
+    if end <= start {
+        return None;
+    }
+    let body = &trimmed[start..=end];
+    if let Ok(value) = serde_json::from_str::<Value>(body) {
+        return Some(value);
+    }
+    // 智能引号与全角标点。
+    let mut step = String::with_capacity(body.len());
+    for ch in body.chars() {
+        step.push(match ch {
+            '“' | '”' | '„' | '‟' => '"',
+            '‘' | '’' => '\'',
+            '：' => ':',
+            '，' => ',',
+            other => other,
+        });
+    }
+    if let Ok(value) = serde_json::from_str::<Value>(&step) {
+        return Some(value);
+    }
+    // 尾逗号：`{"a":1,}` / `[1,2,]`。
+    let chars: Vec<char> = step.chars().collect();
+    let mut cleaned = String::with_capacity(step.len());
+    for (index, ch) in chars.iter().enumerate() {
+        if *ch == ',' {
+            let next = chars[index + 1..].iter().find(|c| !c.is_whitespace()).copied();
+            if matches!(next, Some('}') | Some(']')) {
+                continue;
+            }
+        }
+        cleaned.push(*ch);
+    }
+    if let Ok(value) = serde_json::from_str::<Value>(&cleaned) {
+        return Some(value);
+    }
+    // 单引号伪 JSON：整体没有双引号时才敢统一替换，否则会破坏字符串内容。
+    if !cleaned.contains('"') {
+        let single = cleaned.replace('\'', "\"");
+        if let Ok(value) = serde_json::from_str::<Value>(&single) {
+            return Some(value);
+        }
+    }
+    None
+}
+
+/// 解析一条工具调用的参数。
+///
+/// 返回 Ok((参数对象, 修复说明)) 或 Err(错误原因)。会先修再解析，
+/// 绝不静默把坏参数当 `{}` 执行——那会让 write_file 写出空文件、
+/// run_command 跑空命令，比直接报错更难排查。
+fn parse_tool_arguments(raw: Option<&Value>) -> Result<(Value, Option<String>), String> {
+    let Some(value) = raw else {
+        return Ok((json!({}), None));
+    };
+    match value {
+        Value::Object(_) => Ok((value.clone(), None)),
+        Value::String(text) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return Ok((json!({}), None));
+            }
+            match serde_json::from_str::<Value>(trimmed) {
+                // 双重编码：`"{\"path\":\"a\"}"` 解析后还是字符串，继续往下解。
+                Ok(Value::String(inner)) => parse_tool_arguments(Some(&Value::String(inner))),
+                Ok(Value::Object(map)) => Ok((Value::Object(map), None)),
+                Ok(other) => Err(format!("参数不是 JSON 对象，而是 {}", type_name(&other))),
+                Err(_) => match repair_json_loose(trimmed) {
+                    Some(Value::Object(map)) => Ok((
+                        Value::Object(map),
+                        Some("参数 JSON 已自动修复（围栏/尾逗号/引号）".into()),
+                    )),
+                    Some(other) => Err(format!("参数不是 JSON 对象，而是 {}", type_name(&other))),
+                    None => Err("参数不是合法 JSON，无法解析".into()),
+                },
+            }
+        }
+        other => Err(format!("参数不是 JSON 对象，而是 {}", type_name(other))),
+    }
+}
+
+fn type_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "布尔值",
+        Value::Number(_) => "数字",
+        Value::String(_) => "字符串",
+        Value::Array(_) => "数组",
+        Value::Object(_) => "对象",
+    }
+}
+
+/// 每个工具的必填参数（参数名与 `agent_tool_defs` 保持一致）。
+fn required_tool_params(name: &str) -> &'static [&'static str] {
+    match name {
+        "update_plan" => &["steps"],
+        "read_file" => &["path"],
+        "search_files" => &["query"],
+        "find_references" => &["symbol"],
+        "read_many_files" => &["paths"],
+        "memory_write" => &["content"],
+        "git_log" => &[],
+        "web_fetch" => &["url"],
+        "move_file" => &["from", "to"],
+        "copy_file" => &["from", "to"],
+        "make_dir" => &["path"],
+        "write_file" => &["path", "content"],
+        "edit_file" => &["path"],
+        "apply_patch" => &["patches"],
+        "delete_file" => &["path"],
+        "run_command" => &["command"],
+        "delegate_task" => &["task"],
+        "web_search" => &["query"],
+        "calculate" => &["expression"],
+        "lsp_definition" | "lsp_references" | "lsp_hover" => &["path", "line", "character"],
+        "lsp_document_symbols" => &["path"],
+        "lsp_workspace_symbols" => &["query"],
+        "lsp_diagnostics" => &[],
+        "worktree_list" | "worktree_status" => &[],
+        "worktree_diff" | "worktree_switch" | "worktree_merge" | "worktree_remove" => &["name"],
+        "worktree_create" => &["name"],
+        _ => &[],
+    }
+}
+
+/// 参数缺失时给模型看的示例，照着抄就能重试成功。
+fn tool_args_example(name: &str) -> &'static str {
+    match name {
+        "read_file" => r#"{"path":"src/main.ts"}"#,
+        "search_files" => r#"{"query":"TODO","glob":"src/**/*.ts"}"#,
+        "find_references" => r#"{"symbol":"buildManifest"}"#,
+        "read_many_files" => r#"{"paths":["src/main.ts","package.json"]}"#,
+        "memory_write" => r#"{"category":"decision","content":"构建产物统一输出到 dist，不要提交到仓库"}"#,
+        "memory_read" => r#"{}"#,
+        "git_log" => r#"{"path":"src/main.ts","limit":10}"#,
+        "web_fetch" => r#"{"url":"https://example.com/docs","max_chars":12000}"#,
+        "move_file" => r#"{"from":"src/old.ts","to":"src/new.ts"}"#,
+        "copy_file" => r#"{"from":"src/a.ts","to":"src/b.ts"}"#,
+        "make_dir" => r#"{"path":"src/new-dir"}"#,
+        "git_status" => r#"{}"#,
+        "git_diff" => r#"{"path":"src/main.ts","staged":false}"#,
+        "write_file" => r#"{"path":"src/a.ts","content":"完整文件内容"}"#,
+        "edit_file" => r#"{"path":"src/a.ts","edits":[{"old_string":"旧片段","new_string":"新片段"}]}"#,
+        "apply_patch" => r#"{"patches":[{"path":"src/a.ts","edits":[{"old_string":"旧片段","new_string":"新片段"}]},{"path":"src/b.ts","content":"新文件内容"}]}"#,
+        "delete_file" => r#"{"path":"src/obsolete.ts"}"#,
+        "run_command" => r#"{"command":"pnpm build"}"#,
+        "delegate_task" => r#"{"task":"梳理 src/infra 下所有模块的职责与对外入口，列出每个文件的导出函数"}"#,
+        "update_plan" => r#"{"steps":[{"title":"读取入口","status":"in_progress"}]}"#,
+        "web_search" => r#"{"query":"关键词"}"#,
+        "calculate" => r#"{"expression":"1+2*3"}"#,
+        "lsp_definition" => r#"{"path":"src/main.rs","line":12,"character":7}"#,
+        "lsp_references" => r#"{"path":"src/main.rs","line":12,"character":7,"include_declaration":true}"#,
+        "lsp_hover" => r#"{"path":"src/main.rs","line":12,"character":7}"#,
+        "lsp_document_symbols" => r#"{"path":"src/main.rs"}"#,
+        "lsp_workspace_symbols" => r#"{"query":"ChatService"}"#,
+        "lsp_diagnostics" => r#"{"path":"src/main.rs"}"#,
+        "worktree_list" => r#"{}"#,
+        "worktree_status" => r#"{"name":"refactor-auth"}"#,
+        "worktree_diff" => r#"{"name":"refactor-auth"}"#,
+        "worktree_create" => r#"{"name":"refactor-auth","base":"HEAD","activate":true}"#,
+        "worktree_switch" => r#"{"name":"refactor-auth"}"#,
+        "worktree_merge" => r#"{"name":"refactor-auth","deleteBranch":false}"#,
+        "worktree_remove" => r#"{"name":"refactor-auth","deleteBranch":false}"#,
+        _ => "{}",
+    }
+}
+
+/// 按工具的必填参数做预检。缺失时返回可行动的中文提示，
+/// 让模型下一轮补齐参数，而不是让空路径/空命令白白跑一轮。
+fn validate_tool_args(name: &str, args: &Value) -> Option<String> {
+    // MCP 工具的参数由服务端 schema 定义；这里只确保是 JSON 对象，
+    // 具体字段错误交给服务端返回，再由模型按错误信息自行修正。
+    if name.starts_with("mcp__") {
+        return if args.is_object() {
+            None
+        } else {
+            Some(format!(
+                "「{name}」的参数必须是 JSON 对象，例如 {{\"text\":\"内容\"}}"
+            ))
+        };
+    }
+    let object = args.as_object()?;
+    let missing: Vec<&str> = required_tool_params(name)
+        .iter()
+        .copied()
+        .filter(|key| match object.get(*key) {
+            None | Some(Value::Null) => true,
+            // content 允许空字符串（写空文件是合法需求），其余空串视为缺失。
+            Some(Value::String(text)) => *key != "content" && text.trim().is_empty(),
+            _ => false,
+        })
+        .collect();
+    if !missing.is_empty() {
+        return Some(format!(
+            "「{name}」缺少必填参数 {}。请重新调用，参数示例：{}",
+            missing.join("、"),
+            tool_args_example(name)
+        ));
+    }
+    if name == "edit_file" {
+        let has_edits = args
+            .get("edits")
+            .and_then(|v| v.as_array())
+            .map(|items| !items.is_empty())
+            .unwrap_or(false);
+        let has_single = args
+            .get("old_string")
+            .and_then(|v| v.as_str())
+            .map(|s| !s.is_empty())
+            .unwrap_or(false);
+        if !has_edits && !has_single {
+            return Some(format!(
+                "「edit_file」需要 edits 数组（或 old_string/new_string）。参数示例：{}",
+                tool_args_example(name)
+            ));
+        }
+    }
+    if name == "apply_patch" {
+        let items = args.get("patches").and_then(|v| v.as_array());
+        let Some(items) = items else {
+            return Some(format!(
+                "「apply_patch」的 patches 必须是数组。参数示例：{}",
+                tool_args_example(name)
+            ));
+        };
+        if items.is_empty() {
+            return Some("「apply_patch」的 patches 为空，没有任何要修改的文件".into());
+        }
+        for (index, item) in items.iter().enumerate() {
+            let path = item
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if path.is_empty() {
+                return Some(format!(
+                    "第 {} 条补丁缺少 path。参数示例：{}",
+                    index + 1,
+                    tool_args_example(name)
+                ));
+            }
+            let has_edits = item
+                .get("edits")
+                .and_then(|v| v.as_array())
+                .map(|ops| !ops.is_empty())
+                .unwrap_or(false);
+            let has_content = item.get("content").and_then(|v| v.as_str()).is_some();
+            if !has_edits && !has_content {
+                return Some(format!(
+                    "第 {} 条补丁（{path}）需要 edits 数组或 content 字段。参数示例：{}",
+                    index + 1,
+                    tool_args_example(name)
+                ));
+            }
+        }
+    }
+    if name == "read_many_files" {
+        let invalid = args
+            .get("paths")
+            .and_then(|value| value.as_array())
+            .map(|items| {
+                items.is_empty()
+                    || items
+                        .iter()
+                        .any(|item| item.as_str().map(str::trim).unwrap_or("").is_empty())
+            })
+            .unwrap_or(true);
+        if invalid {
+            return Some(format!(
+                "「read_many_files」需要 paths 非空字符串数组。参数示例：{}",
+                tool_args_example(name)
+            ));
+        }
+    }
+    if matches!(name, "move_file" | "copy_file") {
+        let from = args.get("from").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let to = args.get("to").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if !from.is_empty() && from == to {
+            return Some(format!(
+                "「{name}」的原路径与目标路径相同。参数示例：{}",
+                tool_args_example(name)
+            ));
+        }
+    }
+    None
+}
+
+/// 只读工具是否值得重试一次：只针对瞬时故障（IO 抖动、超时、连接重置），
+/// 参数类错误（路径不存在、越界）重试毫无意义，直接回灌让模型改参数。
+fn is_transient_tool_error(result: &Value) -> bool {
+    let Some(message) = result.get("error").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    let lower = message.to_ascii_lowercase();
+    const NEEDLES: &[&str] = &[
+        "超时",
+        "timed out",
+        "timeout",
+        "busy",
+        "temporarily",
+        "resource temporarily unavailable",
+        "connection reset",
+        "connection aborted",
+        "would block",
+        "os error 35",
+    ];
+    NEEDLES.iter().any(|needle| lower.contains(needle))
+}
+
+/// 递归归一化 JSON：对象按键排序、数组保序，确保语义相同的参数得到相同签名。
+/// 参数 key 顺序抖动（模型常见）不应被误判成「不同调用」。
+fn normalize_json_for_signature(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut sorted: Vec<(&String, &Value)> = map.iter().collect();
+            sorted.sort_by(|a, b| a.0.cmp(b.0));
+            Value::Object(
+                sorted
+                    .into_iter()
+                    .map(|(k, v)| (k.clone(), normalize_json_for_signature(v)))
+                    .collect(),
+            )
+        }
+        Value::Array(items) => {
+            Value::Array(items.iter().map(normalize_json_for_signature).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+/// 一轮工具调用的「空转签名」：把只读检索类调用的名字 + 归一化参数排序拼接。
+/// 只有只读检索工具参与——这类工具纯查信息，连续多轮完全相同结果必然是在空转；
+/// 写文件/执行命令即便参数相同也可能是有意的幂等推进，不纳入检测以免误伤。
+fn tool_round_signature(calls: &Value) -> Option<String> {
+    let array = calls.as_array()?;
+    let mut parts: Vec<String> = Vec::new();
+    for call in array {
+        let name = call
+            .pointer("/function/name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if !is_read_only_tool(name) || name == "update_plan" || name == "get_time" {
+            continue;
+        }
+        let args = call.pointer("/function/arguments").cloned().unwrap_or(json!({}));
+        // arguments 有两形态：JSON 对象，或转义后的 JSON 字符串。
+        let args = match args {
+            Value::String(raw) => repair_json_loose(&raw).unwrap_or(json!({})),
+            other => other,
+        };
+        parts.push(format!(
+            "{}:{}",
+            name,
+            normalize_json_for_signature(&args).to_string()
+        ));
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    parts.sort();
+    Some(parts.join("|"))
+}
+
+/// 连续空转阈值：同一签名连续出现这么多次就注入「换策略」提示。
+/// 取 3 是因为本地小模型常在第 2 轮自我纠正，3 次才真正确认卡住。
+const STALL_SIGNATURE_LIMIT: usize = 3;
+
+/// 检测工具循环空转。`history` 是按时间顺序的最近若干轮签名（含当前轮），
+/// 返回 `Some((级别, 提示文本))`：级别 1 温和提醒换策略，级别 2 要求停止工具直接回答；
+/// 未达阈值或非空转返回 None。
+///
+/// 判定：最近 `STALL_SIGNATURE_LIMIT` 轮签名全部相同且非空。
+fn detect_tool_stall(history: &[String]) -> Option<(u8, String)> {
+    let n = STALL_SIGNATURE_LIMIT;
+    if history.len() < n {
+        return None;
+    }
+    let tail = &history[history.len() - n..];
+    if tail.iter().any(String::is_empty) || !tail.windows(2).all(|w| w[0] == w[1]) {
+        return None;
+    }
+    let streak = history
+        .iter()
+        .rev()
+        .take_while(|s| *s == &tail[0])
+        .count();
+    if streak == n {
+        Some((
+            1,
+            "检测到你连续多轮执行完全相同的只读搜索，没有获得新信息。请换一种方式：\
+             改用不同的关键词/工具，或直接基于已读到的内容给出结论与下一步。"
+                .to_string(),
+        ))
+    } else {
+        // streak > n：已经提醒过仍在重复，升级为强制收尾。
+        Some((
+            2,
+            "你仍在重复相同的搜索。现在请停止调用工具，直接给出当前结论：\
+             已确认的事实、尚未解决的问题、以及建议的下一步。"
+                .to_string(),
+        ))
+    }
+}
+
+/// 连续失败降级阈值：累计失败达到该值注入「先核对再换方案」提示。
+const FAILURE_STREAK_LIMIT: usize = 3;
+/// 超过该值直接升级强制收尾：继续重试只会反复烧轮次。
+const FAILURE_STREAK_HARD_LIMIT: usize = 6;
+
+/// 统计一轮工具结果里的失败数：`result.error` 为字符串即失败。
+/// 审批拒绝也带 error 文案，同样计入——用户反复拒绝说明当前方案不对，该换。
+fn count_round_failures(results: &Value) -> usize {
+    results
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter(|item| item["result"]["error"].is_string())
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+/// 连续失败降级提示：级别 1 要求先核对状态再换方案，级别 2 强制收尾。
+/// 与 detect_tool_stall 互补：空转检测只抓「相同签名重复调用」，
+/// 这里抓「参数一直在变但每次都失败」——小模型换着法子撞墙同样会耗尽轮次。
+fn failure_streak_hint(total: usize) -> (u8, String) {
+    if total >= FAILURE_STREAK_HARD_LIMIT {
+        (
+            2,
+            "工具已连续多次失败。现在请停止调用工具，直接向用户说明：\
+             已完成的修改、每个失败的具体报错、以及建议用户手动处理或调整环境后重试的步骤。"
+                .to_string(),
+        )
+    } else {
+        (
+            1,
+            format!(
+                "工具已连续失败 {total} 次。停止原样重试：先用 read_file / list_files 核对真实状态，\
+                 逐项检查参数（路径是否存在、old_string 是否与原文完全一致、命令是否可用），\
+                 然后换一种更稳妥的方案；找不到可行方案就向用户说明情况并给出建议。"
+            ),
+        )
+    }
+}
+
+/// 用户确实要求「动手做」的措辞。纯咨询（怎么/如何/为什么）不算。
+const AGENT_ACTION_MARKERS: &[&str] = &[
+    "帮我", "改一下", "修改", "修复", "重构", "实现", "新建", "创建", "添加", "加上",
+    "删除", "移除", "移动", "重命名", "复制", "运行", "执行", "跑一下", "测试", "看一下",
+    "读一下", "查一下", "找一下", "搜索", "检查一下", "看看",
+];
+/// 模型只给操作建议、没有真正调用工具时最常见的措辞。
+const AGENT_ADVICE_MARKERS: &[&str] = &[
+    "你可以", "请运行", "请执行", "建议你", "你需要", "在终端", "运行以下", "按以下",
+    "可以通过", "试试", "打开终端",
+];
+/// 已经动过手的痕迹：出现这些就不再催促，避免把正常回答误判成空谈。
+const AGENT_DONE_MARKERS: &[&str] = &[
+    "已修改", "已创建", "已删除", "已运行", "已完成", "已修复", "已写入", "已添加",
+];
+
+/// 判断「用户要求实际操作，但模型只回了文字建议」。
+/// 仅用于 Agent 首轮的一次性纠偏，宁可漏判也不要反复打断正常回答。
+fn needs_tool_intent_nudge(user_text: &str, assistant_text: &str) -> bool {
+    let user = user_text.trim();
+    let answer = assistant_text.trim();
+    if user.is_empty() || answer.is_empty() || answer.chars().count() > 2000 {
+        return false;
+    }
+    let asks_action = AGENT_ACTION_MARKERS.iter().any(|marker| user.contains(marker));
+    if !asks_action {
+        return false;
+    }
+    let is_question = ["怎么", "如何", "为什么", "能不能", "可以吗", "是否", "?", "？"]
+        .iter()
+        .any(|marker| user.contains(marker));
+    if is_question && !user.contains("帮我") {
+        return false;
+    }
+    let only_advice = AGENT_ADVICE_MARKERS.iter().any(|marker| answer.contains(marker));
+    let already_done = AGENT_DONE_MARKERS.iter().any(|marker| answer.contains(marker));
+    only_advice && !already_done
+}
+
+const AGENT_NUDGE_PROMPT: &str = "【系统提示 · 工具调用】你刚才只给出了操作建议，还没有真正执行。用户要的是直接完成：\
+需要看文件就调用 read_file / read_many_files，找代码优先用 lsp_definition / lsp_references / lsp_hover（没有 LSP 时用 search_files / code_index / find_references），\
+改写用 edit_file / apply_patch，建目录或调整文件用 make_dir / move_file / copy_file，多任务隔离用 worktree_create / worktree_switch，验证用 run_command。\
+多步骤任务先调用 update_plan 列出计划。现在请立即调用合适的工具继续执行，不要再把命令贴在回答里让用户自己跑。";
+
+/// 内置文本工具协议：没有原生 tool calling 的本地模型也能跑完整 Agent 循环。
+///
+/// 为什么放在应用层而不是让模型提供 tools 字段：本机 MLX / GGUF 模型大多
+/// 没有工具训练或没有 chat template 工具分支，发 `tools` 只会被忽略甚至报 400。
+/// 这里把工具目录写进 system，要求模型输出 `<tool_call>{json}</tool_call>`，
+/// 由应用本地解析成与原生完全相同的 calls 结构，再复用审批、诊断、回灌链路。
+const BUILTIN_TOOL_OPEN: &str = "<tool_call>";
+const BUILTIN_TOOL_CLOSE: &str = "</tool_call>";
+
+fn builtin_tool_prompt(defs: &[Value]) -> String {
+    let mut lines = Vec::with_capacity(defs.len() + 8);
+    lines.push(
+        "【工具调用 · 内置协议】你当前使用的模型没有原生工具调用能力，但本应用已在本地为你执行工具。\
+         需要动手（看文件、找代码、改代码、建目录、跑命令、联网查资料）时，必须输出工具调用块，\
+         不要只给操作建议，也不要把命令贴在回答里让用户自己跑。"
+            .to_string(),
+    );
+    lines.push("每次调用输出一个块，可连续输出多个块；JSON 必须是合法对象：".to_string());
+    lines.push(format!(
+        "示例：{} {{\"name\":\"get_time\",\"arguments\":{{}}}} {}",
+        BUILTIN_TOOL_OPEN, BUILTIN_TOOL_CLOSE
+    ));
+    lines.push("把 name 换成上表中的工具名，arguments 换成该工具的参数对象（无参数用 {}）。".to_string());
+    lines.push("可用工具（只准使用下面列出的名字，参数键名必须一致）：".to_string());
+    for def in defs {
+        let Some(name) = def.pointer("/function/name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let description = def
+            .pointer("/function/description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .replace('\n', " ");
+        let description: String = description.chars().take(90).collect();
+        let params = def.pointer("/function/parameters/properties").and_then(|v| v.as_object());
+        let required: Vec<&str> = def
+            .pointer("/function/parameters/required")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let signature = match params {
+            Some(map) if !map.is_empty() => {
+                let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+                keys.sort_unstable();
+                keys.join(", ")
+            }
+            _ => "无参数".to_string(),
+        };
+        let required_note = if required.is_empty() {
+            String::new()
+        } else {
+            format!("（必填：{}）", required.join(", "))
+        };
+        lines.push(format!(
+            "- {name}({signature}){required_note}：{description}"
+        ));
+    }
+    lines.push(
+        "工具执行结果会以 `<tool_results>` 用户消息回灌。收到后继续输出下一个工具调用块；\
+         任务完成或无需再调用时，直接给出最终回答，不要在正文里复述工具 JSON。"
+            .to_string(),
+    );
+    lines.join("\n")
+}
+
+fn builtin_allowed_names(defs: &[Value]) -> HashSet<String> {
+    defs.iter()
+        .filter_map(|def| {
+            def.pointer("/function/name")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        })
+        .collect()
+}
+
+fn trim_code_fence(text: &str) -> &str {
+    let trimmed = text.trim();
+    if !trimmed.starts_with("```") {
+        return trimmed;
+    }
+    let after_fence = trimmed.trim_start_matches('`').trim_start();
+    // 允许 ```json / ```JSON 这类语言标记；只处理到首个换行。
+    let body = match after_fence.find('\n') {
+        Some(pos) => &after_fence[pos + 1..],
+        None => return "",
+    };
+    body.trim_end()
+        .strip_suffix("```")
+        .unwrap_or(body.trim_end())
+        .trim()
+}
+
+/// 从一段可能夹带说明文字的输出里取出第一个完整 JSON 对象。
+/// 本地小模型常漏写 `</tool_call>`，或在 JSON 后补一句解释；只做 `from_str`
+/// 会把整段判为失败，导致工具调用凭空丢失。
+fn extract_json_object(text: &str) -> Option<&str> {
+    let bytes = text.as_bytes();
+    let start = bytes.iter().position(|b| *b == b'{')?;
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (offset, byte) in bytes[start..].iter().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if *byte == b'\\' {
+                escaped = true;
+            } else if *byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match *byte {
+            b'"' => in_string = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&text[start..start + offset + 1]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn builtin_single_call(tag: &str, inner: &str, index: usize) -> Option<Value> {
+    let name_attr = ["name=\"", "name='"]
+        .iter()
+        .find_map(|prefix| {
+            let pos = tag.find(prefix)? + prefix.len();
+            let quote = prefix.as_bytes().last().copied()? as char;
+            let rest = &tag[pos..];
+            let end = rest.find(quote)?;
+            Some(rest[..end].to_string())
+        });
+    let body = trim_code_fence(inner);
+    if body.is_empty() {
+        return None;
+    }
+    let json_body = extract_json_object(body).unwrap_or(body);
+    let parsed = serde_json::from_str::<Value>(json_body)
+        .ok()
+        .or_else(|| repair_json_loose(json_body));
+    let object = match parsed {
+        Some(Value::Object(map)) => map,
+        Some(Value::String(text)) => {
+            // 模型偶尔把整个调用再包一层 JSON 字符串（`"<redacted>"`），
+            // 按同样的宽容口径解开再解析一次。
+            match serde_json::from_str::<Value>(&text).ok() {
+                Some(Value::Object(map)) => map,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    let name = name_attr
+        .or_else(|| {
+            object
+                .get("name")
+                .or_else(|| object.get("tool"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        })
+        .map(|raw| normalize_tool_name(&raw))
+        .filter(|name| !name.is_empty())?;
+    let arguments = object
+        .get("arguments")
+        .or_else(|| object.get("args"))
+        .or_else(|| object.get("params"))
+        .cloned()
+        .unwrap_or_else(|| {
+            // 没有显式 arguments 时，把除身份键以外的对象整体当参数。
+            let mut rest = object.clone();
+            for key in ["name", "tool", "function", "arguments", "args", "params"] {
+                rest.remove(key);
+            }
+            Value::Object(rest)
+        });
+    Some(json!({
+        "id": format!("call_{index}"),
+        "type": "function",
+        "function": { "name": name, "arguments": arguments },
+    }))
+}
+
+/// 从模型正文里提取内置协议工具调用，并返回**不含调用块**的干净正文。
+/// 未知工具也会返回——`execute_tools` 会用白名单拦下并把可用工具列表回灌，
+/// 让模型下一轮自我纠正，比静默丢弃更利于小模型收敛。
+fn parse_builtin_tool_calls(text: &str) -> (Value, String) {
+    let lower = text.to_ascii_lowercase();
+    let close = BUILTIN_TOOL_CLOSE.to_ascii_lowercase();
+    let mut calls = Vec::new();
+    let mut cleaned = String::with_capacity(text.len());
+    let mut cursor = 0;
+    while let Some(rel) = lower[cursor..].find("tool_call") {
+        let open_start = cursor + rel;
+        // find 定位到的是 `tool_call` 本身，真实标签起点是前一个字符。
+        // 必须是 `<tool_call...>`，避免正文里提到 tool_call 这个词就误触发。
+        if open_start == 0 || text.as_bytes()[open_start - 1] != b'<' {
+            cleaned.push_str(&text[cursor..open_start + "tool_call".len()]);
+            cursor = open_start + "tool_call".len();
+            continue;
+        }
+        let open_start = open_start - 1;
+        let Some(gt_rel) = text[open_start..].find('>') else {
+            break;
+        };
+        let tag_end = open_start + gt_rel + 1;
+        let tag = &text[open_start..tag_end];
+        if tag.to_ascii_lowercase().starts_with("</") {
+            cleaned.push_str(&text[cursor..tag_end]);
+            cursor = tag_end;
+            continue;
+        }
+        // 小模型常常漏写闭合标签；把剩余正文当调用内容，靠 JSON 对象提取兜底。
+        let (close_start, close_end) = match lower[tag_end..].find(&close) {
+            Some(rel) => (tag_end + rel, tag_end + rel + close.len()),
+            None => (text.len(), text.len()),
+        };
+        if let Some(call) = builtin_single_call(tag, &text[tag_end..close_start], calls.len()) {
+            calls.push(call);
+        }
+        cleaned.push_str(&text[cursor..open_start]);
+        cursor = close_end;
+    }
+    cleaned.push_str(&text[cursor..]);
+    (Value::Array(calls), cleaned)
+}
+
+/// 把工具结果拼成无原生工具能力的模型也能读懂的用户消息。
+fn builtin_results_payload(
+    calls: &Value,
+    results: &Value,
+    extras: &[String],
+    finish_hint: bool,
+    compact: bool,
+) -> String {
+    let mut out = String::from("<tool_results>\n");
+    if let (Some(call_list), Some(result_list)) = (calls.as_array(), results.as_array()) {
+        for (index, (call, result)) in call_list.iter().zip(result_list.iter()).enumerate() {
+            let name = call
+                .pointer("/function/name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let args = call
+                .pointer("/function/arguments")
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "{}".to_string());
+            let raw = result
+                .get("context")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    result
+                        .get("result")
+                        .cloned()
+                        .unwrap_or(Value::Null)
+                        .to_string()
+                });
+            let value = if compact {
+                compact_tool_result_for_history(result)
+            } else {
+                clip_str_chars(&raw, 12_000)
+            };
+            out.push_str(&format!(
+                "{}. {name} {args} -> {value}\n",
+                index + 1
+            ));
+        }
+    }
+    out.push_str("</tool_results>");
+    for block in extras {
+        if !block.trim().is_empty() {
+            out.push_str("\n\n");
+            out.push_str(block.trim());
+        }
+    }
+    out.push_str("\n\n");
+    out.push_str(if finish_hint {
+        "工具结果已齐。不要再调用工具，直接基于结果给出最终回答。"
+    } else {
+        "继续下一步：还需要操作就输出 <tool_call> 块，任务完成就直接给出最终回答。\
+         不要把工具 JSON 或结果原文复述给用户。"
+    });
+    out
+}
+
+/// 把参数修复提示挂到工具卡片（前端展示）与结果对象（回灌给模型）上。
+fn attach_params_note(mut entry: Value, note: &Option<String>) -> Value {
+    let Some(note) = note else {
+        return entry;
+    };
+    if let Some(result) = entry.get_mut("result").and_then(|v| v.as_object_mut()) {
+        result.insert("paramsNote".to_string(), json!(note));
+    }
+    if let Some(object) = entry.as_object_mut() {
+        object.insert("note".to_string(), json!(note));
+    }
+    entry
+}
+
+/// 只读工具：不写盘、不需要审批，可以并发执行。
+fn is_read_only_tool(name: &str) -> bool {
+    if name.starts_with("mcp__") {
+        return crate::infra::mcp::is_read_only_tool(name);
+    }
+    matches!(
+        name,
+        "get_time"
+            | "calculate"
+            | "web_search"
+            | "web_fetch"
+            | "update_plan"
+            | "list_files"
+            | "read_file"
+            | "read_many_files"
+            | "search_files"
+            | "code_index"
+            | "find_references"
+            | "memory_read"
+            | "git_status"
+            | "git_diff"
+            | "git_log"
+            | "lsp_definition"
+            | "lsp_references"
+            | "lsp_hover"
+            | "lsp_document_symbols"
+            | "lsp_workspace_symbols"
+            | "lsp_diagnostics"
+            | "worktree_list"
+            | "worktree_status"
+            | "worktree_diff"
+    )
+}
+
+/// 组装一条工具结果卡片（UI 展示 + 落库结构共用）。
+/// 本轮真正写成功的文件：只在写工具返回成功结果时计数，
+/// 被拒绝（denied）或报错（error）的调用不算改动。
+fn written_files(results: &Value) -> Vec<String> {
+    let mut files = Vec::new();
+    let Some(items) = results.as_array() else {
+        return files;
+    };
+    for item in items {
+        let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let Some(result) = item.get("result") else {
+            continue;
+        };
+        if result.get("error").is_some()
+            || result.get("denied").and_then(|v| v.as_bool()) == Some(true)
+        {
+            continue;
+        }
+        match name {
+            "write_file" | "edit_file" | "delete_file" => {
+                if let Some(path) = result.get("path").and_then(|v| v.as_str()) {
+                    if !path.is_empty() {
+                        files.push(path.to_string());
+                    }
+                }
+            }
+            "move_file" | "copy_file" => {
+                if let Some(path) = result.get("path").and_then(|v| v.as_str()) {
+                    if !path.is_empty() {
+                        files.push(path.to_string());
+                    }
+                }
+            }
+            "apply_patch" => {
+                if let Some(list) = result.get("files").and_then(|v| v.as_array()) {
+                    for file in list {
+                        if let Some(path) = file.get("path").and_then(|v| v.as_str()) {
+                            if !path.is_empty() {
+                                files.push(path.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    files
+}
+
+/// 同一条诊断命令连续失败这么多次就停止自动复验：继续跑只会重复烧时间，
+/// 交给模型在回答里说明剩余问题，由用户决定下一步。
+const MAX_AUTO_DIAG_ATTEMPTS: u32 = 3;
+
+/// 写操作后的自动诊断：跑一条项目检查命令，把新增/未修复的错误整理成注入块。
+///
+/// 复用「提交前检查」的 agent_checks 状态机（按会话 + 命令累计次数），
+/// 因此自动复验和用户手动点的检查共享同一份「第几次」计数，不会各算各的。
+async fn run_round_diagnostics(
+    state: &AppState,
+    ws: &Workspace,
+    changed: &[String],
+    session_id: &str,
+    settings: &crate::types::AppSettings,
+) -> AppResult<Option<(DiagnosticReport, String)>> {
+    let configured = settings.agent_diagnose_command.trim().to_string();
+    let detected = {
+        let root = ws.root.clone();
+        tokio::task::spawn_blocking(move || diagnostics::detect_command(&root))
+            .await
+            .ok()
+            .flatten()
+    };
+    let Some(found) = (if configured.is_empty() {
+        detected
+    } else {
+        Some(diagnostics::DiagnosticCommand {
+            label: diagnostics::command_label(&configured),
+            command: configured,
+        })
+    }) else {
+        return Ok(None);
+    };
+    let (command, label) = (found.command, found.label);
+    let db = state.db.clone();
+    let sid = session_id.to_string();
+    let cmd = command.clone();
+    let previous_checks =
+        db::call(&db, move |conn| store::list_agent_checks(conn, &sid)).await?;
+    let attempts = previous_checks
+        .iter()
+        .find(|item| item.command == cmd)
+        .filter(|item| item.status != "passed")
+        .map(|item| item.attempts)
+        .unwrap_or(0)
+        + 1;
+    if attempts > MAX_AUTO_DIAG_ATTEMPTS {
+        let mut report = diagnostics::empty_report(&command, &label);
+        report.parser = "exhausted".to_string();
+        let block = format!(
+            "## 自动诊断（{label}）\n已连续 {MAX_AUTO_DIAG_ATTEMPTS} 次检查未通过，自动复验已停止。请在回答里说明仍未解决的问题，并建议用户手动处理；不要继续尝试运行检查命令。"
+        );
+        return Ok(Some((report, block)));
+    }
+    let value =
+        workspace::run_check(ws, &command, Some(settings.agent_shell_timeout_secs)).await?;
+    let mut report = diagnostics::report_from_output(&ws.root, &command, &label, &value);
+    let current = diagnostics::keys(&report.diagnostics);
+    let previous = state
+        .diagnostics
+        .get(session_id)
+        .filter(|snapshot| snapshot.command == command)
+        .map(|snapshot| snapshot.keys)
+        .unwrap_or_default();
+    report.new_count = current.difference(&previous).count() as u32;
+    report.fixed_count = previous.difference(&current).count() as u32;
+    state
+        .diagnostics
+        .remember(session_id, &command, current);
+    // 共用 agent_checks 状态机：跨轮、跨重启都能看到「这条命令试了几次」。
+    let passed = report.ok && report.counts.error == 0;
+    let status = if passed {
+        "passed"
+    } else if attempts >= MAX_AUTO_DIAG_ATTEMPTS {
+        "exhausted"
+    } else {
+        "failed"
+    };
+    let kind = if passed {
+        "unknown".to_string()
+    } else {
+        let messages = report
+            .diagnostics
+            .iter()
+            .map(|item| item.message.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        workspace::classify_failure(&command, &format!("{}\n{messages}", report.raw_excerpt))
+            .to_string()
+    };
+    let record = store::AgentCheckRecord {
+        session_id: session_id.to_string(),
+        command: command.clone(),
+        kind,
+        status: status.to_string(),
+        attempts,
+        exit_code: report.exit_code,
+        failure_summary: diagnostics::summary_line(&report)
+            .chars()
+            .take(1000)
+            .collect(),
+        updated_at: crate::infra::fsutil::now_ms(),
+    };
+    let db = state.db.clone();
+    db::call(&db, move |conn| store::upsert_agent_check(conn, &record)).await?;
+    let mut block = String::new();
+    if !changed.is_empty() {
+        let shown: Vec<&str> = changed.iter().take(8).map(|item| item.as_str()).collect();
+        block.push_str(&format!(
+            "本轮修改：{}{}（第 {attempts} 次自动验证）\n",
+            shown.join("、"),
+            if changed.len() > shown.len() { " 等" } else { "" }
+        ));
+    }
+    block.push_str(
+        &diagnostics::diagnostics_block(&report, &previous)
+            .unwrap_or_else(|| format!("## 自动诊断（{label}）\n未解析出结构化诊断条目。")),
+    );
+    Ok(Some((report, block)))
+}
+
+/// 组装一条工具结果卡片（UI 展示 + 落库结构共用）。
+fn tool_entry(
+    call: &(String, String, Value),
+    result: Value,
+    context: Option<String>,
+    duration_ms: u64,
+) -> Value {
+    let (id, name, args) = call;
+    let mut entry = json!({
+        "id": id,
+        "name": name,
+        "arguments": args,
+        "result": result,
+        "durationMs": duration_ms,
+    });
+    if let Some(context) = context {
+        entry["context"] = json!(context);
+    }
+    entry
+}
+
 /// 执行模型请求的工具。联网搜索需要网络 IO，因此是异步的。
 /// 返回的数组同时用于 UI 工具卡片展示（result）与回灌模型的上下文（context）。
+///
+/// 分两阶段：只读工具（读文件 / 搜索 / 联网）先并发跑完，写文件与执行命令
+/// 再串行逐次审批。编码任务常在一轮里同时读多个文件，串行同步读盘会把
+/// 耗时叠加成 N 倍。
+#[cfg(test)]
 async fn execute_tools(
     calls: &Value,
     http: &reqwest::Client,
     settings: &crate::types::AppSettings,
     allowed: &HashSet<String>,
+    workspace: Option<&Workspace>,
     cancel: &CancelToken,
+    approval: Option<&ApprovalContext<'_>>,
+) -> AppResult<Value> {
+    execute_tools_with_context(
+        calls,
+        http,
+        settings,
+        allowed,
+        workspace,
+        cancel,
+        approval,
+        None,
+        None,
+    )
+    .await
+}
+
+/// 与 execute_tools 相同，但额外携带 AppState / session_id，
+/// 供 worktree 工具读写会话配置。测试走上面的薄包装，不必构造完整 AppState。
+async fn execute_tools_with_context(
+    calls: &Value,
+    http: &reqwest::Client,
+    settings: &crate::types::AppSettings,
+    allowed: &HashSet<String>,
+    workspace: Option<&Workspace>,
+    cancel: &CancelToken,
+    approval: Option<&ApprovalContext<'_>>,
+    state: Option<&AppState>,
+    session_id: Option<&str>,
 ) -> AppResult<Value> {
     if cancel.is_cancelled() {
         return Err(AppError::Cancelled);
     }
-    let mut results = Vec::new();
-    if let Some(array) = calls.as_array() {
-        for call in array {
-            if cancel.is_cancelled() {
-                return Err(AppError::Cancelled);
+    let Some(array) = calls.as_array() else {
+        return Ok(json!([]));
+    };
+    // arguments 有两形态：OpenAI 兼容后端给转义 JSON 字符串，Ollama 原生给
+    // JSON 对象。只按字符串解析会让 Ollama 的所有带参工具拿到 {}。
+    let mut parsed: Vec<(String, String, Value)> = Vec::with_capacity(array.len());
+    // 预检未通过的调用（工具名未知、参数解析失败、必填参数缺失）直接产出错误
+    // 卡片：错误文本回灌给模型，让它下一轮自己改对，而不是静默按空参数执行。
+    let mut blocked: Vec<Option<Value>> = Vec::with_capacity(array.len());
+    let mut notes: Vec<Option<String>> = Vec::with_capacity(array.len());
+    for call in array {
+        let raw_name = call
+            .pointer("/function/name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let id = call
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let name = normalize_tool_name(raw_name);
+        let (args, note, reason) = match parse_tool_arguments(
+            call.pointer("/function/arguments"),
+        ) {
+            Ok((args, mut note)) => {
+                // 名称被纠正时也记一笔：用户与模型都该知道实际执行的是哪个工具。
+                if !raw_name.trim().is_empty()
+                    && !name.is_empty()
+                    && !name.eq_ignore_ascii_case(raw_name.trim())
+                {
+                    let extra = format!(
+                        "工具名「{}」已纠正为「{name}」",
+                        raw_name.trim()
+                    );
+                    note = Some(match note {
+                        Some(existing) => format!("{existing}；{extra}"),
+                        None => extra,
+                    });
+                }
+                (args, note, None)
             }
-            let name = call
-                .pointer("/function/name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let id = call.get("id").and_then(|v| v.as_str()).unwrap_or("");
-            // arguments 有两形态：OpenAI 兼容后端给转义 JSON 字符串，Ollama
-            // 原生给 JSON 对象。只按字符串解析会让 Ollama 的所有带参工具拿到 {}。
-            let args = call
-                .pointer("/function/arguments")
-                .map(|v| match v {
-                    Value::String(s) => serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!({})),
-                    other => other.clone(),
-                })
-                .unwrap_or_else(|| json!({}));
-            let mut context: Option<String> = None;
-            // 白名单之外的工具只返回错误卡片，绝不执行（尤其 web_search）。
-            let approved = allowed.contains(name);
-            let result = if !approved {
-                json!({ "error": format!("本轮未向模型提供工具「{name}」，已忽略") })
+            Err(reason) => (json!({}), None, Some(reason)),
+        };
+        let denial = if name.is_empty() {
+            Some("模型没有给出工具名，已忽略该调用".to_string())
+        } else if !allowed.contains(&name) {
+            let mut available: Vec<&str> = allowed.iter().map(|s| s.as_str()).collect();
+            available.sort_unstable();
+            Some(format!(
+                "本轮没有向模型提供工具「{name}」，已忽略。可用工具：{}",
+                available.join("、")
+            ))
+        } else if let Some(reason) = reason {
+            Some(format!(
+                "「{name}」参数无法使用：{reason}。请重新调用并把参数写成合法的 JSON 对象。"
+            ))
+        } else {
+            validate_tool_args(&name, &args).map(|missing| format!("{missing}"))
+        };
+        let blocked_entry = denial.map(|message| {
+            tool_entry(
+                &(id.clone(), name.clone(), args.clone()),
+                json!({ "error": message }),
+                None,
+                0,
+            )
+        });
+        blocked.push(blocked_entry);
+        notes.push(note);
+        parsed.push((id, name, args));
+    }
+    let mut results: Vec<Option<Value>> = vec![None; parsed.len()];
+    for (index, entry) in blocked.into_iter().enumerate() {
+        if entry.is_some() {
+            results[index] = entry;
+        }
+    }
+
+    // 第一阶段：只读工具并发。保持原始顺序回填，前端卡片顺序与模型请求一致。
+    // 文件类工具是同步 IO，必须丢进阻塞线程池才是真并行（join_all 只能交错等待，
+    // 同步读盘依旧会一个接一个跑完）；联网搜索本身是异步的，直接 join_all。
+    let mut fs_handles = Vec::new();
+    let mut parallel = Vec::new();
+    for (index, (_, name, args)) in parsed.iter().enumerate() {
+        // 预检阶段已经产出错误卡片（名称未知 / 参数非法）的调用不再执行。
+        if results[index].is_some() {
+            continue;
+        }
+        if !is_read_only_tool(name) {
+            continue;
+        }
+        // 文件类只读工具：交给阻塞线程池，多个 read_file/search_files 才是真并发。
+        if is_fs_tool(name) {
+            if let Some(ws) = workspace.cloned() {
+                let name = name.clone();
+                let args = args.clone();
+                let started = Instant::now();
+                fs_handles.push((
+                    index,
+                    tokio::task::spawn_blocking(move || {
+                        // 瞬时故障（IO 抖动/超时）重试一次；参数类错误不重试。
+                        let first = exec_fs_tool(&name, &args, &ws);
+                        if is_transient_tool_error(&first.0) {
+                            std::thread::sleep(Duration::from_millis(120));
+                            return exec_fs_tool(&name, &args, &ws);
+                        }
+                        first
+                    }),
+                    started,
+                ));
+                continue;
+            }
+        }
+        let name = name.clone();
+        let args = args.clone();
+        let ws = workspace.cloned();
+        parallel.push(async move {
+            let started = Instant::now();
+            let (mut result, mut context) =
+                exec_tool(
+                    &name,
+                    &args,
+                    ws.as_ref(),
+                    http,
+                    settings,
+                    cancel,
+                    None,
+                    None,
+                    state,
+                    session_id,
+                )
+                .await;
+            if is_transient_tool_error(&result) {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let (retry_result, retry_context) =
+                    exec_tool(
+                    &name,
+                    &args,
+                    ws.as_ref(),
+                    http,
+                    settings,
+                    cancel,
+                    None,
+                    None,
+                    state,
+                    session_id,
+                )
+                .await;
+                if !is_transient_tool_error(&retry_result) {
+                    result = retry_result;
+                    context = retry_context;
+                }
+            }
+            (index, result, context, started.elapsed().as_millis() as u64)
+        });
+    }
+    // 先 await 异步工具（联网搜索）：阻塞线程池里的文件读取从 spawn 起就在并行跑，
+    // 因此两组任务的实际执行是重叠的，不存在「先读完文件再联网」。
+    for (index, result, context, duration_ms) in futures_util::future::join_all(parallel).await {
+        let entry = tool_entry(&parsed[index], result, context, duration_ms);
+        results[index] = Some(attach_params_note(entry, &notes[index]));
+    }
+    for (index, handle, started) in fs_handles {
+        let (result, context) = match handle.await {
+            Ok(pair) => pair,
+            Err(error) => (
+                json!({ "error": format!("读取文件失败：{error}") }),
+                None,
+            ),
+        };
+        let entry = tool_entry(
+            &parsed[index],
+            result,
+            context,
+            started.elapsed().as_millis() as u64,
+        );
+        results[index] = Some(attach_params_note(entry, &notes[index]));
+    }
+    if cancel.is_cancelled() {
+        return Err(AppError::Cancelled);
+    }
+
+    // 第二阶段之前：同一轮里派出的多个子智能体调查彼此独立，先并发跑掉。
+    // 上限 SUBAGENT_PARALLEL_LIMIT：本地推理的对话槽位有限，再多只会互相排队。
+    let delegate_indexes: Vec<usize> = parsed
+        .iter()
+        .enumerate()
+        .filter(|(index, (_, name, _))| results[*index].is_none() && name == "delegate_task")
+        .map(|(index, _)| index)
+        .collect();
+    for chunk in delegate_indexes.chunks(SUBAGENT_PARALLEL_LIMIT) {
+        let tasks = chunk.iter().map(|index| {
+            // 先在同步闭包里借出这一条调用，async 块只持有引用，
+            // 否则 async move 会把整个 parsed 移进第一个 future。
+            let call = &parsed[*index];
+            async move {
+                let (call_id, name, args) = call;
+                let started = Instant::now();
+                // 子智能体优先用独立配置的模型，未配置时跟主对话共用引擎。
+                let engine = approval.and_then(|ctx| ctx.subagent_engine.or(ctx.engine));
+                let progress =
+                    approval.map(|ctx| ToolProgressSink::new(ctx.channel, ctx.meta, call_id));
+                let (result, context) = exec_tool(
+                    name,
+                    args,
+                    workspace,
+                    http,
+                    settings,
+                    cancel,
+                    engine,
+                    progress.as_ref(),
+                    state,
+                    session_id,
+                )
+                .await;
+                (*index, result, context, started.elapsed().as_millis() as u64)
+            }
+        });
+        for (index, result, context, duration_ms) in futures_util::future::join_all(tasks).await {
+            results[index] = Some(attach_params_note(
+                tool_entry(&parsed[index], result, context, duration_ms),
+                &notes[index],
+            ));
+        }
+    }
+
+    // 第二阶段：写文件/执行命令串行，每次都要先征得用户同意。
+    // 没有工作区时不弹审批（工具本身会返回「未设置工作区」的错误）。
+    for (index, (_, name, args)) in parsed.iter().enumerate() {
+        if results[index].is_some() {
+            continue;
+        }
+        if cancel.is_cancelled() {
+            return Err(AppError::Cancelled);
+        }
+        let tool_started = Instant::now();
+        // 外部编辑保护先于审批：目标文件若在该 Agent 上次读取之后被外部改动，
+        // 直接拒绝，不弹一个注定不会执行的确认框。提示里包含「重新读取」，
+        // 模型下一轮就能基于最新版本继续，不会丢用户改动。
+        let mut guard_denial: Option<String> = None;
+        if matches!(approval_category(name), Some("write")) {
+            if let Some(ws) = workspace {
+                for rel in write_targets(name, args) {
+                    if let Ok(abs) = ws.resolve(&rel) {
+                        if let Err(message) = crate::infra::file_guard::check(&abs) {
+                            guard_denial = Some(message);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let denial = if guard_denial.is_some() {
+            guard_denial
+        } else {
+            match (approval, approval_category(name)) {
+                (Some(ctx), Some(category))
+                    if workspace.is_some()
+                        && !ctx.auto_approve
+                        && !ctx.approvals.take_allowed(ctx.session_id, category) =>
+                {
+                    await_approval(ctx, name, args, cancel).await?
+                }
+                _ => None,
+            }
+        };
+        let executed = denial.is_none();
+        let (result, context) = match denial {
+            Some(reason) => (
+                json!({ "error": reason, "denied": true }),
+                None,
+            ),
+            None => {
+                // 子智能体优先用独立配置的模型，未配置时跟主对话共用引擎。
+                let engine = approval.and_then(|ctx| ctx.subagent_engine.or(ctx.engine));
+                let progress = approval.map(|ctx| {
+                    ToolProgressSink::new(ctx.channel, ctx.meta, &parsed[index].0)
+                });
+                exec_tool(
+                    name,
+                    args,
+                    workspace,
+                    http,
+                    settings,
+                    cancel,
+                    engine,
+                    progress.as_ref(),
+                    state,
+                    session_id,
+                )
+                .await
+            }
+        };
+        // 写入成功后重新记指纹：同轮后续补丁与下一轮写入都可正常继续。
+        if executed && result.get("error").is_none() {
+            if let Some(ws) = workspace {
+                for rel in write_targets(name, args) {
+                    if let Ok(abs) = ws.resolve(&rel) {
+                        crate::infra::file_guard::observe(&abs);
+                    }
+                }
+            }
+        }
+        results[index] = Some(attach_params_note(
+            tool_entry(
+                &parsed[index],
+                result,
+                context,
+                tool_started.elapsed().as_millis() as u64,
+            ),
+            &notes[index],
+        ));
+    }
+    // 写工具改过文件后让 LSP 下次用磁盘全文重新同步，避免它继续按旧快照回答。
+    if let Some(ws) = workspace {
+        let flattened: Vec<Value> = results.iter().flatten().cloned().collect();
+        let changed = written_files(&Value::Array(flattened));
+        if !changed.is_empty() {
+            crate::infra::lsp::invalidate_workspace(&ws.root);
+        }
+    }
+    Ok(Value::Array(results.into_iter().flatten().collect()))
+}
+
+/// 文件类只读工具：走同步文件 IO，单独抽出来以便放进阻塞线程池并发执行。
+fn is_fs_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "list_files"
+            | "read_file"
+            | "read_many_files"
+            | "search_files"
+            | "code_index"
+            | "find_references"
+            | "memory_read"
+            | "git_status"
+            | "git_diff"
+            | "git_log"
+    )
+}
+
+/// 执行 list_files / read_file / search_files。返回（UI 结果卡片, 回灌上下文）。
+fn exec_fs_tool(name: &str, args: &Value, ws: &Workspace) -> (Value, Option<String>) {
+    match name {
+        "memory_read" => {
+            let content = crate::infra::project_memory::read(ws);
+            let items = crate::infra::project_memory::entries(&content);
+            let context = if items.is_empty() {
+                "项目记忆为空：没有跨会话沉淀的约定或决策。".to_string()
             } else {
-            match name {
+                format!(
+                    "项目记忆（共 {} 条）：\n{}",
+                    items.len(),
+                    items.iter().map(|item| format!("- {item}")).collect::<Vec<_>>().join("\n")
+                )
+            };
+            (
+                json!({
+                    "path": crate::infra::project_memory::MEMORY_REL,
+                    "count": items.len(),
+                    "entries": items,
+                }),
+                Some(context),
+            )
+        }
+        "read_many_files" => {
+            let paths: Vec<String> = args
+                .get("paths")
+                .and_then(|value| value.as_array())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            match workspace::read_many_files(ws, &paths) {
+                Ok(mut value) => {
+                    for rel in &paths {
+                        if let Ok(abs) = ws.resolve(rel) {
+                            crate::infra::file_guard::observe(&abs);
+                        }
+                    }
+                    let context = value
+                        .get("context")
+                        .and_then(|item| item.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    // context 只回灌给模型，不塞进 UI 卡片/落库结果，避免重复占空间。
+                    if let Some(object) = value.as_object_mut() {
+                        object.remove("context");
+                    }
+                    let failed = value["errors"].as_array().map(Vec::len).unwrap_or(0);
+                    let count = value["count"].as_u64().unwrap_or(0);
+                    let note = if failed > 0 {
+                        format!("，{failed} 个读取失败")
+                    } else {
+                        String::new()
+                    };
+                    (
+                        value,
+                        Some(format!("已读取 {count} 个文件{note}：\n{context}")),
+                    )
+                }
+                Err(error) => (json!({ "error": error.message() }), None),
+            }
+        }
+        "git_log" => {
+            let path = args
+                .get("path")
+                .and_then(|value| value.as_str())
+                .filter(|item| !item.trim().is_empty());
+            let limit = args
+                .get("limit")
+                .and_then(|value| value.as_u64())
+                .unwrap_or(12) as usize;
+            match workspace::git_log(ws, path, limit) {
+                Ok(value) => {
+                    let commits = value["commits"]
+                        .as_array()
+                        .map(|items| {
+                            items
+                                .iter()
+                                .filter_map(|item| item.as_str())
+                                .map(|line| format!("- {line}"))
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        })
+                        .unwrap_or_default();
+                    (
+                        value,
+                        Some(format!(
+                            "最近的 Git 提交（{}）：\n{}",
+                            path.unwrap_or("全仓库"),
+                            commits
+                        )),
+                    )
+                }
+                Err(error) => (json!({ "error": error.message() }), None),
+            }
+        }
+        "list_files" => {
+            let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let depth = args.get("depth").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+            match workspace::list_dir(ws, rel, depth) {
+                Ok(value) => {
+                    let mut lines = vec![format!(
+                        "目录 {}（{} 项{}）：",
+                        if rel.trim().is_empty() { "." } else { rel },
+                        value["count"].as_u64().unwrap_or(0),
+                        if value["truncated"].as_bool().unwrap_or(false) { "，已截断" } else { "" }
+                    )];
+                    if let Some(items) = value["entries"].as_array() {
+                        for item in items {
+                            let path = item["path"].as_str().unwrap_or("");
+                            let kind = item["type"].as_str().unwrap_or("file");
+                            if kind == "dir" {
+                                lines.push(format!("- {path}/"));
+                            } else {
+                                lines.push(format!(
+                                    "- {path} · {}",
+                                    crate::infra::workspace::human_size_bytes(
+                                        item["sizeBytes"].as_u64().unwrap_or(0)
+                                    )
+                                ));
+                            }
+                        }
+                    }
+                    (value, Some(lines.join("\n")))
+                }
+                Err(error) => (json!({ "path": rel, "error": error.message() }), None),
+            }
+        }
+        "read_file" => {
+            let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let offset = args.get("offset").and_then(|v| v.as_u64()).map(|v| v as u32);
+            let limit = args.get("limit").and_then(|v| v.as_u64()).map(|v| v as u32);
+            match workspace::read_file(ws, rel, offset, limit) {
+                Ok(value) => {
+                    // 记录读取时的指纹：写入前若发现文件被外部改动，就拒绝覆盖。
+                    if let Ok(abs) = ws.resolve(rel) {
+                        crate::infra::file_guard::observe(&abs);
+                    }
+                    let content = value["content"].as_str().unwrap_or("");
+                    let context = format!(
+                        "# {rel}（第 {}-{} 行 / 共 {} 行）\n{}",
+                        value["startLine"].as_u64().unwrap_or(1),
+                        value["endLine"].as_u64().unwrap_or(1),
+                        value["totalLines"].as_u64().unwrap_or(0),
+                        content
+                    );
+                    let preview: String = content.chars().take(4000).collect();
+                    (
+                        json!({
+                            "path": rel,
+                            "startLine": value["startLine"],
+                            "endLine": value["endLine"],
+                            "totalLines": value["totalLines"],
+                            "sizeBytes": value["sizeBytes"],
+                            "truncated": value["truncated"],
+                            "preview": preview,
+                        }),
+                        Some(context),
+                    )
+                }
+                Err(error) => (json!({ "path": rel, "error": error.message() }), None),
+            }
+        }
+        "search_files" => {
+            let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let glob = args.get("glob").and_then(|v| v.as_str());
+            let case_sensitive = args
+                .get("case_sensitive")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let context_lines = args
+                .get("context")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32);
+            match workspace::search_files(ws, query, glob, case_sensitive, None, context_lines) {
+                Ok(value) => {
+                    let mut lines = vec![format!(
+                        "搜索「{query}」命中 {} 处（扫描 {} 个文件）：",
+                        value["count"].as_u64().unwrap_or(0),
+                        value["scannedFiles"].as_u64().unwrap_or(0)
+                    )];
+                    if let Some(items) = value["matches"].as_array() {
+                        for item in items {
+                            // 带上下文时直接给「行号 | 代码」片段，模型无需再读整文件。
+                            match item["snippet"].as_str() {
+                                Some(snippet) if !snippet.trim().is_empty() => {
+                                    lines.push(format!(
+                                        "{}:{}\n{}",
+                                        item["path"].as_str().unwrap_or(""),
+                                        item["line"].as_u64().unwrap_or(0),
+                                        snippet
+                                    ));
+                                }
+                                _ => lines.push(format!(
+                                    "{}:{}: {}",
+                                    item["path"].as_str().unwrap_or(""),
+                                    item["line"].as_u64().unwrap_or(0),
+                                    item["text"].as_str().unwrap_or("")
+                                )),
+                            }
+                        }
+                    }
+                    (value, Some(lines.join("\n")))
+                }
+                Err(error) => (json!({ "query": query, "error": error.message() }), None),
+            }
+        }
+        "code_index" => {
+            let path = args.get("path").and_then(|v| v.as_str());
+            let query = args.get("query").and_then(|v| v.as_str());
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(80) as usize;
+            match workspace::code_index(ws, path, query, limit) {
+                Ok(value) => {
+                    let mut lines = vec![format!(
+                        "符号索引（{}，命中 {} 个 / 扫描 {} 个文件{}）：",
+                        match value["mode"].as_str() {
+                            Some("outline") => "文件大纲",
+                            _ => "符号检索",
+                        },
+                        value["count"].as_u64().unwrap_or(0),
+                        value["scannedFiles"].as_u64().unwrap_or(0),
+                        if value["truncated"].as_bool().unwrap_or(false) {
+                            "，已截断"
+                        } else {
+                            ""
+                        }
+                    )];
+                    if let Some(items) = value["symbols"].as_array() {
+                        for item in items {
+                            lines.push(format!(
+                                "- {}:{}  {} {}",
+                                item["path"].as_str().unwrap_or(""),
+                                item["line"].as_u64().unwrap_or(0),
+                                item["kind"].as_str().unwrap_or(""),
+                                item["name"].as_str().unwrap_or("")
+                            ));
+                        }
+                    }
+                    if value["count"].as_u64().unwrap_or(0) == 0 {
+                        lines.push(
+                            "没有匹配的符号。可以换个关键词，或改用 search_files 搜索文本（如调用点、字符串）。"
+                                .into(),
+                        );
+                    }
+                    (value, Some(lines.join("\n")))
+                }
+                Err(error) => (json!({ "error": error.message() }), None),
+            }
+        }
+        "find_references" => {
+            let symbol = args.get("symbol").and_then(|v| v.as_str()).unwrap_or("");
+            let path = args.get("path").and_then(|v| v.as_str());
+            let glob = args.get("glob").and_then(|v| v.as_str());
+            let include_definitions = args
+                .get("include_definitions")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let context = args
+                .get("context")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32);
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(80) as usize;
+            match workspace::find_references(
+                ws,
+                symbol,
+                path,
+                glob,
+                include_definitions,
+                context,
+                limit,
+            ) {
+                Ok(value) => {
+                    let mut lines = vec![format!(
+                        "符号「{symbol}」引用 {} 处（定义 {} / 调用 {}，扫描 {} 个文件{}）：",
+                        value["count"].as_u64().unwrap_or(0),
+                        value["definitions"].as_u64().unwrap_or(0),
+                        value["references"].as_u64().unwrap_or(0),
+                        value["scannedFiles"].as_u64().unwrap_or(0),
+                        if value["truncated"].as_bool().unwrap_or(false) {
+                            "，已截断"
+                        } else {
+                            ""
+                        }
+                    )];
+                    if let Some(items) = value["matches"].as_array() {
+                        for item in items {
+                            let kind = match item["kind"].as_str() {
+                                Some("definition") => "定义",
+                                _ => "引用",
+                            };
+                            lines.push(format!(
+                                "[{kind}] {}:{}:{}  {}",
+                                item["path"].as_str().unwrap_or(""),
+                                item["line"].as_u64().unwrap_or(0),
+                                item["column"].as_u64().unwrap_or(0),
+                                item["text"].as_str().unwrap_or("").trim()
+                            ));
+                        }
+                    }
+                    if value["count"].as_u64().unwrap_or(0) == 0 {
+                        lines.push(
+                            "没有找到该符号的引用。确认符号名拼写（只写标识符本身），或改用 search_files 搜索文本。".into(),
+                        );
+                    }
+                    (value, Some(lines.join("\n")))
+                }
+                Err(error) => (json!({ "symbol": symbol, "error": error.message() }), None),
+            }
+        }
+        "git_status" => {
+            let overview = workspace::git_overview(&ws.root);
+            let mut lines = vec![format!(
+                "Git 分支：{}（{}，{} 个改动，+{} -{}）",
+                if overview.branch.is_empty() { "未知" } else { &overview.branch },
+                if overview.is_repo { "Git 仓库" } else { &overview.message },
+                overview.changes.len(),
+                overview.added,
+                overview.removed,
+            )];
+            for change in overview.changes.iter().take(60) {
+                lines.push(format!(
+                    "- [{}] {}{} (+{} -{})",
+                    change.code,
+                    change.path,
+                    if change.staged { " [staged]" } else { "" },
+                    change.added,
+                    change.removed,
+                ));
+            }
+            let value = json!({
+                "isRepo": overview.is_repo,
+                "branch": overview.branch,
+                "count": overview.changes.len(),
+                "added": overview.added,
+                "removed": overview.removed,
+                "changes": overview.changes,
+                "message": overview.message,
+                "truncated": overview.truncated,
+            });
+            (value, Some(lines.join("\n")))
+        }
+        "git_diff" => {
+            let path = args.get("path").and_then(|v| v.as_str());
+            let staged = args.get("staged").and_then(|v| v.as_bool()).unwrap_or(false);
+            match workspace::git_diff_text(&ws.root, path, staged) {
+                Ok(diff) => {
+                    let truncated = diff.chars().count() > 24_000;
+                    let clipped: String = diff.chars().take(24_000).collect();
+                    let preview: String = diff.chars().take(4_000).collect();
+                    (
+                        json!({
+                            "path": path.unwrap_or(""),
+                            "staged": staged,
+                            "truncated": truncated,
+                            "diff": preview,
+                        }),
+                        Some(format!(
+                            "Git Diff（{}）：\n```diff\n{clipped}\n```",
+                            path.unwrap_or(if staged { "已暂存区" } else { "工作区" })
+                        )),
+                    )
+                }
+                Err(error) => (json!({ "path": path, "error": error.message() }), None),
+            }
+        }
+        other => (json!({ "error": format!("未知文件工具: {other}") }), None),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 子智能体：主智能体把一项只读调查整体委派出去，只把结论带回来
+// ---------------------------------------------------------------------------
+
+/// 子智能体自己最多能调几轮工具（再多的循环没有信息增益）。
+const SUBAGENT_MAX_ROUNDS: u32 = 12;
+/// 子智能体整体硬超时：一个任务挂住时不能拖死整轮对话。
+const SUBAGENT_TIMEOUT_SECS: u64 = 120;
+/// 回灌主模型的结论长度上限（字符）。
+const SUBAGENT_SUMMARY_LIMIT: usize = 6000;
+/// 同一轮里最多同时跑几个子智能体。
+const SUBAGENT_PARALLEL_LIMIT: usize = 2;
+
+/// 子智能体的运行结果。
+struct SubAgentOutcome {
+    summary: String,
+    rounds: u32,
+    files: Vec<String>,
+    truncated: bool,
+}
+
+/// 子智能体可用的工具定义：只保留只读调查类，写文件/执行命令一律不给。
+fn subagent_tool_defs() -> Value {
+    let allowed = [
+        "list_files",
+        "read_file",
+        "read_many_files",
+        "search_files",
+        "code_index",
+        "find_references",
+        "git_status",
+        "git_diff",
+        "git_log",
+    ];
+    let mut kept: Vec<Value> = agent_tool_defs(AgentPermission::Read)
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter(|item| {
+                    item.pointer("/function/name")
+                        .and_then(|value| value.as_str())
+                        .map(|name| allowed.contains(&name))
+                        .unwrap_or(false)
+                })
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    // 语言服务器是只读能力，交给子智能体可以显著降低「读错定义」的概率。
+    kept.extend(crate::infra::lsp::tool_definitions());
+    Value::Array(kept)
+}
+
+fn subagent_system_prompt(ws: &Workspace) -> String {
+    format!(
+        "你是主智能体派出的调查子智能体，上下文与主对话隔离，只负责完成被指派的只读调查。\n\
+         规则：\n\
+         - 只能用 list_files / read_file / search_files / code_index / find_references 查看工作区，不能写文件、不能执行命令。\n\
+         - 工作区根目录：{}\n\
+         - 先定位再精读：有 LSP 时优先 lsp_definition / lsp_references / lsp_hover；否则用 code_index 找定义、find_references 找调用点、search_files 找文本，再 read_file 看实现，不要盲目遍历目录。\n\
+         - 结论必须来自你实际读到的内容，不要臆测文件里有什么。\n\
+         - 完成后直接给出结论（中文、结构化、带文件路径与行号），不要复述任务、不要客套。",
+        ws.root.to_string_lossy()
+    )
+}
+
+/// 跑一个子智能体：独立上下文 + 只读工具 + 轮次上限，返回结论文本。
+async fn run_subagent(
+    task: &str,
+    max_rounds: u32,
+    ws: &Workspace,
+    adapter: &Arc<dyn EngineAdapter>,
+    settings: &crate::types::AppSettings,
+    cancel: &CancelToken,
+    progress: Option<&ToolProgressSink>,
+) -> AppResult<SubAgentOutcome> {
+    let tools = subagent_tool_defs();
+    let mut messages = vec![
+        ChatMessage::text("system", subagent_system_prompt(ws)),
+        ChatMessage::text("user", task),
+    ];
+    let mut files: Vec<String> = Vec::new();
+    let mut rounds = 0u32;
+    let mut summary = String::new();
+    let limit = max_rounds.clamp(1, SUBAGENT_MAX_ROUNDS);
+
+    for round in 0..=limit {
+        if cancel.is_cancelled() {
+            return Err(AppError::Cancelled);
+        }
+        rounds = round;
+        // 子智能体跑得久，把进度同步到卡片上，避免用户以为卡死。
+        if let Some(sink) = progress {
+            sink.send(
+                "stdout",
+                &format!("第 {} 轮调查 · 已查阅 {} 个文件\n", round + 1, files.len()),
+            );
+        }
+        // 最后一轮收回工具，逼它用已有结果给结论，避免无限查下去。
+        let last = round >= limit;
+        let request = ChatReq {
+            model: String::new(),
+            messages: &messages,
+            tools: if last { None } else { Some(&tools) },
+            max_tokens: (settings.max_tokens > 0).then_some(settings.max_tokens),
+            temperature: Some(settings.temperature),
+            top_p: Some(settings.top_p),
+            ..Default::default()
+        };
+        // 子智能体与主对话共用全局推理槽位：本地引擎一次只能服务一个请求。
+        // 只在真正推理的瞬间占槽，工具执行期间释放。
+        let done = {
+            let _infer_guard = crate::engine::adapter::acquire_inference_slot().await;
+            adapter.chat_once(&request, cancel).await?
+        };
+        let calls: Vec<Value> = done
+            .tool_calls
+            .as_ref()
+            .and_then(|value| value.as_array())
+            .cloned()
+            .unwrap_or_default();
+        if calls.is_empty() {
+            summary = done.content.trim().to_string();
+            break;
+        }
+        messages.push(ChatMessage {
+            role: "assistant".into(),
+            content: done.content.clone(),
+            images: None,
+            tool_calls: done.tool_calls.clone(),
+            tool_call_id: None,
+        });
+        for (index, call) in calls.iter().enumerate() {
+            let name = normalize_tool_name(
+                call.pointer("/function/name")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or(""),
+            );
+            // 严格后端要求 tool 消息的 id 与 assistant 侧一致；模型没给就补一个。
+            let call_id = call
+                .get("id")
+                .and_then(|value| value.as_str())
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("sub_call_{round}_{index}"));
+            let (payload, context) =
+                match parse_tool_arguments(call.pointer("/function/arguments")) {
+                    Ok((args, _note)) => {
+                        if is_fs_tool(&name) {
+                            if name == "read_file" {
+                                if let Some(path) = args.get("path").and_then(|v| v.as_str()) {
+                                    let path = path.trim();
+                                    if !path.is_empty() && !files.iter().any(|item| item == path) {
+                                        files.push(path.to_string());
+                                    }
+                                }
+                            }
+                            exec_fs_tool(&name, &args, ws)
+                        } else {
+                            (
+                                json!({ "error": format!("子智能体只能使用只读工具，{name} 不可用") }),
+                                None,
+                            )
+                        }
+                    }
+                    Err(reason) => (
+                        json!({ "error": format!("参数无法解析：{reason}") }),
+                        None,
+                    ),
+                };
+            messages.push(ChatMessage {
+                role: "tool".into(),
+                // context 更适合模型阅读；没有 context 时退回结构化结果。
+                content: context.unwrap_or_else(|| payload.to_string()),
+                images: None,
+                tool_calls: None,
+                tool_call_id: Some(call_id),
+            });
+        }
+    }
+
+    if summary.is_empty() {
+        // 轮次用尽仍未给结论：退回最后一条正文，别让主模型收到空结果。
+        summary = messages
+            .iter()
+            .rev()
+            .find(|message| message.role == "assistant" && !message.content.trim().is_empty())
+            .map(|message| message.content.trim().to_string())
+            .unwrap_or_else(|| "子智能体没有给出结论（可能一直在调工具或提前结束）。".to_string());
+    }
+    let truncated = summary.chars().count() > SUBAGENT_SUMMARY_LIMIT;
+    if truncated {
+        summary = summary.chars().take(SUBAGENT_SUMMARY_LIMIT).collect::<String>();
+        summary.push_str("\n…（结论过长，已截断）");
+    }
+    Ok(SubAgentOutcome {
+        summary,
+        rounds,
+        files,
+        truncated,
+    })
+}
+
+/// 单个工具的实际执行：返回（UI 结果卡片, 回灌模型的上下文文本）。
+/// progress：执行期实时输出通道，None 表示不推送（测试/后台调用）。
+/// engine：子智能体复用本轮引擎跑自己的循环，None 时 delegate_task 不可用。
+async fn exec_tool(
+    name: &str,
+    args: &Value,
+    workspace: Option<&Workspace>,
+    http: &reqwest::Client,
+    settings: &crate::types::AppSettings,
+    cancel: &CancelToken,
+    engine: Option<&Arc<dyn EngineAdapter>>,
+    progress: Option<&ToolProgressSink>,
+    state: Option<&AppState>,
+    session_id: Option<&str>,
+) -> (Value, Option<String>) {
+    // 第三方 MCP 工具：走独立 stdio 客户端，结果正文同时回灌给模型与前端卡片。
+    if name.starts_with("mcp__") {
+        return match crate::infra::mcp::call_tool(name, args).await {
+            Ok((text, is_error)) => {
+                let value = json!({
+                    "server": name.split("__").nth(1).unwrap_or(""),
+                    "tool": name.split("__").nth(2).unwrap_or(""),
+                    "content": text,
+                    "isError": is_error,
+                });
+                let context = if is_error {
+                    format!("MCP 工具 {name} 报告失败：{text}")
+                } else {
+                    format!("MCP 工具 {name} 返回：{text}")
+                };
+                (value, Some(context))
+            }
+            Err(error) => {
+                let message = error.message();
+                (
+                    json!({ "tool": name, "error": message }),
+                    Some(format!("MCP 工具 {name} 调用失败：{message}")),
+                )
+            }
+        };
+    }
+    // 文件类工具在这里直接返回，匹配分支里不再重复实现。
+    if is_fs_tool(name) {
+        return match workspace {
+            Some(ws) => exec_fs_tool(name, args, ws),
+            None => (
+                json!({ "error": "当前会话没有设置工作区，请先在右栏选择文件夹" }),
+                None,
+            ),
+        };
+    }
+            let mut context: Option<String> = None;
+            let result = match name {
+                "memory_write" => {
+                    let category = args
+                        .get("category")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or("context");
+                    let content = args
+                        .get("content")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or("");
+                    match workspace {
+                        Some(ws) => {
+                            match crate::infra::project_memory::append(ws, category, content) {
+                                Ok(value) => {
+                                    let skipped = value["skipped"].as_bool().unwrap_or(false);
+                                    context = Some(if skipped {
+                                        "项目记忆里已有相同内容，未重复写入。".to_string()
+                                    } else {
+                                        format!(
+                                            "已写入项目记忆 .foru/MEMORY.md（{}）。此文件会在后续会话自动注入，用户可以随时查看和修改。",
+                                            category
+                                        )
+                                    });
+                                    value
+                                }
+                                Err(error) => json!({ "error": error.message() }),
+                            }
+                        }
+                        None => json!({ "error": "当前会话没有设置工作区，无法写入项目记忆" }),
+                    }
+                }
                 "get_time" => {
                     let now = chrono::Local::now();
                     json!({
@@ -841,7 +4235,9 @@ async fn execute_tools(
                         )
                         .await
                         {
-                            Ok(result) => result?,
+                            // 扁平化两层 Result：cancellable 包了一层，搜索本身还是一层。
+                            // 取消由上层的 cancel 检查统一上抛，这里只把失败转成错误卡片。
+                            Ok(result) => result.and_then(|items| items),
                             Err(_) => Err(AppError::Engine(format!(
                                 "联网搜索超过 {TOOL_TIMEOUT_SECS} 秒，已跳过该来源"
                             ))),
@@ -868,22 +4264,516 @@ async fn execute_tools(
                         }
                     }
                 }
+                "web_fetch" => {
+                    let url = args
+                        .get("url")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let max_chars = args
+                        .get("max_chars")
+                        .and_then(|value| value.as_u64())
+                        .unwrap_or(12_000) as usize;
+                    let timeout_secs = TOOL_TIMEOUT_SECS + 5;
+                    let fetched = match tokio::time::timeout(
+                        Duration::from_secs(timeout_secs),
+                        cancellable(
+                            cancel,
+                            crate::infra::web_search::fetch_page(&url, max_chars),
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(result) => result.and_then(|pair| pair),
+                        Err(_) => Err(AppError::Engine(format!(
+                            "抓取页面超过 {timeout_secs} 秒，已跳过"
+                        ))),
+                    };
+                    match fetched {
+                        Ok((final_url, text)) => {
+                            let chars = text.chars().count();
+                            context = Some(format!(
+                                "网页正文（{final_url}）：\n{text}\n\n阅读完成后直接回答，不要重复抓取同一页面。"
+                            ));
+                            json!({
+                                "url": url,
+                                "finalUrl": final_url,
+                                "chars": chars,
+                                "preview": text.chars().take(2000).collect::<String>(),
+                            })
+                        }
+                        Err(error) => json!({ "url": url, "error": error.message() }),
+                    }
+                }
+                "update_plan" => {
+                    let raw_steps = args
+                        .get("steps")
+                        .and_then(|v| v.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    let mut steps = Vec::new();
+                    for item in raw_steps.iter().take(20) {
+                        let title = item
+                            .get("title")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim();
+                        if title.is_empty() {
+                            continue;
+                        }
+                        let status = match item.get("status").and_then(|v| v.as_str()) {
+                            Some("completed") => "completed",
+                            Some("in_progress") => "in_progress",
+                            _ => "pending",
+                        };
+                        steps.push(json!({ "title": title, "status": status }));
+                    }
+                    let completed = steps
+                        .iter()
+                        .filter(|s| s["status"].as_str() == Some("completed"))
+                        .count();
+                    let total = steps.len();
+                    let mut lines = vec![format!("当前计划（{completed}/{total} 已完成）：")];
+                    for (index, step) in steps.iter().enumerate() {
+                        let mark = match step["status"].as_str() {
+                            Some("completed") => "✓",
+                            Some("in_progress") => "▶",
+                            _ => "○",
+                        };
+                        lines.push(format!(
+                            "{mark} {}. {}",
+                            index + 1,
+                            step["title"].as_str().unwrap_or("")
+                        ));
+                    }
+                    context = Some(lines.join("\n"));
+                    json!({ "steps": steps, "total": total, "completed": completed })
+                }
+                "write_file" => {
+                    let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                    let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                    match workspace {
+                        Some(ws) => match workspace::write_file(ws, rel, content) {
+                            Ok(value) => {
+                                context = Some(format!(
+                                    "已{}文件 {rel}（{} 字节）{}",
+                                    if value["action"].as_str() == Some("created") { "创建" } else { "覆盖" },
+                                    value["bytes"].as_u64().unwrap_or(0),
+                                    value["backup"]
+                                        .as_str()
+                                        .map(|p| format!("；原文件备份：{p}"))
+                                        .unwrap_or_default()
+                                ));
+                                value
+                            }
+                            Err(error) => json!({ "path": rel, "error": error.message() }),
+                        },
+                        None => json!({ "error": "当前会话没有设置工作区，请先在右栏选择文件夹" }),
+                    }
+                }
+                "edit_file" => {
+                    let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                    // 优先使用 edits 批量编辑；老式单处参数保持兼容。
+                    let ops: Vec<workspace::EditOp> = match args
+                        .get("edits")
+                        .and_then(|v| v.as_array())
+                        .filter(|items| !items.is_empty())
+                    {
+                        Some(items) => items
+                            .iter()
+                            .filter_map(|item| {
+                                let old = item.get("old_string").and_then(|v| v.as_str())?;
+                                if old.is_empty() {
+                                    return None;
+                                }
+                                Some(workspace::EditOp {
+                                    old: old.to_string(),
+                                    new: item
+                                        .get("new_string")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                        .to_string(),
+                                    replace_all: item
+                                        .get("replace_all")
+                                        .and_then(|v| v.as_bool())
+                                        .unwrap_or(false),
+                                })
+                            })
+                            .collect(),
+                        None => vec![workspace::EditOp {
+                            old: args
+                                .get("old_string")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            new: args
+                                .get("new_string")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            replace_all: args
+                                .get("replace_all")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false),
+                        }],
+                    };
+                    match workspace {
+                        Some(ws) => match workspace::edit_file_ops(ws, rel, &ops) {
+                            Ok(value) => {
+                                let note = value["fallback"]
+                                    .as_str()
+                                    .map(|reason| format!("；{reason}"))
+                                    .unwrap_or_default();
+                                context = Some(format!(
+                                    "已修改 {rel}（{} 处替换，{} 组编辑）{note}\n{}",
+                                    value["replacements"].as_u64().unwrap_or(1),
+                                    ops.len(),
+                                    value["diff"].as_str().unwrap_or("")
+                                ));
+                                value
+                            }
+                            Err(error) => json!({ "path": rel, "error": error.message() }),
+                        },
+                        None => json!({ "error": "当前会话没有设置工作区，请先在右栏选择文件夹" }),
+                    }
+                }
+                "apply_patch" => {
+                    let patches: Vec<workspace::PatchOp> = args
+                        .get("patches")
+                        .and_then(|v| v.as_array())
+                        .map(|items| {
+                            items
+                                .iter()
+                                .filter_map(|item| {
+                                    let path = item
+                                        .get("path")
+                                        .and_then(|v| v.as_str())
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())?
+                                        .to_string();
+                                    let edits: Vec<workspace::EditOp> = item
+                                        .get("edits")
+                                        .and_then(|v| v.as_array())
+                                        .map(|ops| {
+                                            ops.iter()
+                                                .filter_map(|op| {
+                                                    let old = op
+                                                        .get("old_string")
+                                                        .and_then(|v| v.as_str())?;
+                                                    if old.is_empty() {
+                                                        return None;
+                                                    }
+                                                    Some(workspace::EditOp {
+                                                        old: old.to_string(),
+                                                        new: op
+                                                            .get("new_string")
+                                                            .and_then(|v| v.as_str())
+                                                            .unwrap_or("")
+                                                            .to_string(),
+                                                        replace_all: op
+                                                            .get("replace_all")
+                                                            .and_then(|v| v.as_bool())
+                                                            .unwrap_or(false),
+                                                    })
+                                                })
+                                                .collect()
+                                        })
+                                        .unwrap_or_default();
+                                    if !edits.is_empty() {
+                                        return Some(workspace::PatchOp::Edits { path, edits });
+                                    }
+                                    item.get("content")
+                                        .and_then(|v| v.as_str())
+                                        .map(|content| workspace::PatchOp::Write {
+                                            path,
+                                            content: content.to_string(),
+                                        })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if patches.is_empty() {
+                        json!({ "error": "patches 为空或格式不对：每项需要 path，并给出 edits 或 content" })
+                    } else {
+                        match workspace {
+                            Some(ws) => match workspace::apply_patch(ws, &patches) {
+                                Ok(value) => {
+                                    let mut lines = vec![format!(
+                                        "已应用 {} 个文件的补丁（+{} -{}）：",
+                                        value["total"].as_u64().unwrap_or(0),
+                                        value["added"].as_u64().unwrap_or(0),
+                                        value["removed"].as_u64().unwrap_or(0)
+                                    )];
+                                    if let Some(files) = value["files"].as_array() {
+                                        for file in files {
+                                            lines.push(format!(
+                                                "- {}（{}，+{} -{}）",
+                                                file["path"].as_str().unwrap_or(""),
+                                                match file["action"].as_str() {
+                                                    Some("created") => "新建",
+                                                    Some("overwritten") => "覆盖",
+                                                    _ => "修改",
+                                                },
+                                                file["added"].as_u64().unwrap_or(0),
+                                                file["removed"].as_u64().unwrap_or(0)
+                                            ));
+                                        }
+                                    }
+                                    let diff = value["diff"].as_str().unwrap_or("");
+                                    if !diff.trim().is_empty() {
+                                        lines.push(diff.to_string());
+                                    }
+                                    context = Some(lines.join("\n"));
+                                    value
+                                }
+                                Err(error) => json!({ "error": error.message() }),
+                            },
+                            None => json!({ "error": "当前会话没有设置工作区，请先在右栏选择文件夹" }),
+                        }
+                    }
+                }
+                "delete_file" => {
+                    let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                    match workspace {
+                        Some(ws) => match workspace::delete_file(ws, rel) {
+                            Ok(value) => {
+                                context = Some(format!(
+                                    "已删除文件 {rel}（原文件已备份：{}）",
+                                    value["backup"].as_str().unwrap_or("无")
+                                ));
+                                value
+                            }
+                            Err(error) => json!({ "path": rel, "error": error.message() }),
+                        },
+                        None => json!({ "error": "当前会话没有设置工作区，请先在右栏选择文件夹" }),
+                    }
+                }
+                "move_file" | "copy_file" => {
+                    let from = args
+                        .get("from")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    let to = args
+                        .get("to")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    match workspace {
+                        Some(ws) => {
+                            let outcome = if name == "move_file" {
+                                workspace::move_file(ws, from, to)
+                            } else {
+                                workspace::copy_file(ws, from, to)
+                            };
+                            match outcome {
+                                Ok(value) => {
+                                    let note = value["backup"]
+                                        .as_str()
+                                        .map(|path| format!("；目标原内容已备份：{path}"))
+                                        .unwrap_or_default();
+                                    context = Some(format!(
+                                        "已{} {from} → {to}{note}",
+                                        if name == "move_file" { "移动" } else { "复制" }
+                                    ));
+                                    value
+                                }
+                                Err(error) => {
+                                    json!({ "from": from, "path": to, "error": error.message() })
+                                }
+                            }
+                        }
+                        None => json!({ "error": "当前会话没有设置工作区，请先在右栏选择文件夹" }),
+                    }
+                }
+                "make_dir" => {
+                    let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    match workspace {
+                        Some(ws) => match workspace::make_dir(ws, rel) {
+                            Ok(value) => {
+                                context = Some(format!(
+                                    "{}目录 {rel}",
+                                    if value["action"].as_str() == Some("created") {
+                                        "已创建"
+                                    } else {
+                                        "目录已存在："
+                                    }
+                                ));
+                                value
+                            }
+                            Err(error) => json!({ "path": rel, "error": error.message() }),
+                        },
+                        None => json!({ "error": "当前会话没有设置工作区，请先在右栏选择文件夹" }),
+                    }
+                }
+                "delegate_task" => {
+                    let task = args
+                        .get("task")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let max_rounds = args
+                        .get("max_rounds")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(6)
+                        .min(SUBAGENT_MAX_ROUNDS as u64) as u32;
+                    if task.is_empty() {
+                        json!({ "error": "任务描述为空，请写清要调查什么" })
+                    } else {
+                        match (workspace, engine) {
+                            (None, _) => {
+                                json!({ "error": "当前会话没有设置工作区，请先在右栏选择文件夹" })
+                            }
+                            (_, None) => json!({ "error": "当前引擎未就绪，无法委派子智能体" }),
+                            (Some(ws), Some(engine)) => {
+                                let started = Instant::now();
+                                // 外层硬超时：子智能体内部的循环再多，也不能卡死整轮对话。
+                                let outcome = tokio::time::timeout(
+                                    Duration::from_secs(SUBAGENT_TIMEOUT_SECS),
+                                    run_subagent(
+                                        &task,
+                                        max_rounds,
+                                        ws,
+                                        engine,
+                                        settings,
+                                        cancel,
+                                        progress,
+                                    ),
+                                )
+                                .await;
+                                match outcome {
+                                    Ok(Ok(done)) => {
+                                        let mut text = format!(
+                                            "# 子智能体结论（任务：{task}）\n轮次：{} · 查阅文件：{} 个",
+                                            done.rounds,
+                                            done.files.len()
+                                        );
+                                        if !done.files.is_empty() {
+                                            text.push_str(&format!("（{}）", done.files.join("、")));
+                                        }
+                                        text.push('\n');
+                                        text.push_str(&done.summary);
+                                        context = Some(text);
+                                        json!({
+                                            "task": task,
+                                            "rounds": done.rounds,
+                                            // 与 apply_patch 的 files（对象数组）区分开，这里是读过路径的字符串数组。
+                                            "filesRead": done.files,
+                                            "summary": done.summary,
+                                            "truncated": done.truncated,
+                                            "durationMs": started.elapsed().as_millis() as u64,
+                                        })
+                                    }
+                                    Ok(Err(error)) => {
+                                        json!({ "task": task, "error": error.message() })
+                                    }
+                                    Err(_) => json!({
+                                        "task": task,
+                                        "error": format!(
+                                            "子智能体超时（{SUBAGENT_TIMEOUT_SECS} 秒）已终止；可缩小任务范围后重试"
+                                        ),
+                                    }),
+                                }
+                            }
+                        }
+                    }
+                }
+                "run_command" => {
+                    let command = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
+                    let timeout = args
+                        .get("timeout_secs")
+                        .and_then(|v| v.as_u64())
+                        .map(|v| v as u32);
+                    match workspace {
+                        Some(ws) => {
+                            // 取消时立即丢下 run_command future；子进程设置了
+                            // kill_on_drop，Stop 能真正杀掉正在跑的命令。
+                            // 有进度通道时边走边推 stdout/stderr，卡片实时滚动。
+                            let sink = progress.cloned();
+                            let outcome = crate::engine::adapter::cancellable(cancel, async {
+                                match sink.as_ref() {
+                                    Some(sink) => {
+                                        workspace::run_command_stream(
+                                            ws,
+                                            command,
+                                            timeout,
+                                            |stream, chunk| sink.send(stream, chunk),
+                                        )
+                                        .await
+                                    }
+                                    None => workspace::run_command(ws, command, timeout).await,
+                                }
+                            })
+                            .await;
+                            match outcome {
+                                Ok(Ok(value)) => {
+                                    let mut text = format!(
+                                        "$ {command}\n退出码：{}  用时：{} ms{}\n",
+                                        value["exitCode"].as_i64().map(|v| v.to_string()).unwrap_or_else(|| "无".into()),
+                                        value["durationMs"].as_u64().unwrap_or(0),
+                                        if value["timedOut"].as_bool().unwrap_or(false) { "（已超时终止）" } else { "" }
+                                    );
+                                    if let Some(stdout) = value["stdout"].as_str() {
+                                        if !stdout.trim().is_empty() {
+                                            text.push_str("\n[stdout]\n");
+                                            text.push_str(stdout);
+                                        }
+                                    }
+                                    if let Some(stderr) = value["stderr"].as_str() {
+                                        if !stderr.trim().is_empty() {
+                                            text.push_str("\n[stderr]\n");
+                                            text.push_str(stderr);
+                                        }
+                                    }
+                                    context = Some(text);
+                                    value
+                                }
+                                Ok(Err(error)) => {
+                                    json!({ "command": command, "error": error.message() })
+                                }
+                                Err(error) => {
+                                    json!({ "command": command, "error": error.message() })
+                                }
+                            }
+                        }
+                        None => json!({ "error": "当前会话没有设置工作区，请先在右栏选择文件夹" }),
+                    }
+                }
+                "lsp_definition" | "lsp_references" | "lsp_hover" | "lsp_document_symbols"
+                | "lsp_workspace_symbols" | "lsp_diagnostics" => {
+                    match workspace {
+                        Some(ws) => {
+                            match crate::infra::lsp::call_tool(name, args, ws).await {
+                                Ok((value, text)) => {
+                                    context = Some(text);
+                                    value
+                                }
+                                Err(error) => json!({ "tool": name, "error": error.message() }),
+                            }
+                        }
+                        None => json!({ "error": "当前会话没有设置工作区，LSP 无法定位文件" }),
+                    }
+                }
+                "worktree_list" | "worktree_status" | "worktree_diff" | "worktree_create"
+                | "worktree_switch" | "worktree_merge" | "worktree_remove" => {
+                    match (state, session_id) {
+                        (Some(state), Some(session_id)) => {
+                            match crate::commands::worktree::agent_call(state, session_id, name, args).await {
+                                Ok((value, text)) => {
+                                    context = Some(text);
+                                    value
+                                }
+                                Err(error) => json!({ "tool": name, "error": error.message() }),
+                            }
+                        }
+                        _ => json!({ "error": "当前上下文没有会话信息，无法操作 git worktree" }),
+                    }
+                }
                 other => json!({ "error": format!("本地未实现工具: {other}") }),
-            }
             };
-            let mut entry = json!({
-                "id": id,
-                "name": name,
-                "arguments": args,
-                "result": result,
-            });
-            if let Some(context) = context {
-                entry["context"] = json!(context);
-            }
-            results.push(entry);
-        }
-    }
-    Ok(Value::Array(results))
+    (result, context)
 }
 
 fn build_system_prompt(settings: &crate::types::AppSettings) -> String {
@@ -907,6 +4797,85 @@ fn build_rag_block(rag: &[(String, f32)]) -> Option<String> {
     Some(block)
 }
 
+/// 计划持久化键前缀：每个会话一份，重启后模型仍知道走到哪一步。
+const PLAN_KEY_PREFIX: &str = "agent_plan:";
+
+fn plan_key(session_id: &str) -> String {
+    format!("{PLAN_KEY_PREFIX}{session_id}")
+}
+
+/// 把本轮 update_plan 的结果写入 kv。
+/// 同一轮可能多次更新计划，取最后一次；写入失败不影响对话，只丢一份进度。
+async fn persist_plan(state: &AppState, session_id: &str, results: &Value) -> AppResult<()> {
+    let Some(items) = results.as_array() else {
+        return Ok(());
+    };
+    let mut steps: Option<Value> = None;
+    for item in items {
+        if item.get("name").and_then(|v| v.as_str()) != Some("update_plan") {
+            continue;
+        }
+        if let Some(value) = item.pointer("/result/steps") {
+            if value.as_array().map(|list| !list.is_empty()).unwrap_or(false) {
+                steps = Some(value.clone());
+            }
+        }
+    }
+    let Some(steps) = steps else {
+        return Ok(());
+    };
+    let payload = json!({
+        "steps": steps,
+        "updatedAt": crate::infra::fsutil::now_ms(),
+    })
+    .to_string();
+    let key = plan_key(session_id);
+    let db = state.db.clone();
+    db::call(&db, move |conn| db::kv_set(conn, &key, &payload)).await
+}
+
+/// 读取上次保存的计划步骤。
+async fn load_plan(state: &AppState, session_id: &str) -> Option<Vec<Value>> {
+    let key = plan_key(session_id);
+    let db = state.db.clone();
+    let raw = db::call(&db, move |conn| db::kv_get(conn, &key))
+        .await
+        .ok()??;
+    let value: Value = serde_json::from_str(&raw).ok()?;
+    let steps = value.get("steps")?.as_array()?.clone();
+    if steps.is_empty() {
+        None
+    } else {
+        Some(steps)
+    }
+}
+
+/// 计划段落：告诉模型上次的进度，避免每轮重建计划或重做已完成步骤。
+fn plan_block(steps: &[Value]) -> Option<String> {
+    if steps.is_empty() {
+        return None;
+    }
+    let mut lines = vec![String::from(
+        "## 当前任务计划（上次保存的进度；已完成的不重做，未完成的继续推进，状态变化后调用 update_plan 更新）",
+    )];
+    for (index, step) in steps.iter().take(20).enumerate() {
+        let title = step.get("title").and_then(|v| v.as_str()).unwrap_or("");
+        if title.is_empty() {
+            continue;
+        }
+        let mark = match step.get("status").and_then(|v| v.as_str()) {
+            Some("completed") => "[x]",
+            Some("in_progress") => "[>]",
+            _ => "[ ]",
+        };
+        lines.push(format!("{mark} {}. {title}", index + 1));
+    }
+    if lines.len() == 1 {
+        return None;
+    }
+    Some(lines.join("\n"))
+}
+
 #[tauri::command]
 pub async fn chat_send(
     state: State<'_, AppState>,
@@ -924,6 +4893,8 @@ pub async fn chat_send(
     thinking_effort: Option<String>,
     // 前端按消息 id 提供的降采样历史图片，覆盖数据库里的原始大图。
     history_images: Option<HashMap<String, Vec<String>>>,
+    // 用户用 @ 显式点名的文件（工作区相对路径）：内容随本轮请求一起注入。
+    workspace_refs: Option<Vec<String>>,
 ) -> AppResult<()> {
     // 全程守卫：覆盖校验失败 / 加载超时等早退路径，确保早到取消标记与
     // turn→令牌映射都被清理，不会污染复用同一 turnId 的后续请求。
@@ -934,13 +4905,30 @@ pub async fn chat_send(
     // 全局停止代次快照：加载/排队窗口尚未创建 CancelToken，
     // 只能靠代次变化立即响应停止。
     let start_cancel_epoch = state.global_cancel_epoch.load(Ordering::SeqCst);
+    let turn_started = Instant::now();
 
     let content = content.trim().to_string();
-    // 允许「只有图片、没有文字」的消息（视觉提问）；但两者不能同时为空。
+    // 「继续执行」续跑标记：前端续跑按钮发送这个前缀，后端据此注入明确的
+    // 续跑指令，让模型从已有工具结果继续，而不是把上一段工作重做一遍。
+    // 用不可见前缀而非纯文本匹配，避免用户正常说「继续执行」被误判。
+    let is_resume = content.starts_with(CONTINUE_MARKER);
+    let content = if is_resume {
+        content[CONTINUE_MARKER.len()..].trim().to_string()
+    } else {
+        content
+    };
+    // 允许「只有图片、没有文字」的消息（视觉提问）与纯续跑（无文字但有历史轨迹）；
+    // 但两者不能同时为空。
     let images = images.unwrap_or_default();
-    if content.is_empty() && images.is_empty() {
+    if content.is_empty() && images.is_empty() && !is_resume {
         return Err(AppError::Config("请输入消息或添加图片".into()));
     }
+    // 纯续跑没有可见正文，落库时用占位文案，保证消息 bubble 有内容。
+    let stored_content = if content.is_empty() {
+        "继续执行未完成的任务".to_string()
+    } else {
+        content.clone()
+    };
     if content.chars().count() > MAX_MESSAGE_CHARS {
         return Err(AppError::Config(format!(
             "消息过长（上限 {MAX_MESSAGE_CHARS} 字符）"
@@ -1114,7 +5102,7 @@ pub async fn chat_send(
         .clamp(4, HISTORY_MESSAGES_LIMIT as u32) as usize;
     let db = state.db.clone();
     let sid = session_id.clone();
-    let user_content = content.clone();
+    let user_content = stored_content.clone();
     let user_images_json = images_json.clone();
     let user_attachment_ids_json = attachment_ids_json.clone();
     let (history, stored_summary) = db::call(&db, move |conn| {
@@ -1137,6 +5125,7 @@ pub async fn chat_send(
             images_json: user_images_json,
             attachment_ids_json: user_attachment_ids_json,
             model: None,
+            elapsed_ms: None,
         };
         store::insert_message(conn, &message)?;
         if session.title == "新对话" {
@@ -1179,6 +5168,105 @@ pub async fn chat_send(
     };
 
     let capabilities = state.engine.capabilities();
+
+    // ---- 本地工作区 / Agent 模式 ----
+    // 工作区属于会话级控制，不受「跟随全局」影响：用户选了文件夹就应该一直生效。
+    // 若会话切换到了隔离 worktree，实际根目录在构造 Workspace 时替换。
+    let workspace_root = session_cfg.workspace_path.trim().to_string();
+    let agent_permission = AgentPermission::parse(&session_cfg.agent_permission);
+    let agent_enabled = session_cfg.agent_mode && !workspace_root.is_empty();
+    let workspace = if workspace_root.is_empty() {
+        None
+    } else {
+        let configured = std::path::PathBuf::from(&workspace_root);
+        if configured.is_dir() {
+            match crate::infra::worktree::resolve_workspace_root(
+                &configured,
+                &session_cfg.active_worktree,
+                &state.paths.data_dir,
+            ) {
+                Ok(root) => Some(Workspace {
+                    root,
+                    permission: agent_permission,
+                    max_files: settings.agent_max_index_files.clamp(20, 5000) as usize,
+                    max_read_bytes: settings.agent_max_read_kb.clamp(8, 2048) as usize * 1024,
+                    max_shell_secs: settings.agent_shell_timeout_secs.clamp(1, 600) as u64,
+                    extra_excludes: settings.agent_excluded_dirs.clone(),
+                    backup_dir: state
+                        .paths
+                        .data_dir
+                        .join("workspace-backups")
+                        .join(&session_id),
+                }),
+                Err(error) => {
+                    log::warn!("会话 {session_id} 的隔离工作区不可用：{}", error.message());
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    };
+    // 内置文本工具协议：只在「开了智能体 + 模型没有原生 tools + 用户没关」时接管。
+    // 工具目录提前构造，system 提示与实际白名单共用同一份定义，避免提示里有、
+    // 执行时却没有（或反过来）导致小模型反复幻觉工具名。
+    let builtin_tools = agent_enabled && !capabilities.tools && settings.agent_builtin_tools;
+    let builtin_tool_values: Vec<Value> = if builtin_tools {
+        let mut values = Vec::new();
+        if settings.search_enabled {
+            values.push(web_search_tool_def());
+            values.push(web_fetch_tool_def());
+        }
+        if let Some(array) = agent_tool_defs(agent_permission).as_array() {
+            values.extend(array.iter().cloned());
+        }
+        if agent_enabled {
+            append_integration_tool_defs(&mut values, agent_permission, workspace.as_ref());
+        }
+        values.extend(crate::infra::mcp::tool_definitions(agent_permission.can_write()));
+        values
+    } else {
+        Vec::new()
+    };
+    // 清单生成要遍历目录，放到 blocking 线程，避免卡住 async 运行时。
+    let workspace_manifest = match workspace.as_ref() {
+        Some(ws) => {
+            let root = ws.root.clone();
+            let max_files = ws.max_files;
+            let extra = ws.extra_excludes.clone();
+            let permission = ws.permission;
+            // 内置协议下模型虽然没原生 tools，但工具链是真实可用的，
+            // 工作区说明必须按「可用」来写，否则会告诉模型不能改文件。
+            let tools_supported = capabilities.tools || builtin_tools;
+            let enabled = agent_enabled;
+            tokio::task::spawn_blocking(move || {
+                workspace::build_manifest(
+                    &root,
+                    max_files,
+                    &extra,
+                    permission,
+                    tools_supported,
+                    enabled,
+                )
+            })
+            .await
+            .ok()
+        }
+        None => None,
+    };
+
+    // 项目规则文件（AGENTS.md / .foru/rules 等）：与清单一起注入 system，
+    // 让模型遵守仓库约定，而不是每轮靠用户口头交代。
+    let project_rules = match workspace.as_ref() {
+        Some(ws) => {
+            let root = ws.root.clone();
+            tokio::task::spawn_blocking(move || workspace::project_rules(&root))
+                .await
+                .unwrap_or_default()
+        }
+        None => Vec::new(),
+    };
+
     let mut messages = Vec::with_capacity(history.len() + 3);
     // 原生默认模式：不注入 system 消息（与终端 `ollama run` 一致）。
     // 自定义模式：注入用户配置的 system prompt（不含 RAG——见 build_rag_block）。
@@ -1192,8 +5280,128 @@ pub async fn chat_send(
     }
     // 搜索提示必须与工具定义同时出现。否则提示词要求"必须调用 web_search"，
     // 却没有给模型工具，只会诱导它编造搜索结果。
-    if settings.search_enabled && capabilities.tools {
+    if settings.search_enabled && (capabilities.tools || builtin_tools) {
         system_parts.push(crate::constants::SEARCH_SYSTEM_HINT.to_string());
+    }
+    // 工作区信息注入 system：每轮内容稳定，不会破坏历史前缀缓存；
+    // 即使 RAG 没命中，模型也能看到真实文件清单，不会再让用户粘贴代码。
+    if let Some(manifest) = workspace_manifest.as_deref() {
+        system_parts.push(workspace::system_block(
+            manifest,
+            agent_permission,
+            capabilities.tools || builtin_tools,
+            agent_enabled,
+        ));
+    }
+    // 防幻觉硬约束：本地小模型经常「口嗨」——没调工具就说文件已创建，甚至生成
+    // 假的本地预览链接。无论是否启用智能体，都必须让模型清楚自己的真实能力边界，
+    // 并且只有在真实写入后才允许声称完成。这与实际暴露的工具集合保持一致：
+    // 有写入工具时强调「先写再说完成」，没有写入工具时直接封死所有文件操作话术。
+    if agent_enabled && workspace.is_some() && (capabilities.tools || builtin_tools) {
+        system_parts.push(
+            "诚实规则：只有真实调用了写入工具（write_file / edit_file / apply_patch）并成功返回后，\
+才能向用户声称文件已创建或修改；没有执行任何写入工具时，绝不能声称已完成任何文件操作。\
+不要编造指向本地文件的链接或「点击预览」地址——本应用没有本地网页预览能力，\
+用户点击一个不存在的链接会直接损害信任。如需展示结果，直接引用已写入的文件路径即可。"
+                .to_string(),
+        );
+    } else {
+        system_parts.push(
+            "能力边界（必须严格遵守）：本会话当前没有可用的文件工具，你不能创建、修改或删除任何文件，\
+也不能执行任何命令。绝不要声称已创建、已修改或已保存任何文件；\
+不要输出指向本地文件的链接、预览地址或「点击打开」类文字。\
+如果用户要求写文件或改代码，请说明需要先在应用右栏选择工作区文件夹并开启智能体，\
+然后直接在回复正文里给出完整内容或代码。"
+                .to_string(),
+        );
+    }
+    // 项目规则：仓库作者写下的约定（AGENTS.md / .foru/rules 等）。
+    // 放在工作区说明之后、验证要求之前——先立规矩，再给流程要求。
+    if let Some(block) = workspace::rules_block(&project_rules) {
+        system_parts.push(block);
+    }
+    // 项目记忆：此前会话沉淀的长期约定与决策，跨会话、跨重启自动生效。
+    // 读盘放阻塞线程池，且只取最近 40 条，避免拖慢首字。
+    if agent_enabled {
+        let memory_ws = workspace.clone();
+        let memory_query = content.clone();
+        let memory = match memory_ws {
+            Some(ws) => tokio::task::spawn_blocking(move || {
+                // 按当前任务筛选相关记忆，而不是每轮全量注入 40 条。
+                crate::infra::project_memory::block_for(&ws, &memory_query)
+            })
+            .await
+            .ok()
+            .flatten(),
+            None => None,
+        };
+        if let Some(block) = memory {
+            system_parts.push(block);
+        }
+    }
+    // 验证要求：用户配置了测试命令且允许执行命令时，强制「改完必须验证」，
+    // 避免模型只声称修好、实际没跑过测试。
+    if agent_enabled && agent_permission.can_run() {
+        let check_command = settings.agent_test_command.trim();
+        if !check_command.is_empty() {
+            system_parts.push(format!(
+                "验证要求：每次修改代码后都必须调用 run_command 执行 `{check_command}` 验证；失败就继续修复并重跑（最多 3 轮），不要只声称改好了。"
+            ));
+        }
+    }
+    // 子智能体使用时机：不写进工具描述就很难被小模型想起，这里给一条明确规则。
+    // 只有模型真的拿到了 delegate_task（支持工具调用 + 有工作区）才提示。
+    if agent_enabled && (capabilities.tools || builtin_tools) && workspace.is_some() {
+        // 计划锚定：多步骤任务先立清单再动手，后续每轮 system 都会带上上次保存
+        // 的计划（见 plan_block），模型不会因为轮次间丢失上下文而重做已完成步骤。
+        system_parts.push(
+            "计划规则：预计需要两步以上（多次读写、改多个文件、改完还要验证）的任务，\
+先调用 update_plan 列出步骤清单，然后逐项执行；每完成一步立即更新状态，\
+全部完成后把所有步骤标记为 completed。执行中发现计划不符合实际就调整计划，不要硬按过时计划走。"
+                .to_string(),
+        );
+        // 记忆沉淀：小模型只看工具描述往往会忘记主动写，给一条可执行的触发规则。
+        system_parts.push(
+            "记忆规则：完成任务后，如果发现了跨会话仍有用的项目约定、架构决策或反复踩过的坑，用 memory_write 记一条；不要记录本次任务的临时进度或用户自己能看到的代码内容。"
+                .to_string(),
+        );
+        if !crate::infra::lsp::tool_definitions().is_empty() {
+            system_parts.push(
+                "语义定位规则：需要找定义、引用、类型或实时错误时，优先用 lsp_* 工具（行/列从 0 开始）；文本搜索只作为没有语言服务器时的兜底。"
+                    .to_string(),
+            );
+        }
+        if workspace
+            .as_ref()
+            .map(|ws| crate::infra::worktree::is_git_repo(&ws.root))
+            .unwrap_or(false)
+        {
+            system_parts.push(
+                "任务隔离规则：改动大、可能反复试错或与其他任务并行时，先 worktree_create 建独立目录并 activate=true，完成后 worktree_diff 审查再 worktree_merge；不要在主线里试错。"
+                    .to_string(),
+            );
+        }
+        if builtin_tools {
+            system_parts.push(builtin_tool_prompt(&builtin_tool_values));
+        }
+        system_parts.push(
+            "委派规则：当一项调查需要读很多文件、或会占满上下文（例如「把某个模块的实现捋清楚」「在大量文件里找某功能的入口」），先用 delegate_task 把这项只读调查交给子智能体，它只带回结论；需要写文件或执行命令的步骤必须留在你自己的轮次里做。"
+                .to_string(),
+        );
+        system_parts.push(
+            "工具优先：用户要求直接完成的事（看文件、找代码、改代码、建目录、跑测试），必须调用工具实际执行。\
+             不要把命令贴在回答里让用户自己跑，也不要只说「你可以这样做」就结束；\
+             完成后简要说明改了什么、验证结果如何。"
+                .to_string(),
+        );
+        if !crate::infra::mcp::cached_tools().is_empty() {
+            system_parts.push(
+                "本会话还挂载了第三方 MCP 工具（名字以 mcp__ 开头）。它们与内置工具等价：\
+                 需要外部数据或第三方系统操作时应优先使用；把服务端返回的错误原文当作诊断依据，\
+                 不要凭空编造调用结果。写能力的 MCP 工具会弹出确认，用户拒绝后请换方案。"
+                    .to_string(),
+            );
+        }
     }
     // 上下文压缩摘要：替代 cutoff 之前的原始消息。放在 system 里而不是新增一条
     // 独立消息，尽量少改变消息序列结构；原生模式下只有存在摘要时才会出现 system。
@@ -1205,6 +5413,16 @@ pub async fn chat_send(
         system_parts.push(format!(
             "以下是本会话更早对话的压缩摘要，请把它当作已经发生过的上下文，不要向用户复述：\n{summary}"
         ));
+    }
+    // 上次保存的计划：跨轮、跨重启都保留进度，避免模型每轮重建计划。
+    if let Some(steps) = load_plan(&state, &session_id).await {
+        if let Some(block) = plan_block(&steps) {
+            system_parts.push(block);
+        }
+    }
+    // 续跑：明确告诉模型这是接着上次的工具轨迹继续，而不是重做一遍。
+    if is_resume {
+        system_parts.push(CONTINUE_HINT.to_string());
     }
     if !system_parts.is_empty() {
         messages.push(ChatMessage::text("system", system_parts.join("\n\n")));
@@ -1229,29 +5447,31 @@ pub async fn chat_send(
         };
         let text = sanitize_history_text(&message.content);
         // 工具轮的 assistant 正文可能为空，但 tool_calls / 工具结果不能丢：
-        // 否则「搜索后追问」时模型看不到自己上轮查到了什么。
-        let (restored_calls, restored_results) = if message.role == "assistant" {
-            restore_tool_context(message.tool_calls_json.as_deref())
+        // 按 round 顺序重建合法的 `assistant(tool_calls) → tool(...)` 因果链。
+        let restored_rounds = if message.role == "assistant" {
+            restore_tool_rounds(message.tool_calls_json.as_deref(), builtin_tools)
         } else {
-            (None, Vec::new())
+            Vec::new()
         };
-        let has_tool_context = restored_calls.is_some() || !restored_results.is_empty();
+        let has_tool_context = !restored_rounds.is_empty();
         // 文本与图片都为空的消息没有意义，跳过（例如纯图片消息占位符被清洗后）。
         if text.trim().is_empty() && history_images.is_empty() && !has_tool_context {
             continue;
         }
-        // 合法顺序：assistant(tool_calls) → tool(result) → assistant(最终正文)。
-        if let Some(calls) = restored_calls {
-            messages.push(ChatMessage {
-                role: "assistant".into(),
-                content: String::new(),
-                images: None,
-                tool_calls: Some(calls),
-                tool_call_id: None,
-            });
-        }
-        if !restored_results.is_empty() {
-            messages.extend(restored_results);
+        // 合法顺序：每轮 assistant(tool_calls) → tool(result)，最后一条是 assistant(最终正文)。
+        for (calls, results) in restored_rounds {
+            // 内置协议下历史工具轮的结果已经是 user 消息；再插一条带 tool_calls
+            // 的空 assistant 会让不支持工具字段的本地后端直接报 400。
+            if !builtin_tools {
+                messages.push(ChatMessage {
+                    role: "assistant".into(),
+                    content: String::new(),
+                    images: None,
+                    tool_calls: Some(calls),
+                    tool_call_id: None,
+                });
+            }
+            messages.extend(results);
         }
         // 工具轮的 assistant 最终正文常为空。assistant(tool_calls) → tool → 空 assistant
         // 的三元组里，末尾空消息对严格校验消息序列的后端是多余的（可能被判 400）。
@@ -1264,7 +5484,7 @@ pub async fn chat_send(
         }
         messages.push(cm);
     }
-    let mut user_message = ChatMessage::text("user", content.clone());
+    let mut user_message = ChatMessage::text("user", stored_content.clone());
     // RAG 片段拼在本条 user 消息开头（问题在前更利于模型理解上下文；
     // 片段块在尾部不影响历史前缀缓存）。数据库里的消息保持用户原文。
     if let Some(block) = build_rag_block(&rag) {
@@ -1279,23 +5499,52 @@ pub async fn chat_send(
 
     // 工具注入：联网搜索是用户显式开启的功能，原生模式下也要生效；
     // get_time / calculate 仍保持仅在自定义模式提供（原生模式保持纯净）。
-    let search_without_tools = settings.search_enabled && !capabilities.tools;
+    let search_without_tools = settings.search_enabled && !capabilities.tools && !builtin_tools;
     let mut tool_values: Vec<Value> = Vec::new();
-    if settings.search_enabled && capabilities.tools {
-        tool_values.push(web_search_tool_def());
-    }
-    if !native && capabilities.tools {
-        if let Some(array) = tool_defs().as_array().cloned() {
-            tool_values.extend(array);
+    if !builtin_tools {
+        if settings.search_enabled && capabilities.tools {
+            tool_values.push(web_search_tool_def());
+            tool_values.push(web_fetch_tool_def());
+        }
+        if !native && capabilities.tools {
+            if let Some(array) = tool_defs().as_array().cloned() {
+                tool_values.extend(array);
+            }
+        }
+        // 智能体工具：仅当会话开启 Agent、模型支持工具调用且工作区存在时注入。
+        if agent_enabled && capabilities.tools {
+            if let Some(array) = agent_tool_defs(agent_permission).as_array().cloned() {
+                tool_values.extend(array);
+            }
+            append_integration_tool_defs(&mut tool_values, agent_permission, workspace.as_ref());
+            // 用户配置的 MCP 工具与内置工具同一轮暴露；只读档不会看到写能力的 MCP 工具。
+            tool_values.extend(crate::infra::mcp::tool_definitions(
+                agent_permission.can_write(),
+            ));
         }
     }
+    // 内置协议下绝不发送 tools 字段（后端会忽略或报 400），但仍要有白名单，
+    // 否则模型幻觉出的工具名会被当成"本轮未提供"全部拦下。
+    let allowed_names = if builtin_tools {
+        builtin_allowed_names(&builtin_tool_values)
+    } else {
+        allowed_tool_names(&Some(Value::Array(tool_values.clone())))
+    };
     let tools = if tool_values.is_empty() {
         None
     } else {
         Some(Value::Array(tool_values))
     };
+    // Agent 工具轮次从设置读取；普通搜索仍用固定上限，避免行为变化。
+    let max_tool_rounds = if agent_enabled {
+        settings.agent_max_rounds.clamp(2, 24) as usize
+    } else {
+        crate::constants::MAX_TOOL_ROUNDS
+    };
 
-    let _chat_guard = state.engine.acquire_chat().await;
+    // 推理槽位不在整轮持有：本地引擎一次只能服务一个请求，但文件 IO / shell /
+    // 网络检索 / 子智能体等待期间不该占着它，否则一个慢任务会把所有会话堵死。
+    // 下面每处 adapter.chat_* 调用各自 acquire 一次，调用结束即释放。
     state.engine.touch();
     // 每轮请求一个全新令牌：上一轮 cancel 不应影响本轮；
     // 同时订阅 watch 通道，供适配器在空闲等待首 token 时立即被唤醒。
@@ -1369,10 +5618,48 @@ pub async fn chat_send(
         session_id: session_id.clone(),
         turn_id,
     };
+    // 审批上下文：本轮写文件/执行命令都会先在这里等待用户确认。
+    // 子智能体模型：设置里指定了服务商 + 模型就单独构造适配器，
+    // 主对话继续用当前引擎；构造失败只提示并回退，不能拦住整轮对话。
+    let subagent_engine = match (
+        settings.agent_subagent_provider.trim(),
+        settings.agent_subagent_model.trim(),
+    ) {
+        ("", _) | (_, "") => None,
+        (provider, model) => match state.engine.adapter_for_provider(provider, model).await {
+            Ok(adapter) => Some(adapter),
+            Err(error) => {
+                let _ = on_event.send(ChatEvent::Notice {
+                    meta: event_meta.clone(),
+                    message: format!(
+                        "子智能体模型不可用（{}），本轮回退到主对话模型",
+                        error.message()
+                    ),
+                });
+                None
+            }
+        },
+    };
+    let approval_ctx = ApprovalContext {
+        approvals: &state.approvals,
+        channel: &on_event,
+        meta: &event_meta,
+        session_id: &session_id,
+        auto_approve: session_cfg.agent_auto_approve,
+        timeout_secs: settings.agent_approval_timeout_secs.clamp(30, 900) as u64,
+        engine: Some(&adapter),
+        subagent_engine: subagent_engine.as_ref(),
+    };
     if search_without_tools {
         let _ = on_event.send(ChatEvent::Notice {
             meta: event_meta.clone(),
             message: "当前模型不支持工具调用，联网搜索无法自动触发；可换用支持工具调用的模型。".into(),
+        });
+    }
+    if agent_enabled && !capabilities.tools && !builtin_tools {
+        let _ = on_event.send(ChatEvent::Notice {
+            meta: event_meta.clone(),
+            message: "当前模型不支持工具调用，且内置文本工具协议已关闭：智能体只能读取文件清单，无法直接改写代码。可在设置中开启「内置工具调用」。".into(),
         });
     }
     // 历史图片被预算裁剪时给出明确提示，避免用户以为模型"忘了"旧图。
@@ -1485,10 +5772,77 @@ pub async fn chat_send(
     // token 面板、诊断 trace 与 TPS 严重偏低。这里按轮累加，溢出时饱和。
     let mut total_prompt_tokens: Option<i64> = None;
     let mut total_completion_tokens: Option<i64> = None;
+    // 提示缓存命中的 token 同样按轮累加；运行时不上报则保持 None。
+    let mut total_cached_tokens: Option<i64> = None;
     let mut current_messages = messages;
+    // @ 引用统一注入（去重合并前端传来的 workspace_refs 与正文中的 @token，避免双重注入）：
+    // 支持 @文件、@文件:起始-结束、@git:diff、@git:status；同时支持 @diag 注入最近检查状态。
+    let merged_refs = merge_workspace_refs(workspace_refs.as_deref().unwrap_or(&[]), &content);
+    let mut ref_blocks: Vec<String> = Vec::new();
+    if let Some(ws) = workspace.as_ref() {
+        let file_refs: Vec<String> = merged_refs
+            .iter()
+            .filter(|r| !r.eq_ignore_ascii_case("diag"))
+            .cloned()
+            .collect();
+        if let Some(block) = build_workspace_refs_block(ws, &file_refs) {
+            ref_blocks.push(block);
+        }
+    }
+    if merged_refs.iter().any(|r| r.eq_ignore_ascii_case("diag")) {
+        let db = state.db.clone();
+        let sid = session_id.clone();
+        if let Ok(checks) = db::call(&db, move |conn| store::list_agent_checks(conn, &sid)).await {
+            if !checks.is_empty() {
+                let lines: Vec<String> = checks
+                    .into_iter()
+                    .map(|c| {
+                        format!(
+                            "- `{}`：状态 {}（第 {} 次）{}",
+                            c.command,
+                            c.status,
+                            c.attempts,
+                            if c.failure_summary.is_empty() {
+                                String::new()
+                            } else {
+                                format!("\n  {}", c.failure_summary)
+                            }
+                        )
+                    })
+                    .collect();
+                ref_blocks.push(format!("### @diag（最近检查与诊断状态）\n{}", lines.join("\n")));
+            }
+        }
+    }
+    if !ref_blocks.is_empty() {
+        if let Some(last_user) = current_messages
+            .iter_mut()
+            .rev()
+            .find(|message| message.role == "user")
+        {
+            last_user.content = format!("{}\n\n{}", ref_blocks.join("\n\n"), last_user.content);
+        }
+    }
+    // 工作区检查点：本回合第一次出现写操作时，先对整个工作区做一次快照，
+    // 覆盖 shell / MCP 等拿不到单文件 backup 的写入。一个回合只建一次。
+    let mut checkpoint_created = false;
+    let auto_checkpoint = agent_enabled
+        && workspace.as_ref().map(|ws| ws.permission.can_write()).unwrap_or(false)
+        && settings.agent_auto_checkpoint;
     // 一旦执行过工具，后续轮次不再发送工具定义：模型拿到结果后必须直接回答。
     // 这是防止「反复搜索 → 轮次耗尽 → 空回答」的关键闸门。
     let mut tools_delivered = false;
+    // 「只说不做」纠偏只用一次：本地模型偶尔把「帮我改」回答成操作建议，
+    // 这时补一条明确的执行要求再给一轮机会，避免用户再重复一遍需求。
+    let mut nudge_used = false;
+    // Agent 循环空转检测：记录每轮只读检索调用的签名。本地小模型常卡在
+    // 「反复用相同参数搜同样的东西」，这里在确认空转时注入换策略提示，
+    // 让它在耗尽轮次前自己跳出来（见 detect_tool_stall）。
+    let mut signature_history: Vec<String> = Vec::new();
+    // 空转升级到级别 2 后置位：下一轮收回工具，强制模型直接作答。
+    let mut force_finish = false;
+    // 连续失败计数：任意工具成功即清零；累计到阈值注入换方案提示，再翻倍强制收尾。
+    let mut failure_streak = 0usize;
     // 可拓展采样参数只装配一次，所有工具轮次/重试复用同一份快照。
     let extra_sampling = ExtraSampling::from_settings(&settings);
 
@@ -1565,8 +5919,18 @@ pub async fn chat_send(
         } else {
             runtime_max_tokens
         };
-        for _ in 0..crate::constants::MAX_TOOL_ROUNDS {
-            let active_tools = if tools_delivered { None } else { tools.as_ref() };
+        // 上下文预算与溯源：每轮请求前推一次，前端据此显示各段占用。
+        emit_context_usage(&on_event, &event_meta, &current_messages, soft_ctx_limit);
+        for round in 0..=max_tool_rounds {
+            // 最后一轮收回工具，强制模型基于已有结果输出正文；Agent 模式在
+            // 中间的每一轮都保留工具，支持「读 → 搜 → 改 → 验证」的连续操作。
+            let last_round = round >= max_tool_rounds;
+            // 空转升级到强制收尾时收回工具：不给工具模型就只能输出正文。
+            let active_tools = if tools_delivered || last_round || force_finish {
+                None
+            } else {
+                tools.as_ref()
+            };
             // 原生默认模式：采样参数保持 None，让模型用自己的默认值。
             // 自定义模式：把用户显式配置写入请求（Option::Some）。
             let request = if native {
@@ -1604,9 +5968,12 @@ pub async fn chat_send(
                     tool_choice: None,
                 }
             };
-            let streamed = adapter
-                .chat_stream(&request, &mut delta_sink, &cancel_token)
-                .await?;
+            let streamed = {
+                let _infer_guard = state.engine.acquire_chat().await;
+                adapter
+                    .chat_stream(&request, &mut delta_sink, &cancel_token)
+                    .await?
+            };
             // byte-level BPE 模型（典型：GPT-2）逐 token 流式输出时，服务端可能在
             // 单个 token 内就对半个 UTF-8 做 lossy 解码，客户端收到的是已成型的
             // U+FFFD。此时改用非流式请求让服务端一次性 detokenize 完整字节序列。
@@ -1620,7 +5987,11 @@ pub async fn chat_send(
                     text: String::new(),
                     thinking: String::new(),
                 });
-                match adapter.chat_once(&request, &cancel_token).await {
+                let corrupted_retry = {
+                    let _infer_guard = state.engine.acquire_chat().await;
+                    adapter.chat_once(&request, &cancel_token).await
+                };
+                match corrupted_retry {
                     Ok(once)
                         if !response_is_corrupted(&once) && !once.content.trim().is_empty() =>
                     {
@@ -1710,7 +6081,11 @@ pub async fn chat_send(
                     text: String::new(),
                     thinking: String::new(),
                 });
-                match adapter.chat_once(&retry_req, &cancel_token).await {
+                let retry_result = {
+                    let _infer_guard = state.engine.acquire_chat().await;
+                    adapter.chat_once(&retry_req, &cancel_token).await
+                };
+                match retry_result {
                     Ok(once)
                         if !once.content.trim().is_empty()
                             && !response_is_corrupted(&once) =>
@@ -1754,11 +6129,27 @@ pub async fn chat_send(
             } else {
                 done
             };
+            // 输出协议层体检：清掉模板控制标记、把异常（循环、只有思考等）提示给用户。
+            // 放在重试之后、落库与工具循环之前，流式/非流式/重试三条路径都能覆盖。
+            let mut done = protocol_sanitize(done, &on_event, &event_meta);
             {
                 let mut state = sink
                     .lock()
                     .map_err(|_| AppError::Engine("流式状态锁异常".into()))?;
                 send_pending(&on_event, &mut state, &event_meta)?;
+            }
+            // 内置协议解析：把正文里的 <tool_call> 块转成与原生 tool_calls 完全相同的结构。
+            // 解析后正文必须清掉这些块，否则用户会看到裸 JSON，下一轮回灌也会重复触发。
+            if builtin_tools && !has_tool_calls(&done.tool_calls) {
+                let (parsed, cleaned) = parse_builtin_tool_calls(&done.content);
+                if parsed.as_array().is_some_and(|a| !a.is_empty()) {
+                    done.tool_calls = Some(parsed);
+                    done.content = cleaned;
+                    if let Some(thinking) = done.thinking.as_mut() {
+                        let (_, clean) = parse_builtin_tool_calls(thinking);
+                        *thinking = clean;
+                    }
+                }
             }
             // 多轮工具调用：此前每轮都直接覆盖 final_done，导致第 1 轮工具前
             // 产生的思考被第 2 轮（通常无思考）冲掉，刷新后推理过程消失。
@@ -1772,6 +6163,7 @@ pub async fn chat_send(
             };
             total_prompt_tokens = add_usage(total_prompt_tokens, done.prompt_tokens);
             total_completion_tokens = add_usage(total_completion_tokens, done.completion_tokens);
+            total_cached_tokens = add_usage(total_cached_tokens, done.cached_tokens);
             final_done = done.clone();
             final_done.thinking = merged_thinking;
 
@@ -1780,15 +6172,90 @@ pub async fn chat_send(
                 .clone()
                 .filter(|value| value.as_array().map(|a| !a.is_empty()).unwrap_or(false));
             let Some(calls) = calls else {
+                if agent_enabled
+                    && (capabilities.tools || builtin_tools)
+                    && round == 0
+                    && !nudge_used
+                    && needs_tool_intent_nudge(&content, &done.content)
+                {
+                    nudge_used = true;
+                    let _ = on_event.send(ChatEvent::Notice {
+                        meta: event_meta.clone(),
+                        message: "检测到只给了操作建议、尚未实际执行，正在让模型继续调用工具完成".into(),
+                    });
+                    // 保留模型本轮文本作为上下文，再附一条明确的执行要求；
+                    // 下一轮仍带工具定义，模型可以直接动手。
+                    current_messages.push(ChatMessage::text("assistant", done.content.clone()));
+                    let nudge = if builtin_tools {
+                        format!(
+                            "{AGENT_NUDGE_PROMPT}\n\n{}",
+                            "本轮请使用内置协议：输出 \
+                             <tool_call>{\"name\":\"工具名\",\"arguments\":{...}}</tool_call> \
+                             块来调用工具，不要只说要做什么。"
+                        )
+                    } else {
+                        AGENT_NUDGE_PROMPT.to_string()
+                    };
+                    current_messages.push(ChatMessage::text("user", nudge));
+                    continue;
+                }
                 break;
             };
-            if tools_delivered {
-                // 工具结果已经给过，模型却还在尝试调用工具：不再执行，
-                // 直接用非流式请求强制它基于已有上下文输出正文，避免把轮次烧光。
+
+            // Agent 循环空转检测：只统计 Agent 多轮检索。把本轮只读调用的签名
+            // 追加进历史，连续多轮完全相同就注入「换策略」提示，避免本地小模型
+            // 反复搜同样的东西直到轮次耗尽、最后空手而归。
+            let mut stall_block: Option<String> = None;
+            if agent_enabled && !last_round {
+                if let Some(signature) = tool_round_signature(&calls) {
+                    // 签名与上一轮不同 = 有新进展，连击从头计；相同才累加。
+                    if signature_history.last().map(String::as_str) != Some(signature.as_str()) {
+                        signature_history.clear();
+                    }
+                    signature_history.push(signature);
+                    if let Some((level, hint)) = detect_tool_stall(&signature_history) {
+                        let banner = if level >= 2 {
+                            "⚠️ 已连续重复相同检索，正在强制收尾"
+                        } else {
+                            "提示：检测到重复检索，已要求模型换策略"
+                        };
+                        let _ = on_event.send(ChatEvent::Notice {
+                            meta: event_meta.clone(),
+                            message: banner.to_string(),
+                        });
+                        stall_block = Some(format!("【系统提示 · 工具循环】{hint}"));
+                        if level >= 2 {
+                            // 强制下一轮不再给工具，基于已有信息直接回答。
+                            force_finish = true;
+                        }
+                    }
+                } else {
+                    // 本轮含写操作或有实质进展：不是空转，清空检索签名历史。
+                    signature_history.clear();
+                }
+            }
+
+            if tools_delivered || last_round || force_finish {
+                // 工具结果已经给过（或已到最后一轮），模型却还在尝试调用工具：
+                // 不再执行，直接用非流式请求强制它基于已有上下文输出正文。
                 let _ = on_event.send(ChatEvent::Notice {
                     meta: event_meta.clone(),
-                    message: "已获取搜索结果，正在基于结果生成回答".into(),
+                    message: if agent_enabled {
+                        "工具调用轮次已用完，正在基于已读取的文件整理回答".into()
+                    } else {
+                        "已获取搜索结果，正在基于结果生成回答".into()
+                    },
                 });
+                // Agent 任务常常一轮读改不完：明确告诉前端「还能继续」，
+                // 由用户一键续跑，而不是让他重新描述一遍需求。
+                if agent_enabled {
+                    let _ = on_event.send(ChatEvent::RoundLimit {
+                        meta: event_meta.clone(),
+                        message: format!(
+                            "已达到本轮工具调用上限（{max_tool_rounds} 轮），任务可能还没做完"
+                        ),
+                    });
+                }
                 let forced = if native {
                     ChatReq {
                         model: String::new(),
@@ -1820,7 +6287,11 @@ pub async fn chat_send(
                         tool_choice: None,
                     }
                 };
-                match adapter.chat_once(&forced, &cancel_token).await {
+                let forced_result = {
+                    let _infer_guard = state.engine.acquire_chat().await;
+                    adapter.chat_once(&forced, &cancel_token).await
+                };
+                match forced_result {
                     Ok(once)
                         if !once.content.trim().is_empty()
                             && !response_is_corrupted(&once) =>
@@ -1845,12 +6316,18 @@ pub async fn chat_send(
                         });
                         total_prompt_tokens = add_usage(total_prompt_tokens, once.prompt_tokens);
                         total_completion_tokens = add_usage(total_completion_tokens, once.completion_tokens);
+                        total_cached_tokens = add_usage(total_cached_tokens, once.cached_tokens);
                         final_done = once;
                         final_done.thinking = Some(thinking);
                     }
                     Err(err) if matches!(err, AppError::Cancelled) => return Err(err),
                     _ => {
-                        let fallback = "（已获取搜索结果，但模型未能生成最终回答，请重试或简化问题。）".to_string();
+                        let fallback = if agent_enabled {
+                            "（工具调用已完成，但模型未能生成最终回答。可以让我继续下一步，或缩小任务范围。）"
+                                .to_string()
+                        } else {
+                            "（已获取搜索结果，但模型未能生成最终回答，请重试或简化问题。）".to_string()
+                        };
                         {
                             let mut state = sink
                                 .lock()
@@ -1869,38 +6346,248 @@ pub async fn chat_send(
                 }
                 break;
             }
-            let allowed = allowed_tool_names(&tools);
-            let results = execute_tools(
+            let allowed = allowed_names.clone();
+            // 本回合首次写操作前建立检查点：在后台线程做快照，不阻塞异步运行时。
+            // 失败只提示、不影响执行——检查点是便利功能，绝不能让写操作因此中断。
+            if auto_checkpoint
+                && !checkpoint_created
+                && calls_mutate_workspace(&calls)
+            {
+                checkpoint_created = true;
+                if let Some(ws) = workspace.as_ref() {
+                    let data_dir = state.paths.data_dir.clone();
+                    let sid = session_id.clone();
+                    let root = ws.root.clone();
+                    let excludes = ws.extra_excludes.clone();
+                    let label = content.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        crate::infra::checkpoint::create(
+                            &data_dir, &sid, &root, &excludes, &label,
+                        )
+                    })
+                    .await
+                    {
+                        Ok(Ok(Some(cp))) => {
+                            let _ = on_event.send(ChatEvent::Notice {
+                                meta: event_meta.clone(),
+                                message: format!(
+                                    "已建立检查点（{} 个文件）：回退时间线里可一键还原本回合前的整个工作区",
+                                    cp.meta.file_count
+                                ),
+                            });
+                        }
+                        Ok(Ok(None)) => {}
+                        Ok(Err(error)) => {
+                            let _ = on_event.send(ChatEvent::Notice {
+                                meta: event_meta.clone(),
+                                message: format!("检查点建立失败（不影响修改）：{}", error.message()),
+                            });
+                        }
+                        Err(error) => {
+                            let _ = on_event.send(ChatEvent::Notice {
+                                meta: event_meta.clone(),
+                                message: format!("检查点建立失败（不影响修改）：{error}"),
+                            });
+                        }
+                    }
+                }
+            }
+            // 先通知前端「开始执行」，让工具卡片立即出现并显示进行中状态。
+            let _ = on_event.send(ChatEvent::ToolCallStart {
+                meta: event_meta.clone(),
+                calls: calls.clone(),
+            });
+            let mut results = execute_tools_with_context(
                 &calls,
                 &state.http,
                 &settings,
                 &allowed,
+                workspace.as_ref(),
                 &cancel_token,
+                Some(&approval_ctx),
+                Some(&state),
+                Some(&session_id),
             )
-            .await?;
+            .await?;            // 每步成本透明：把本轮推理的 usage 附在工具结果里，
+            // 前端步骤卡片因此能显示「这一步花了多少 token」，而不是只有整轮汇总。
+            {
+                let round_usage = json!({
+                    "promptTokens": done.prompt_tokens,
+                    "completionTokens": done.completion_tokens,
+                    "cachedTokens": done.cached_tokens,
+                });
+                if let Value::Array(items) = results.clone() {
+                    let tagged = items
+                        .into_iter()
+                        .map(|mut item| {
+                            if let Value::Object(ref mut map) = item {
+                                map.insert("usage".to_string(), round_usage.clone());
+                            }
+                            item
+                        })
+                        .collect();
+                    results = Value::Array(tagged);
+                }
+            }
             let _ = on_event.send(ChatEvent::ToolCall {
                 meta: event_meta.clone(),
                 calls: calls.clone(),
                 results: results.clone(),
             });
+            // 连续失败降级：累计失败达到阈值就要求模型先核对状态再换方案；
+            // 到硬上限直接升级强制收尾（与空转级别 2 同语义，下一轮收回工具）。
+            let mut failure_block: Option<String> = None;
+            if agent_enabled && !last_round {
+                let round_failures = count_round_failures(&results);
+                if round_failures > 0 {
+                    failure_streak += round_failures;
+                } else if calls.as_array().map(|list| !list.is_empty()).unwrap_or(false) {
+                    // 本轮全部成功：连击清零（审批拒绝也计入，成功则重置）。
+                    failure_streak = 0;
+                }
+                if failure_streak >= FAILURE_STREAK_LIMIT {
+                    let (level, hint) = failure_streak_hint(failure_streak);
+                    let banner = if level >= 2 {
+                        "⚠️ 工具连续多次失败，正在强制收尾"
+                    } else {
+                        "提示：工具连续失败，已要求模型先核对状态再换方案"
+                    };
+                    let _ = on_event.send(ChatEvent::Notice {
+                        meta: event_meta.clone(),
+                        message: banner.to_string(),
+                    });
+                    failure_block = Some(format!("【系统提示 · 连续失败】{hint}"));
+                    if level >= 2 {
+                        force_finish = true;
+                    }
+                }
+            }
+            // 写操作后的自动诊断：编码任务最常见的问题不是「不会写」，而是
+            // 「改完没验证」。本轮只要真的改了文件，就按项目类型跑一次结构化检查，
+            // 把新增/未修复的错误拼到下一轮的工具结果里，模型下一轮直接看到
+            // 「哪一行还错」，而不是靠自己想起来再跑一次。
+            let mut diag_block: Option<String> = None;
+            if agent_enabled && settings.agent_auto_diagnose {
+                if let Some(ws) = workspace.as_ref().filter(|ws| ws.permission.can_run()) {
+                    let changed = written_files(&results);
+                    if !changed.is_empty() {
+                        let _ = on_event.send(ChatEvent::Notice {
+                            meta: event_meta.clone(),
+                            message: format!("已修改 {} 个文件，正在运行项目诊断…", changed.len()),
+                        });
+                        match run_round_diagnostics(
+                            &state,
+                            ws,
+                            &changed,
+                            &session_id,
+                            &settings,
+                        )
+                        .await
+                        {
+                            Ok(Some((report, block))) => {
+                                // 触顶不再推送报告：空诊断的「通过」标签会误导用户，
+                                // 用一条明确提示告诉用户自动复验已停止。
+                                if report.parser == "exhausted" {
+                                    let _ = on_event.send(ChatEvent::Notice {
+                                        meta: event_meta.clone(),
+                                        message: format!(
+                                            "自动诊断已连续 {MAX_AUTO_DIAG_ATTEMPTS} 次未通过，已停止自动复验；可手动排查后继续"
+                                        ),
+                                    });
+                                } else {
+                                    let _ = on_event.send(ChatEvent::Diagnostics {
+                                        meta: event_meta.clone(),
+                                        report: report.clone(),
+                                    });
+                                }
+                                diag_block = Some(block);
+                            }
+                            Ok(None) => {}
+                            // 用户点了停止：必须原样上抛，不能把取消吞成一条提示。
+                            Err(error) if matches!(error, AppError::Cancelled) => return Err(error),
+                            Err(error) => {
+                                let _ = on_event.send(ChatEvent::Notice {
+                                    meta: event_meta.clone(),
+                                    message: format!(
+                                        "自动诊断未完成（不影响本轮修改）：{}",
+                                        error.message()
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(array) = results.as_array() {
+                if let Some(steps) = array
+                    .iter()
+                    .rev()
+                    .filter(|item| item["name"].as_str() == Some("update_plan"))
+                    .find_map(|item| item["result"]["steps"].as_array().cloned())
+                {
+                    let _ = on_event.send(ChatEvent::PlanUpdate {
+                        meta: event_meta.clone(),
+                        steps,
+                    });
+                }
+            }
+            if let Err(error) = persist_plan(&state, &session_id, &results).await {
+                let _ = on_event.send(ChatEvent::Notice {
+                    meta: event_meta.clone(),
+                    message: format!("计划进度保存失败（不影响本轮执行）：{}", error.message()),
+                });
+            }
             // 入库保存「执行结果」而不是模型原始 calls：原始 calls 的字段是
             // function.arguments 字符串，前端 parseStoredCalls 读取 name/arguments/result，
             // 会话结束后卡片会变成「tool / — / —」且搜索来源无法点击。
             // results 是 execute_tools 的统一结构，与实时事件完全一致。
             let round_records = tool_results_for_storage(&results);
             if let Some(array) = round_records.as_array() {
-                tool_calls_accumulated.extend(array.iter().cloned());
+                // round 用于跨轮恢复消息序列：同一轮的工具结果必须跟在同一条
+                // assistant(tool_calls) 后面，否则严格后端会因顺序非法返回 400。
+                for entry in array {
+                    let mut entry = entry.clone();
+                    entry["round"] = json!(round);
+                    // 多轮工具调用共用 call_0 这类合成 id 时，入库必须带轮次前缀，
+                    // 否则历史回灌会出现重复 tool_call_id，严格后端直接 400。
+                    if let Some(id) = entry.get("id").and_then(|v| v.as_str()) {
+                        entry["id"] = json!(format!("r{round}_{id}"));
+                    }
+                    tool_calls_accumulated.push(entry);
+                }
             }
             tool_calls_record = Some(Value::Array(tool_calls_accumulated.clone()));
-            current_messages.push(ChatMessage {
-                role: "assistant".into(),
-                content: done.content.clone(),
-                images: None,
-                tool_calls: Some(calls.clone()),
-                tool_call_id: None,
-            });
-            if let (Some(call_list), Some(result_list)) = (calls.as_array(), results.as_array()) {
-                for (call, result) in call_list.iter().zip(result_list.iter()) {
+            // 内置协议下模型往往只输出工具块，正文为空；空 assistant 消息
+            // 对部分本地后端是非法序列，直接跳过，工具结果仍由 user 消息承载。
+            if !builtin_tools || !done.content.trim().is_empty() {
+                current_messages.push(ChatMessage {
+                    role: "assistant".into(),
+                    content: done.content.clone(),
+                    images: None,
+                    // 内置协议下模型没声明过 tool_calls，回灌时不能凭空补这个字段。
+                    tool_calls: (!builtin_tools).then(|| calls.clone()),
+                    tool_call_id: None,
+                });
+            }
+            if builtin_tools {
+                let extras: Vec<String> = [diag_block.as_deref(), stall_block.as_deref(), failure_block.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .map(str::to_string)
+                    .collect();
+                current_messages.push(ChatMessage::text(
+                    "user",
+                    builtin_results_payload(
+                        &calls,
+                        &results,
+                        &extras,
+                        force_finish || last_round,
+                        false,
+                    ),
+                ));
+            } else if let (Some(call_list), Some(result_list)) = (calls.as_array(), results.as_array()) {
+                let call_count = call_list.len();
+                for (index, (call, result)) in call_list.iter().zip(result_list.iter()).enumerate() {
                     // 与适配器合成 id 的口径一致：上游未给 id 时按 index 生成，
                     // 并行调用不能全部回落成 call_0。
                     let call_id = call
@@ -1916,13 +6603,32 @@ pub async fn chat_send(
                         .unwrap_or_else(|| "call_0".to_string());
                     // web_search 返回 context（带来源链接的结构化文本），
                     // 其它工具回灌 result JSON。两者都作为 role=tool 消息交给模型。
-                    let payload = result
+                    let mut payload = result
                         .get("context")
                         .and_then(|v| v.as_str())
                         .map(|s| s.to_string())
                         .unwrap_or_else(|| {
                             result.get("result").cloned().unwrap_or(Value::Null).to_string()
                         });
+                    // 自动诊断结果附在最后一条工具消息上：位置与「写操作的工具输出」
+                    // 连续，模型下一轮一定会读到，也不会破坏 tool_calls 的消息顺序。
+                    if index + 1 == call_count {
+                        if let Some(block) = diag_block.as_deref() {
+                            payload.push_str("\n\n");
+                            payload.push_str(block);
+                        }
+                        // 空转换策略提示附在最后一条工具消息上：和诊断块同一位置，
+                        // 模型下一轮必读到，且不破坏 tool_calls→tool 的消息顺序。
+                        if let Some(block) = stall_block.as_deref() {
+                            payload.push_str("\n\n");
+                            payload.push_str(block);
+                        }
+                        // 连续失败降级提示：同样只附最后一条，模型下一轮必读到。
+                        if let Some(block) = failure_block.as_deref() {
+                            payload.push_str("\n\n");
+                            payload.push_str(block);
+                        }
+                    }
                     current_messages.push(ChatMessage {
                         role: "tool".into(),
                         content: payload,
@@ -1932,11 +6638,13 @@ pub async fn chat_send(
                     });
                 }
             }
-            // 结果已回灌；下一轮不再给工具定义，模型只能基于结果回答。
-            tools_delivered = true;
+            // 结果已回灌：普通搜索只给一轮工具；Agent 模式保留工具，
+            // 让模型可以继续读文件、改代码、跑命令验证。
+            tools_delivered = !agent_enabled;
         }
         final_done.prompt_tokens = total_prompt_tokens;
         final_done.completion_tokens = total_completion_tokens;
+        final_done.cached_tokens = total_cached_tokens;
         Ok::<ChatDone, AppError>(final_done)
     }
     .await;
@@ -2027,6 +6735,7 @@ pub async fn chat_send(
                 done.prompt_tokens,
                 done.completion_tokens,
                 reply_model.clone(),
+                Some(turn_started.elapsed().as_millis() as i64),
             )
             .await
             {
@@ -2057,6 +6766,7 @@ pub async fn chat_send(
                 message: record,
                 prompt_tokens: done.prompt_tokens,
                 completion_tokens: done.completion_tokens,
+                cached_tokens: done.cached_tokens,
             });
             record_trace(
                 trace_base.clone(),
@@ -2070,7 +6780,13 @@ pub async fn chat_send(
         }
         Err(AppError::Cancelled) => {
             let thinking_chars = produced_thinking.chars().count();
-            let record = if produced.trim().is_empty() {
+            // 即使正文为空，只要本轮已经执行过工具就必须落库：工具轨迹保存在
+            // tool_calls_json 里，丢掉它意味着「继续执行」无法从已读的文件续跑。
+            let has_tool_trail = tool_calls_record
+                .as_ref()
+                .and_then(|v| v.as_array())
+                .is_some_and(|items| !items.is_empty());
+            let record = if produced.trim().is_empty() && !has_tool_trail {
                 None
             } else {
                 save_assistant(
@@ -2082,6 +6798,7 @@ pub async fn chat_send(
                     None,
                     None,
                     reply_model.clone(),
+                    Some(turn_started.elapsed().as_millis() as i64),
                 )
                 .await
                 .ok()
@@ -2102,7 +6819,11 @@ pub async fn chat_send(
         }
         Err(err) => {
             let thinking_chars = produced_thinking.chars().count();
-            if !produced.trim().is_empty() {
+            let has_tool_trail = tool_calls_record
+                .as_ref()
+                .and_then(|v| v.as_array())
+                .is_some_and(|items| !items.is_empty());
+            if !produced.trim().is_empty() || has_tool_trail {
                 let _ = save_assistant(
                     &state,
                     &session_id,
@@ -2112,6 +6833,7 @@ pub async fn chat_send(
                     None,
                     None,
                     reply_model.clone(),
+                    Some(turn_started.elapsed().as_millis() as i64),
                 )
                 .await;
             }
@@ -2148,20 +6870,28 @@ pub async fn chat_send(
 }
 
 /// 摘要提示词：保留可继续对话所需的信息，去掉寒暄与重复。
-const SUMMARY_PROMPT: &str = "你负责把一段对话历史压缩成可供后续对话继续使用的摘要。
+const SUMMARY_PROMPT: &str = "你负责把一段对话历史压缩成可供后续对话继续使用的结构化摘要。
+
+严格按以下六个小节输出，每节用 `- ` 列条目，没有内容就写 `- 无`：
+【目标】用户要达成的最终目标与验收标准。
+【关键事实】已确认的事实、用户偏好、技术选型与约束。
+【已改动】改过哪些文件、关键函数、做了什么（保留具体路径与符号名）。
+【已验证】跑过哪些检查/测试，结果如何；失败的错误原文保留一行。
+【未决问题】尚未解决的问题、待办、下次应从哪里继续。
+【关键路径】后续最可能用到的文件路径、命令、配置项。
 
 要求：
-1. 保留用户的目标与需求、已确认的事实与偏好、关键数据、结论和未完成事项；
-2. 删除寒暄、重复表述与无关细节；
-3. 用简洁的中文条目输出，总长度不超过 400 字；
-4. 只输出摘要正文，不要添加标题、前缀或解释。";
+1. 优先保留具体信息（路径、符号名、错误文本、命令），不要泛化为「修复了问题」；
+2. 删除寒暄与重复表述，但不要删掉看似琐碎却可能影响后续判断的细节；
+3. 只输出这六节摘要正文，不要添加额外解释。";
 
-/// 单条消息进摘要前保留的最大字符数，避免一条超长回答占满摘要请求。
-const SUMMARY_MESSAGE_CHARS: usize = 600;
+/// 单条消息进摘要前保留的最大字符数。放宽到 2000：编译错误与 diff 在尾部，
+/// 旧值 600 会把关键错误信息挡在摘要之外。
+const SUMMARY_MESSAGE_CHARS: usize = 2000;
 /// 单次参与摘要的消息条数上限（优先最近的旧消息）。
-const SUMMARY_MESSAGE_LIMIT: usize = 24;
-/// 摘要输出上限。
-const SUMMARY_MAX_TOKENS: u32 = 1024;
+const SUMMARY_MESSAGE_LIMIT: usize = 40;
+/// 摘要输出上限：结构化六节需要更多预算，1024 token 常常装不下路径与错误原文。
+const SUMMARY_MAX_TOKENS: u32 = 2048;
 
 /// 压缩会话上下文：把「最近 keep_recent 条」之前的消息交给当前模型生成摘要。
 ///
@@ -2173,6 +6903,7 @@ pub async fn chat_compress(
     state: State<'_, AppState>,
     session_id: String,
     keep_recent: Option<u32>,
+    background: Option<bool>,
 ) -> AppResult<Option<ChatSummaryRecord>> {
     // 至少保留最近 4 条，避免把正在进行的问答也摘要掉。
     let keep = keep_recent.unwrap_or(12).clamp(4, 200) as usize;
@@ -2234,7 +6965,19 @@ pub async fn chat_compress(
         None => format!("{SUMMARY_PROMPT}\n\n需要压缩的对话：\n{transcript}"),
     };
 
-    let _guard = state.engine.acquire_chat().await;
+    // 后台自动压缩绝不能排在下一条用户消息前面抢推理槽：拿不到就跳过，
+    // 下次水位检查再试。用户手动点压缩（background=false）才排队等待。
+    let _guard = if background.unwrap_or(false) {
+        match state.engine.acquire_chat_try() {
+            Some(guard) => guard,
+            None => {
+                log::debug!("跳过后台压缩：推理槽位正忙（用户消息优先）");
+                return Ok(None);
+            }
+        }
+    } else {
+        state.engine.acquire_chat().await
+    };
     state.engine.touch();
     let cancel = CancelToken::new();
     let request_messages = vec![ChatMessage::text("user", prompt)];
@@ -2279,6 +7022,15 @@ pub async fn chat_summary_get(
     let db = state.db.clone();
     let sid = session_id;
     db::call(&db, move |conn| store::get_chat_summary(conn, &sid)).await
+}
+
+/// 读取会话持久化的 Agent 任务计划步骤（切换会话/刷新页面后实时任务栏可恢复）。
+#[tauri::command]
+pub async fn chat_plan_get(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> AppResult<Vec<Value>> {
+    Ok(load_plan(&state, &session_id).await.unwrap_or_default())
 }
 
 ///  AI 自动生成会话标题：读取会话首轮对话，用当前已加载模型归纳一个简短标题。///
@@ -2515,6 +7267,7 @@ async fn save_assistant(
     prompt_tokens: Option<i64>,
     completion_tokens: Option<i64>,
     model: Option<String>,
+    elapsed_ms: Option<i64>,
 ) -> AppResult<MessageRecord> {
     let record = MessageRecord {
         id: uuid::Uuid::new_v4().to_string(),
@@ -2528,6 +7281,7 @@ async fn save_assistant(
         images_json: None,
         attachment_ids_json: None,
         model,
+        elapsed_ms,
     };
     let db = state.db.clone();
     let insert = record.clone();
@@ -2538,9 +7292,10 @@ async fn save_assistant(
 
 #[cfg(test)]
 mod tests {
-    use super::{add_usage, allowed_tool_names, build_rag_block, build_system_prompt, clean_generated_title, eval_arithmetic, execute_tools, format_number, has_tool_calls, history_images_for_message, response_is_corrupted, restore_tool_context, sanitize_history_text, select_history_images, tool_defs, tool_results_for_storage, trim_history_to_soft_limit, vision_input_error, web_search_tool_def, ChatEvent, ChatEventMeta, HistoryImageBudget, HISTORY_IMAGE_MAX_BYTES};
-    use crate::engine::adapter::{CancelToken, ChatDone};
+    use super::{add_usage, agent_tool_defs, calls_mutate_workspace, allowed_tool_names, approval_category, builtin_allowed_names, builtin_results_payload, builtin_tool_prompt, build_rag_block, build_system_prompt, build_workspace_refs_block, clean_generated_title, count_round_failures, detect_tool_stall, eval_arithmetic, execute_tools, failure_streak_hint, format_number, has_tool_calls, history_images_for_message, is_fs_tool, is_read_only_tool, merge_workspace_refs, needs_tool_intent_nudge, normalize_json_for_signature, normalize_tool_name, parse_builtin_tool_calls, parse_ref_range, parse_tool_arguments, plan_block, repair_json_loose, response_is_corrupted, restore_tool_context, restore_tool_rounds, sanitize_history_text, select_history_images, subagent_tool_defs, tool_defs, tool_args_example, tool_results_for_storage, tool_round_signature, trim_history_to_soft_limit, validate_tool_args, vision_input_error, web_search_tool_def, AgentPermission, ChatEvent, ChatEventMeta, FAILURE_STREAK_HARD_LIMIT, FAILURE_STREAK_LIMIT, HistoryImageBudget, Workspace, HISTORY_IMAGE_MAX_BYTES};
+    use crate::engine::adapter::{CancelToken, ChatDone, ChatMessage, ChatReq, EngineAdapter};
     use crate::types::MessageRecord;
+    use serde_json::json;
 
     #[test]
     fn usage_accumulates_across_tool_rounds() {
@@ -2564,6 +7319,7 @@ mod tests {
             images_json: None,
             attachment_ids_json: None,
             model: None,
+            elapsed_ms: None,
         };
         let history = (0..5).map(|index| make(&index.to_string())).collect::<Vec<_>>();
         // 上限 8192、输出 8192 → 输出预留一半（4096），prompt 预算 4096。
@@ -2598,17 +7354,20 @@ mod tests {
             images_json: None,
             attachment_ids_json: None,
             model: None,
+            elapsed_ms: None,
         };
         let value = serde_json::to_value(ChatEvent::Done {
             meta,
             message,
             prompt_tokens: Some(12),
             completion_tokens: Some(34),
+            cached_tokens: Some(8),
         })
         .unwrap();
         assert_eq!(value["event"], "done");
         assert_eq!(value["data"]["promptTokens"], serde_json::json!(12));
         assert_eq!(value["data"]["completionTokens"], serde_json::json!(34));
+        assert_eq!(value["data"]["cachedTokens"], serde_json::json!(8));
         assert_eq!(value["data"]["meta"]["turnId"], "t");
     }
 
@@ -2664,12 +7423,427 @@ mod tests {
         assert_eq!(restore_tool_context(Some("[]")).0, None);
     }
 
+    #[test]
+    fn restore_tool_rounds_preserves_round_sequence_and_compacts_large_results() {
+        let huge = "x".repeat(3000);
+        let raw = serde_json::json!([
+            {"round": 1, "id": "r1_c1", "name": "edit_file", "arguments": {"path": "a.rs"}, "result": {"path": "a.rs", "diff": huge}},
+            {"round": 0, "id": "r0_c1", "name": "read_file", "arguments": {"path": "a.rs"}, "result": {"path": "a.rs", "preview": "hello"}}
+        ])
+        .to_string();
+        let rounds = restore_tool_rounds(Some(&raw), false);
+        assert_eq!(rounds.len(), 2);
+        // round 0 在前，round 1 在后
+        assert_eq!(rounds[0].0[0]["id"], "r0_c1");
+        assert_eq!(rounds[1].0[0]["id"], "r1_c1");
+        assert!(rounds[1].1[0].content.chars().count() <= 3300);
+    }
+
+    #[test]
+    fn history_tool_output_preserves_error_tail() {
+        // 模拟一次失败的 cargo test：头部是大量无关日志，真正的错误在最后。
+        let mut stderr = String::new();
+        for i in 0..400 {
+            stderr.push_str(&format!("Compiling crate_{i} ...\n"));
+        }
+        let error_tail = "error[E0308]: mismatched types --> src/main.rs:42:5";
+        stderr.push_str(error_tail);
+
+        let compacted = super::compact_tool_result_for_history(&serde_json::json!({
+            "name": "run_command",
+            "stderr": stderr,
+        }));
+        assert!(
+            compacted.contains(error_tail),
+            "历史工具结果必须保留尾部的编译错误，实际得到: {}",
+            &compacted[compacted.chars().count().saturating_sub(300)..]
+        );
+        assert!(compacted.contains("已折叠"), "应标明中段被折叠");
+        assert!(compacted.chars().count() <= 3200 + 200);
+
+        // 直接验证头尾裁剪工具：两端都在、中间被折叠、长度受控。
+        let long_text = "A".repeat(100) + "MIDDLE" + &"Z".repeat(100);
+        let clipped = super::clip_str_head_tail(&long_text, 120);
+        assert!(clipped.starts_with("AAAA"));
+        assert!(clipped.ends_with("ZZZZ"));
+        assert!(clipped.contains("已折叠"));
+        assert!(clipped.chars().count() <= 120);
+    }
+
+    #[test]
+    fn parse_ref_range_and_merge_workspace_refs_work() {
+        assert_eq!(parse_ref_range("src/main.rs:10-25"), ("src/main.rs", Some((10, 25))));
+        assert_eq!(parse_ref_range("src/main.rs#L5-L20"), ("src/main.rs", Some((5, 20))));
+        assert_eq!(parse_ref_range("src/main.rs"), ("src/main.rs", None));
+        let merged = merge_workspace_refs(
+            &["src/a.rs".into()],
+            "请看 @src/a.rs，还有 @src/b.rs:1-20 和 @git:diff，以及 @notes.md。",
+        );
+        assert_eq!(
+            merged,
+            vec!["src/a.rs", "src/b.rs:1-20", "git:diff", "notes.md"]
+        );
+    }
+
+    #[test]
+    fn plan_permission_is_strictly_read_only() {
+        let plan = AgentPermission::parse("plan");
+        assert!(plan.is_plan());
+        assert!(!plan.can_write());
+        assert!(!plan.can_run());
+        let names: Vec<String> = agent_tool_defs(plan)
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap().to_string())
+            .collect();
+        assert!(names.contains(&"git_status".to_string()));
+        assert!(names.contains(&"git_diff".to_string()));
+        assert!(!names.contains(&"write_file".to_string()));
+        assert!(!names.contains(&"delete_file".to_string()));
+    }
+
     fn test_tools() -> std::collections::HashSet<String> {
         allowed_tool_names(&Some(serde_json::json!([
             { "function": { "name": "get_time" } },
             { "function": { "name": "calculate" } },
             { "function": { "name": "web_search" } },
         ])))
+    }
+
+    #[test]
+    fn agent_tool_defs_follow_workspace_permission() {
+        let names = |permission| {
+            agent_tool_defs(permission)
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|tool| tool["function"]["name"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        let read = names(AgentPermission::Read);
+        assert!(read.contains(&"read_file".to_string()));
+        assert!(read.contains(&"update_plan".to_string()));
+        assert!(!read.contains(&"edit_file".to_string()));
+        assert!(!read.contains(&"apply_patch".to_string()));
+        assert!(!read.contains(&"run_command".to_string()));
+
+        let edit = names(AgentPermission::Edit);
+        assert!(edit.contains(&"write_file".to_string()));
+        assert!(edit.contains(&"edit_file".to_string()));
+        assert!(edit.contains(&"apply_patch".to_string()));
+        assert!(!edit.contains(&"run_command".to_string()));
+
+        let full = names(AgentPermission::Full);
+        assert!(full.contains(&"run_command".to_string()));
+    }
+
+    #[test]
+    fn plan_block_marks_status_and_skips_empty() {
+        assert!(plan_block(&[]).is_none());
+        let steps = serde_json::json!([
+            { "title": "读入口", "status": "completed" },
+            { "title": "改实现", "status": "in_progress" },
+            { "title": "跑测试", "status": "pending" }
+        ]);
+        let block = plan_block(steps.as_array().unwrap()).unwrap();
+        assert!(block.contains("[x] 1. 读入口"), "{block}");
+        assert!(block.contains("[>] 2. 改实现"), "{block}");
+        assert!(block.contains("[ ] 3. 跑测试"), "{block}");
+        // 没有标题的步骤会被跳过；全是空步骤时不注入
+        let empty = serde_json::json!([{ "status": "pending" }]);
+        assert!(plan_block(empty.as_array().unwrap()).is_none());
+    }
+
+    #[test]
+    fn repair_json_loose_handles_common_model_mistakes() {
+        // 代码围栏 + 前后闲话
+        let fenced = repair_json_loose("好的，参数如下：\n```json\n{\"path\":\"src/a.ts\"}\n```").unwrap();
+        assert_eq!(fenced["path"], serde_json::json!("src/a.ts"));
+        // 尾逗号
+        let trailing = repair_json_loose("{\"a\":1,\"b\":[1,2,],}").unwrap();
+        assert_eq!(trailing["b"], serde_json::json!([1, 2]));
+        // 智能引号 + 全角标点
+        let smart = repair_json_loose("{“a”：1，“b”：2，}").unwrap();
+        assert_eq!(smart["b"], serde_json::json!(2));
+        // 单引号伪 JSON
+        let single = repair_json_loose("{'query':'AI agent'}").unwrap();
+        assert_eq!(single["query"], serde_json::json!("AI agent"));
+        // 实在修不出来要返回 None，不能假装成了空对象
+        assert!(repair_json_loose("{\"steps\": [oops").is_none());
+    }
+
+    #[test]
+    fn parse_tool_arguments_accepts_object_and_double_encoded_string() {
+        let object = serde_json::json!({ "path": "a.ts" });
+        assert_eq!(parse_tool_arguments(Some(&object)).unwrap().0["path"], serde_json::json!("a.ts"));
+
+        let text = serde_json::json!("{\"path\":\"b.ts\"}");
+        assert_eq!(parse_tool_arguments(Some(&text)).unwrap().0["path"], serde_json::json!("b.ts"));
+
+        // 双重编码：字符串里还是一条 JSON 字符串
+        let nested = serde_json::json!(serde_json::to_string("{\"path\":\"c.ts\"}").unwrap());
+        assert_eq!(parse_tool_arguments(Some(&nested)).unwrap().0["path"], serde_json::json!("c.ts"));
+
+        // 修复成功时必须带说明，前端与模型都能看到参数被纠正过
+        let repaired = parse_tool_arguments(Some(&serde_json::json!("```json\n{\"path\":\"d.ts\",}\n```"))).unwrap();
+        assert_eq!(repaired.0["path"], serde_json::json!("d.ts"));
+        assert!(repaired.1.is_some());
+
+        // 数组/数字不是合法参数形态
+        assert!(parse_tool_arguments(Some(&serde_json::json!([1, 2]))).is_err());
+    }
+
+    #[test]
+    fn normalize_tool_name_recovers_common_spelling_variants() {
+        assert_eq!(normalize_tool_name("read_file"), "read_file");
+        assert_eq!(normalize_tool_name("readFile"), "read_file");
+        assert_eq!(normalize_tool_name("read-file"), "read_file");
+        assert_eq!(normalize_tool_name("ReadFile"), "read_file");
+        assert_eq!(normalize_tool_name("tool_read_file"), "read_file");
+        assert_eq!(normalize_tool_name("serach_files"), "search_files");
+        assert_eq!(normalize_tool_name("GET_TIME"), "get_time");
+        // 完全不认识的名字原样返回，由上层报「未提供该工具」
+        assert_eq!(normalize_tool_name("shell_exec"), "shell_exec");
+        assert_eq!(normalize_tool_name(""), "");
+    }
+
+    #[test]
+    fn workspace_refs_block_injects_content_and_explains_failures() {
+        let dir = std::env::temp_dir().join(format!("llm-refs-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(dir.join("a.txt"), "hello refs").unwrap();
+        let ws = Workspace::sandbox(dir.clone(), dir.join("backup"));
+        let refs = vec!["a.txt".to_string(), "missing.txt".to_string()];
+        let block = build_workspace_refs_block(&ws, &refs).expect("应生成资料块");
+        // 正常文件要带内容；不存在的文件要留下说明，模型才知道它没看到内容。
+        assert!(block.contains("hello refs"));
+        assert!(block.contains("missing.txt"));
+        assert!(block.contains("未注入"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn subagent_tools_are_read_only_and_delegate_always_available() {
+        let names_of = |value: serde_json::Value| -> Vec<String> {
+            value
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| {
+                            item.pointer("/function/name")
+                                .and_then(|name| name.as_str())
+                                .map(str::to_string)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        // 委派调查不写盘，所以任何权限档位都该暴露 delegate_task。
+        for permission in [AgentPermission::Read, AgentPermission::Edit, AgentPermission::Full] {
+            assert!(
+                names_of(agent_tool_defs(permission)).contains(&"delegate_task".to_string()),
+                "{permission:?} 应能委派子智能体"
+            );
+        }
+        let sub = names_of(subagent_tool_defs());
+        assert_eq!(
+            sub,
+            vec![
+                "list_files", "read_file", "search_files", "code_index", "find_references",
+                "read_many_files", "git_log", "git_status", "git_diff", "lsp_definition",
+                "lsp_references", "lsp_hover", "lsp_document_symbols", "lsp_workspace_symbols",
+                "lsp_diagnostics",
+            ]
+        );
+        // 子智能体不能再写盘、执行命令或继续向下委派：否则绕过主链路的审批。
+        for banned in ["write_file", "edit_file", "apply_patch", "delete_file", "run_command", "delegate_task"] {
+            assert!(!sub.contains(&banned.to_string()), "子智能体不应暴露 {banned}");
+        }
+        assert!(validate_tool_args("delegate_task", &serde_json::json!({})).is_some());
+        assert!(validate_tool_args("delegate_task", &serde_json::json!({ "task": "  " })).is_some());
+        assert!(
+            validate_tool_args("delegate_task", &serde_json::json!({ "task": "梳理 src" }))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn validate_tool_args_requires_mandatory_fields() {
+        // 缺 path：给出可行动提示，并附带参数示例
+        let hint = validate_tool_args("read_file", &serde_json::json!({})).unwrap();
+        assert!(hint.contains("path"), "{hint}");
+        assert!(hint.contains("\"path\""), "{hint}");
+        // 空串等同于缺失
+        assert!(validate_tool_args("run_command", &serde_json::json!({ "command": "  " })).is_some());
+        // write_file 的空内容合法（允许写空文件）
+        assert!(validate_tool_args(
+            "write_file",
+            &serde_json::json!({ "path": "a.txt", "content": "" })
+        )
+        .is_none());
+        // edit_file 必须给出 edits 或 old_string
+        assert!(validate_tool_args("edit_file", &serde_json::json!({ "path": "a.ts" })).is_some());
+        assert!(validate_tool_args(
+            "edit_file",
+            &serde_json::json!({
+                "path": "a.ts",
+                "edits": [{ "old_string": "a", "new_string": "b" }]
+            })
+        )
+        .is_none());
+    }
+
+    #[tokio::test]
+    async fn invalid_tool_arguments_return_error_instead_of_running() {
+        let calls = serde_json::json!([{
+            "id": "call_bad",
+            "function": { "name": "update_plan", "arguments": "{\"steps\": [oops" }
+        }]);
+        let allowed = allowed_tool_names(&Some(serde_json::json!([
+            { "function": { "name": "update_plan" } }
+        ])));
+        let results = execute_tools(
+            &calls,
+            &reqwest::Client::new(),
+            &AppSettings::default(),
+            &allowed,
+            None,
+            &CancelToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        let error = results[0]["result"]["error"].as_str().unwrap();
+        assert!(error.contains("参数无法使用"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn tool_name_typo_and_repaired_args_are_visible_in_result() {
+        let calls = serde_json::json!([
+            { "id": "call_a", "function": { "name": "readFile", "arguments": "{}" } },
+            {
+                "id": "call_b",
+                "function": {
+                    "name": "read_file",
+                    "arguments": "```json\n{\"path\":\"a.ts\",}\n```"
+                }
+            }
+        ]);
+        let allowed = allowed_tool_names(&Some(serde_json::json!([
+            { "function": { "name": "read_file" } }
+        ])));
+        let results = execute_tools(
+            &calls,
+            &reqwest::Client::new(),
+            &AppSettings::default(),
+            &allowed,
+            None,
+            &CancelToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        // 名称已纠正，缺少 path 时按真实工具名报错
+        assert_eq!(results[0]["name"], "read_file");
+        assert!(results[0]["result"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("path"));
+        // 参数修复成功：说明挂在卡片与结果里，且确实执行到了工具（无工作区提示）
+        assert!(results[1]["note"].as_str().unwrap().contains("自动修复"));
+        assert!(results[1]["result"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("工作区"));
+    }
+
+    #[tokio::test]
+    async fn apply_patch_tool_writes_multiple_files() {
+        let root = std::env::temp_dir().join(format!(
+            "foru_patch_tool_{}_{}",
+            std::process::id(),
+            chrono::Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/a.rs"), "fn a() {}\n").unwrap();
+        std::fs::write(root.join("src/b.rs"), "fn b() {}\n").unwrap();
+        let ws = crate::infra::workspace::Workspace {
+            root: root.clone(),
+            permission: AgentPermission::Edit,
+            max_files: 100,
+            max_read_bytes: 64 * 1024,
+            max_shell_secs: 10,
+            extra_excludes: String::new(),
+            backup_dir: root.join(".backups"),
+        };
+        let arguments = serde_json::json!({
+            "patches": [
+                { "path": "src/a.rs", "edits": [{ "old_string": "fn a() {}", "new_string": "fn a() { /*x*/ }" }] },
+                { "path": "src/b.rs", "content": "fn b() { println!(\"b\"); }\n" }
+            ]
+        })
+        .to_string();
+        let calls = serde_json::json!([{
+            "id": "call_patch",
+            "function": { "name": "apply_patch", "arguments": arguments }
+        }]);
+        let allowed = allowed_tool_names(&Some(serde_json::json!([
+            { "function": { "name": "apply_patch" } }
+        ])));
+        let results = execute_tools(
+            &calls,
+            &reqwest::Client::new(),
+            &AppSettings::default(),
+            &allowed,
+            Some(&ws),
+            &CancelToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(results[0]["result"]["total"], 2);
+        assert!(std::fs::read_to_string(root.join("src/a.rs"))
+            .unwrap()
+            .contains("/*x*/"));
+        assert!(std::fs::read_to_string(root.join("src/b.rs"))
+            .unwrap()
+            .contains("println"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn update_plan_tool_returns_checklist() {
+        let calls = serde_json::json!([{
+            "id": "call_plan",
+            "type": "function",
+            "function": {
+                "name": "update_plan",
+                "arguments": "{\"steps\":[{\"title\":\"读取入口\",\"status\":\"completed\"},{\"title\":\"修改实现\",\"status\":\"in_progress\"}]}"
+            }
+        }]);
+        let allowed = allowed_tool_names(&Some(serde_json::json!([
+            { "function": { "name": "update_plan" } }
+        ])));
+        let results = execute_tools(
+            &calls,
+            &reqwest::Client::new(),
+            &AppSettings::default(),
+            &allowed,
+            None,
+            &CancelToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(results[0]["result"]["total"], 2);
+        assert_eq!(results[0]["result"]["completed"], 1);
+        assert!(results[0]["result"]["steps"][1]["title"]
+            .as_str()
+            .unwrap()
+            .contains("修改实现"));
     }
     use crate::types::AppSettings;
 
@@ -2711,6 +7885,7 @@ mod tests {
             images_json: Some(json.clone()),
             attachment_ids_json: None,
             model: None,
+            elapsed_ms: None,
         };
         // 历史按时间升序：[最早, 中间, 最近]，预算只够最近一轮的最多两张。
         let history = vec![message("oldest"), message("middle"), message("newest")];
@@ -2913,7 +8088,7 @@ mod tests {
             "id": "t1",
             "function": { "name": "get_time", "arguments": "{}" }
         }]);
-        let results = execute_tools(&calls, &reqwest::Client::new(), &AppSettings::default(), &test_tools(), &CancelToken::new()).await.unwrap();
+        let results = execute_tools(&calls, &reqwest::Client::new(), &AppSettings::default(), &test_tools(), None, &CancelToken::new(), None).await.unwrap();
         let tz = results[0]["result"]["timezone"].as_str().unwrap();
         assert!(!tz.is_empty());
         assert_ne!(tz, "Asia/Shanghai", "时区偏移必须来自本机");
@@ -2925,13 +8100,13 @@ mod tests {
             "id": "c1",
             "function": { "name": "calculate", "arguments": "{\"expression\":\"2*(3+4)\"}" }
         }]);
-        let results = execute_tools(&calls, &reqwest::Client::new(), &AppSettings::default(), &test_tools(), &CancelToken::new()).await.unwrap();
+        let results = execute_tools(&calls, &reqwest::Client::new(), &AppSettings::default(), &test_tools(), None, &CancelToken::new(), None).await.unwrap();
         assert_eq!(results[0]["result"]["result"].as_str().unwrap(), "14");
         let bad = serde_json::json!([{
             "id": "c2",
             "function": { "name": "calculate", "arguments": "{\"expression\":\"__import__('os')\"}" }
         }]);
-        let results = execute_tools(&bad, &reqwest::Client::new(), &AppSettings::default(), &test_tools(), &CancelToken::new()).await.unwrap();
+        let results = execute_tools(&bad, &reqwest::Client::new(), &AppSettings::default(), &test_tools(), None, &CancelToken::new(), None).await.unwrap();
         assert!(results[0]["result"]["error"].is_string());
     }
 
@@ -2942,7 +8117,7 @@ mod tests {
             "id": "c1",
             "function": { "name": "calculate", "arguments": {"expression": "6*7"} }
         }]);
-        let results = execute_tools(&calls, &reqwest::Client::new(), &AppSettings::default(), &test_tools(), &CancelToken::new()).await.unwrap();
+        let results = execute_tools(&calls, &reqwest::Client::new(), &AppSettings::default(), &test_tools(), None, &CancelToken::new(), None).await.unwrap();
         assert_eq!(results[0]["result"]["result"].as_str().unwrap(), "42");
         assert_eq!(results[0]["arguments"]["expression"], serde_json::json!("6*7"));
     }
@@ -2975,7 +8150,9 @@ mod tests {
             &reqwest::Client::new(),
             &AppSettings::default(),
             &Default::default(),
+            None,
             &CancelToken::new(),
+            None,
         )
         .await
         .unwrap();
@@ -2996,7 +8173,9 @@ mod tests {
             &reqwest::Client::new(),
             &AppSettings::default(),
             &test_tools(),
+            None,
             &token,
+            None,
         )
         .await;
         assert!(matches!(result, Err(crate::error::AppError::Cancelled)));
@@ -3008,7 +8187,768 @@ mod tests {
             "id": "w1",
             "function": { "name": "web_search", "arguments": "{\"query\":\"\"}" }
         }]);
-        let results = execute_tools(&calls, &reqwest::Client::new(), &AppSettings::default(), &test_tools(), &CancelToken::new()).await.unwrap();
+        let results = execute_tools(&calls, &reqwest::Client::new(), &AppSettings::default(), &test_tools(), None, &CancelToken::new(), None).await.unwrap();
         assert!(results[0]["result"]["error"].is_string());
     }
+
+    #[test]
+    fn normalize_json_for_signature_ignores_key_order() {
+        let a = serde_json::json!({"query":"foo","glob":"*.rs","context":2});
+        let b = serde_json::json!({"context":2,"query":"foo","glob":"*.rs"});
+        assert_eq!(
+            normalize_json_for_signature(&a).to_string(),
+            normalize_json_for_signature(&b).to_string()
+        );
+    }
+
+    #[test]
+    fn tool_round_signature_counts_only_readonly_search_calls() {
+        // 两次同签名只读调用 + 一次写调用：签名只含只读部分，不受 key 顺序影响。
+        let calls = serde_json::json!([
+            {"function": {"name": "search_files", "arguments": {"query":"foo","glob":"*.rs"}}},
+            {"function": {"name": "write_file", "arguments": {"path":"a.rs","content":"x"}}},
+            {"function": {"name": "read_file", "arguments": {"path":"src/a.rs"}}}
+        ]);
+        let sig = tool_round_signature(&calls).unwrap();
+        assert!(sig.contains("search_files:"));
+        assert!(sig.contains("read_file:"));
+        assert!(!sig.contains("write_file"), "写工具不应计入空转签名");
+
+        // 转义 JSON 字符串形态的参数也能解析（OpenAI 兼容后端）。
+        let escaped = serde_json::json!([
+            {"function": {"name": "search_files", "arguments": "{\"query\":\"foo\"}"}}
+        ]);
+        assert!(tool_round_signature(&escaped).unwrap().contains("\"query\":\"foo\""));
+
+        // 全是写工具时无签名（不检测空转）。
+        let writes_only = serde_json::json!([
+            {"function": {"name": "edit_file", "arguments": {"path":"a.rs","edits":[]}}}
+        ]);
+        assert!(tool_round_signature(&writes_only).is_none());
+    }
+
+    #[test]
+    fn detect_tool_stall_requires_consecutive_identical_signatures() {
+        // 不足 3 轮：不触发。
+        assert!(detect_tool_stall(&["s".into(), "s".into()]).is_none());
+        // 连续 3 轮相同：级别 1。
+        let level1 = detect_tool_stall(&["s".into(), "s".into(), "s".into()]).unwrap();
+        assert_eq!(level1.0, 1);
+        assert!(level1.1.contains("换一种方式"));
+        // 连续 4 轮相同：升级到级别 2（强制收尾）。
+        let level2 = detect_tool_stall(&["s".into(), "s".into(), "s".into(), "s".into()]).unwrap();
+        assert_eq!(level2.0, 2);
+        assert!(level2.1.contains("停止调用工具"));
+        // 中间有变化：不触发（detect 只看最近连续段，传入未去重的原始历史时
+        // 由调用方保证清空；这里验证「最近 3 轮不全相同」不触发）。
+        assert!(detect_tool_stall(&["s".into(), "s".into(), "different".into()]).is_none());
+        // 空签名不算空转。
+        assert!(detect_tool_stall(&["".into(), "".into(), "".into()]).is_none());
+    }
+
+    #[test]
+    fn count_round_failures_only_counts_error_results() {
+        let results = json!([
+            { "name": "edit_file", "result": { "path": "a.rs", "added": 1 } },
+            { "name": "edit_file", "result": { "error": "old_string 没有匹配" } },
+            { "name": "run_command", "result": { "error": "命令超时" } }
+        ]);
+        assert_eq!(count_round_failures(&results), 2);
+        // 全部成功：0。
+        let ok = json!([
+            { "name": "read_file", "result": { "content": "..." } }
+        ]);
+        assert_eq!(count_round_failures(&ok), 0);
+        // 非数组结构：0，不能 panic。
+        assert_eq!(count_round_failures(&json!({"result": {}})), 0);
+    }
+
+    #[test]
+    fn failure_streak_hint_escalates_at_hard_limit() {
+        // 未达软阈值：无提示。
+        let (level, _) = failure_streak_hint(FAILURE_STREAK_LIMIT - 1);
+        assert_eq!(level, 1);
+        // 达到软阈值：级别 1，提示先核对状态再换方案。
+        let (level, hint) = failure_streak_hint(FAILURE_STREAK_LIMIT);
+        assert_eq!(level, 1);
+        assert!(hint.contains("核对真实状态"));
+        // 达到硬上限：级别 2，强制收尾。
+        let (level, hint) = failure_streak_hint(FAILURE_STREAK_HARD_LIMIT);
+        assert_eq!(level, 2);
+        assert!(hint.contains("停止调用工具"));
+    }
+
+    #[test]
+    fn tool_intent_nudge_only_fires_for_unexecuted_actions() {
+        // 要求动手 + 只给建议：触发纠偏。
+        assert!(needs_tool_intent_nudge(
+            "帮我修一下 login.rs 的报错",
+            "你可以运行 cargo test 查看具体错误"
+        ));
+        assert!(needs_tool_intent_nudge(
+            "修复这个 bug",
+            "建议你在终端执行 pnpm build 后再看输出"
+        ));
+        // 纯咨询不触发。
+        assert!(!needs_tool_intent_nudge(
+            "怎么实现登录？",
+            "你可以先写一个登录函数"
+        ));
+        // 已经动过手不触发。
+        assert!(!needs_tool_intent_nudge(
+            "帮我新建组件",
+            "已创建 src/Button.tsx，并补充了类型定义"
+        ));
+        // 没有操作意图不触发；长回答不触发。
+        assert!(!needs_tool_intent_nudge(
+            "解释一下所有权",
+            "你可以把它理解成..."
+        ));
+        assert!(!needs_tool_intent_nudge(
+            "帮我改一下",
+            &"你可以运行测试 ".repeat(300)
+        ));
+    }
+
+    #[test]
+    fn new_tools_are_validated_classified_and_exposed_by_permission() {
+        for name in ["read_many_files", "web_fetch", "move_file", "copy_file", "make_dir"] {
+            assert!(
+                validate_tool_args(name, &serde_json::json!({})).is_some(),
+                "{name} 应校验必填参数"
+            );
+            assert_ne!(tool_args_example(name), "{}", "{name} 应给出可抄的示例");
+        }
+        assert!(validate_tool_args("read_many_files", &serde_json::json!({"paths": []})).is_some());
+        assert!(
+            validate_tool_args("move_file", &serde_json::json!({"from": "a", "to": "a"})).is_some()
+        );
+        assert!(
+            validate_tool_args("move_file", &serde_json::json!({"from": "a", "to": "b"})).is_none()
+        );
+
+        assert!(is_read_only_tool("read_many_files"));
+        assert!(is_read_only_tool("git_log"));
+        assert!(is_read_only_tool("web_fetch"));
+        assert!(is_fs_tool("read_many_files"));
+        assert!(!is_fs_tool("web_fetch"));
+        assert_eq!(approval_category("move_file"), Some("write"));
+        assert_eq!(approval_category("copy_file"), Some("write"));
+        assert_eq!(approval_category("make_dir"), Some("write"));
+
+        let full: Vec<String> = agent_tool_defs(AgentPermission::Full)
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_string))
+            .collect();
+        for name in [
+            "read_many_files",
+            "git_log",
+            "move_file",
+            "copy_file",
+            "make_dir",
+        ] {
+            assert!(full.iter().any(|item| item == name), "完整权限应暴露 {name}");
+        }
+    }
+
+    // ---------- 工具链实测脚手架 ----------
+    // 用 `FORU_SMOKE_NETWORK=1 cargo test --lib smoke_ -- --nocapture` 跑完整链路；
+    // 设置 FORU_SMOKE_BASE_URL / FORU_SMOKE_API_KEY / FORU_SMOKE_MODEL 后，
+    // smoke_real_model_native_tool_call 会直接打真实模型端点（需支持原生 tool calling）。
+
+    fn smoke_temp_root(tag: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "foru_smoke_{tag}_{}_{}",
+            std::process::id(),
+            chrono::Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        root
+    }
+
+    fn smoke_workspace(root: &std::path::Path) -> Workspace {
+        Workspace {
+            root: root.to_path_buf(),
+            permission: AgentPermission::Full,
+            max_files: 200,
+            max_read_bytes: 256 * 1024,
+            max_shell_secs: 10,
+            extra_excludes: String::new(),
+            backup_dir: root.join(".backups"),
+        }
+    }
+
+    /// 完整走一遍原生 tool calling：模型发 tool_calls → 校验 → 真实执行 →
+    /// tool 结果回灌 → 模型给出最终答复。默认用本地脚本化模型，便于 CI 复现。
+    #[tokio::test]
+    async fn smoke_native_tool_call_roundtrip() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let root = smoke_temp_root("native");
+        std::fs::write(root.join("src/main.ts"), "export const answer = 42;\n").unwrap();
+        let ws = smoke_workspace(&root);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut saw_tools = false;
+            for round in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 8192];
+                let mut data = Vec::new();
+                loop {
+                    let n = socket.read(&mut buf).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    data.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&data[..pos]).to_ascii_lowercase();
+                        let len = head
+                            .lines()
+                            .find_map(|line| {
+                                line.strip_prefix("content-length:")
+                                    .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                            })
+                            .unwrap_or(0);
+                        if data.len() >= pos + 4 + len {
+                            break;
+                        }
+                    }
+                }
+                let request = String::from_utf8_lossy(&data).to_string();
+                if request.contains("\"tools\":[") {
+                    saw_tools = true;
+                }
+                let payload = if round == 0 {
+                    serde_json::json!({
+                        "choices": [{"message": {"role": "assistant", "content": null,
+                            "tool_calls": [{"id": "call_smoke", "type": "function",
+                                "function": {"name": "read_many_files",
+                                    "arguments": "{\"paths\":[\"src/main.ts\"]}"}}]}}],
+                        "usage": {"prompt_tokens": 12_000, "completion_tokens": 40}
+                    })
+                    .to_string()
+                } else {
+                    serde_json::json!({
+                        "choices": [{"message": {"role": "assistant", "content": "已读取并完成核对。"}}],
+                        "usage": {"prompt_tokens": 12_400, "completion_tokens": 20}
+                    })
+                    .to_string()
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+            assert!(saw_tools, "请求里必须携带原生 tools 定义");
+        });
+
+        let adapter = crate::engine::openai_compat::OpenAiCompat::new(
+            reqwest::Client::new(),
+            format!("http://{addr}"),
+            None,
+            "smoke-model",
+            "smoke",
+        );
+        let tools = agent_tool_defs(AgentPermission::Full);
+        let first_round = [ChatMessage::text("user", "读一下 src/main.ts")];
+        let done = adapter
+            .chat_once(
+                &ChatReq {
+                    model: "smoke-model".into(),
+                    messages: &first_round,
+                    tools: Some(&tools),
+                    tool_choice: Some(serde_json::json!("auto")),
+                    ..Default::default()
+                },
+                &CancelToken::new(),
+            )
+            .await
+            .unwrap();
+        let calls = done.tool_calls.expect("模型应返回原生 tool_calls");
+        assert_eq!(calls[0]["function"]["name"], "read_many_files");
+        let (args, _) =
+            parse_tool_arguments(calls[0]["function"].get("arguments")).expect("参数应可解析");
+        assert!(validate_tool_args("read_many_files", &args).is_none());
+
+        let allowed: std::collections::HashSet<String> = ["read_many_files"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let results = execute_tools(
+            &calls,
+            &reqwest::Client::new(),
+            &crate::types::AppSettings::default(),
+            &allowed,
+            Some(&ws),
+            &CancelToken::new(),
+            None,
+        )
+        .await
+        .expect("工具应成功执行");
+        assert!(
+            serde_json::to_string(&results)
+                .unwrap()
+                .contains("answer = 42"),
+            "工具结果应带回真实文件内容"
+        );
+
+        let second_round = [
+            ChatMessage::text("user", "读一下 src/main.ts"),
+            ChatMessage {
+                role: "assistant".into(),
+                content: String::new(),
+                images: None,
+                tool_calls: Some(calls),
+                tool_call_id: None,
+            },
+            ChatMessage {
+                role: "tool".into(),
+                content: results.to_string(),
+                images: None,
+                tool_calls: None,
+                tool_call_id: Some("call_smoke".into()),
+            },
+        ];
+        let final_done = adapter
+            .chat_once(
+                &ChatReq {
+                    model: "smoke-model".into(),
+                    messages: &second_round,
+                    tools: Some(&tools),
+                    ..Default::default()
+                },
+                &CancelToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(final_done.content, "已读取并完成核对。");
+        server.await.unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 跨文件 apply_patch → 结构化诊断注入 → 第二轮修复 → 诊断清零。
+    #[tokio::test]
+    async fn smoke_apply_patch_diagnose_repair_loop() {
+        use crate::infra::diagnostics;
+
+        let root = smoke_temp_root("repair");
+        let ws = smoke_workspace(&root);
+        std::fs::write(
+            root.join("src/math.ts"),
+            "export function add(a: number, b: number) {\n  return a + b;\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/index.ts"),
+            "import { add } from './math';\nexport const total = add(1, 2);\n",
+        )
+        .unwrap();
+        let allowed: std::collections::HashSet<String> = ["apply_patch"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let http = reqwest::Client::new();
+        async fn run_patch(
+            patches: serde_json::Value,
+            http: &reqwest::Client,
+            allowed: &std::collections::HashSet<String>,
+            ws: &Workspace,
+        ) -> serde_json::Value {
+            let calls = serde_json::json!([{
+                "id": "call_patch", "type": "function",
+                "function": {"name": "apply_patch", "arguments": patches.to_string()}
+            }]);
+            execute_tools(
+                &calls,
+                http,
+                &crate::types::AppSettings::default(),
+                allowed,
+                Some(ws),
+                &CancelToken::new(),
+                None,
+            )
+            .await
+            .unwrap()
+        }
+
+        // 第 1 轮：一次补丁同时改两个文件，故意留下语法错误。
+        run_patch(
+            serde_json::json!({"patches": [
+                {"path": "src/math.ts", "edits": [{"old_string": "return a + b;", "new_string": "return a + b"}]},
+                {"path": "src/index.ts", "edits": [{"old_string": "add(1, 2)", "new_string": "add(1, 3)"}]}
+            ]}),
+            &http,
+            &allowed,
+            &ws,
+        )
+        .await;
+        assert!(std::fs::read_to_string(root.join("src/math.ts"))
+            .unwrap()
+            .contains("return a + b\n"));
+        assert!(std::fs::read_to_string(root.join("src/index.ts"))
+            .unwrap()
+            .contains("add(1, 3)"));
+
+        let failing = diagnostics::report_from_output(
+            &root,
+            "pnpm build",
+            "TypeScript 检查",
+            &serde_json::json!({
+                "stdout": "src/math.ts(2,10): error TS1005: ';' expected.\n",
+                "stderr": "", "exitCode": 2, "durationMs": 120
+            }),
+        );
+        assert_eq!(failing.counts.error, 1);
+        let before = diagnostics::keys(&failing.diagnostics);
+        let injected = diagnostics::diagnostics_block(&failing, &std::collections::HashSet::new())
+            .expect("新增错误必须注入下一轮");
+        assert!(injected.contains("TS1005"), "诊断块应带错误码供模型定位");
+
+        // 第 2 轮：按诊断块修复两处，再跑一次诊断应清零。
+        run_patch(
+            serde_json::json!({"patches": [
+                {"path": "src/math.ts", "edits": [{"old_string": "return a + b", "new_string": "return a + b;"}]},
+                {"path": "src/index.ts", "edits": [{"old_string": "add(1, 3)", "new_string": "add(1, 2)"}]}
+            ]}),
+            &http,
+            &allowed,
+            &ws,
+        )
+        .await;
+        let clean = diagnostics::report_from_output(
+            &root,
+            "pnpm build",
+            "TypeScript 检查",
+            &serde_json::json!({
+                "stdout": "", "stderr": "", "exitCode": 0, "durationMs": 95
+            }),
+        );
+        assert!(clean.diagnostics.is_empty());
+        let clean_block = diagnostics::diagnostics_block(&clean, &before).unwrap_or_default();
+        assert!(
+            clean_block.contains("没有错误或警告"),
+            "干净检查应给模型明确的成功确认：{clean_block}"
+        );
+        assert!(
+            !clean_block.contains("TS1005"),
+            "已修复的错误不应再次回灌：{clean_block}"
+        );
+        assert!(
+            std::fs::read_dir(root.join(".backups")).unwrap().next().is_some(),
+            "每轮改写都应留下备份"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 真实网页抓取 + SSRF 防护。默认跳过网络，避免 CI 依赖外网。
+    #[tokio::test]
+    async fn smoke_web_fetch_live_page_and_ssrf_guard() {
+        for blocked in [
+            "http://127.0.0.1:8080/a",
+            "http://localhost/a",
+            "http://169.254.169.254/latest/meta-data/",
+            "file:///etc/passwd",
+        ] {
+            assert!(
+                crate::infra::web_search::fetch_page(blocked, 1000).await.is_err(),
+                "必须拒绝内网/元数据/非 http 地址：{blocked}"
+            );
+        }
+        if std::env::var("FORU_SMOKE_NETWORK").ok().as_deref() != Some("1") {
+            eprintln!("[smoke] 跳过真实网页抓取：设置 FORU_SMOKE_NETWORK=1 开启");
+            return;
+        }
+        let fetched = tokio::time::timeout(
+            std::time::Duration::from_secs(25),
+            crate::infra::web_search::fetch_page("https://example.com", 4000),
+        )
+        .await
+        .expect("抓取不应超时");
+        let (url, text) = fetched.expect("真实网页应抓取成功");
+        assert!(url.contains("example.com"));
+        assert!(
+            text.to_ascii_lowercase().contains("example domain"),
+            "应提取到网页正文，实际前 300 字：{}",
+            text.chars().take(300).collect::<String>()
+        );
+        println!("[smoke] web_fetch 实抓成功：{url}，正文 {} 字", text.chars().count());
+    }
+
+    /// 配置真实模型端点后，验证其对原生 tools 的响应能被完整解析、执行与回灌。
+    #[tokio::test]
+    async fn smoke_real_model_native_tool_call() {
+        let Ok(base_url) = std::env::var("FORU_SMOKE_BASE_URL") else {
+            eprintln!("[smoke] 跳过真实模型：未设置 FORU_SMOKE_BASE_URL");
+            return;
+        };
+        let api_key = std::env::var("FORU_SMOKE_API_KEY").unwrap_or_default();
+        let model = std::env::var("FORU_SMOKE_MODEL").unwrap_or_else(|_| "smoke-model".into());
+        let adapter = crate::engine::openai_compat::OpenAiCompat::new(
+            reqwest::Client::new(),
+            base_url.trim_end_matches('/'),
+            if api_key.is_empty() { None } else { Some(api_key) },
+            &model,
+            "smoke-real-model",
+        );
+        let tools = agent_tool_defs(AgentPermission::Read);
+        let messages = [ChatMessage::text(
+            "user",
+            "请使用 read_file 工具读取 README.md 的第一行，并只回答那一行内容。必须调用工具。",
+        )];
+        let done = adapter
+            .chat_once(
+                &ChatReq {
+                    model: model.clone(),
+                    messages: &messages,
+                    tools: Some(&tools),
+                    tool_choice: Some(serde_json::json!("required")),
+                    max_tokens: Some(512),
+                    ..Default::default()
+                },
+                &CancelToken::new(),
+            )
+            .await
+            .expect("真实模型请求失败");
+        let calls = done.tool_calls.expect("模型未返回 tool_calls（不支持原生工具调用？）");
+        assert!(!calls.as_array().map(Vec::is_empty).unwrap_or(true));
+        println!("[smoke] 真实模型 tool_calls：{calls}");
+    }
+
+    /// MCP 工具与内置调度链的接线：名称归一化、校验、只读分类、审批与执行。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mcp_tools_are_wired_into_agent_loop() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = crate::infra::mcp::test_lock();
+        let dir = std::env::temp_dir().join(format!(
+            "foru_mcp_wire_{}_{}",
+            std::process::id(),
+            chrono::Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::infra::mcp::set_data_dir_for_test(&dir);
+        let script = dir.join("mcp-wire.sh");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"wire","version":"1"}}}'
+      ;;
+    *'"tools/list"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"read_note","description":"读取笔记","inputSchema":{"type":"object","properties":{"id":{"type":"string"}}},"annotations":{"readOnlyHint":true}}]}}'
+      ;;
+    *'"tools/call"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"note-content"}],"isError":false}}'
+      ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let config = crate::infra::mcp::McpServerConfig {
+            name: "wire".into(),
+            command: script.to_string_lossy().to_string(),
+            args: vec![],
+            env: std::collections::HashMap::new(),
+            enabled: true,
+        };
+        crate::infra::mcp::save_config(&[config]).unwrap();
+        crate::infra::mcp::refresh().await.unwrap();
+
+        let full = "mcp__wire__read_note";
+        assert_eq!(normalize_tool_name("mcp__wire__read_note"), full);
+        // 未知的 MCP 工具不能被模糊匹配成内置工具。
+        assert_eq!(normalize_tool_name("mcp__wire__read_flie"), "mcp__wire__read_flie");
+        assert!(validate_tool_args(full, &serde_json::json!({"id":"1"})).is_none());
+        assert!(validate_tool_args(full, &serde_json::json!(["bad"])).is_some());
+        assert!(is_read_only_tool(full));
+        assert_eq!(approval_category(full), None);
+
+        let allowed: std::collections::HashSet<String> = [full.to_string()].into_iter().collect();
+        let calls = serde_json::json!([{
+            "id": "call_mcp", "type": "function",
+            "function": {"name": full, "arguments": "{\"id\":\"1\"}"}
+        }]);
+        let results = execute_tools(
+            &calls,
+            &reqwest::Client::new(),
+            &crate::types::AppSettings::default(),
+            &allowed,
+            None,
+            &CancelToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(results[0]["name"], full);
+        assert_eq!(results[0]["result"]["content"], "note-content");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn builtin_protocol_parses_calls_and_strips_raw_blocks() {
+        let raw = "我先看一下。\n<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"src/a.rs\"}}</tool_call>\n\
+                   <tool_call name=\"search_files\">{\"query\":\"foo\"}</tool_call>\n结束";
+        let (calls, clean) = parse_builtin_tool_calls(raw);
+        let array = calls.as_array().unwrap();
+        assert_eq!(array.len(), 2);
+        assert_eq!(array[0]["function"]["name"], "read_file");
+        assert_eq!(array[0]["function"]["arguments"]["path"], "src/a.rs");
+        assert_eq!(array[1]["function"]["name"], "search_files");
+        assert_eq!(array[1]["function"]["arguments"]["query"], "foo");
+        assert!(!clean.contains("tool_call"));
+        assert!(clean.contains("我先看一下"));
+        assert!(clean.contains("结束"));
+    }
+
+    #[test]
+    fn builtin_protocol_ignores_prose_but_accepts_unclosed_blocks() {
+        let prose = "文中提到 tool_call 但不是标签。\n```json\n{\"name\":\"get_time\"}\n```";
+        let (calls, clean) = parse_builtin_tool_calls(prose);
+        assert!(calls.as_array().unwrap().is_empty());
+        assert_eq!(clean, prose);
+
+        // 真实 1.5B 模型实测会漏写 `</tool_call>`，必须在 JSON 对象处截断并照常执行。
+        let raw = "<tool_call>{\"name\":\"get_time\",\"arguments\":{}} 顺便说一句";
+        let (calls, clean) = parse_builtin_tool_calls(raw);
+        assert_eq!(calls.as_array().unwrap().len(), 1);
+        assert_eq!(calls[0]["function"]["name"], "get_time");
+        assert!(!clean.contains("tool_call"));
+    }
+
+    #[test]
+    fn builtin_protocol_prompt_and_whitelist_share_definitions() {
+        let defs = agent_tool_defs(AgentPermission::Read);
+        let array = defs.as_array().unwrap();
+        let prompt = builtin_tool_prompt(array);
+        assert!(prompt.contains("<tool_call>"));
+        assert!(prompt.contains("read_file"));
+        let names = builtin_allowed_names(array);
+        assert!(names.contains("read_file"));
+        assert!(!names.contains("write_file"), "只读档不应暴露写工具");
+    }
+
+    #[test]
+    fn builtin_results_payload_is_readable_and_honors_finish_hint() {
+        let calls = serde_json::json!([{
+            "id": "call_0", "type": "function",
+            "function": {"name": "read_file", "arguments": {"path": "a.txt"}}
+        }]);
+        let results = serde_json::json!([{
+            "name": "read_file", "result": {"path": "a.txt", "content": "hello"}
+        }]);
+        let payload = builtin_results_payload(&calls, &results, &[], false, false);
+        assert!(payload.starts_with("<tool_results>"));
+        assert!(payload.contains("read_file"));
+        assert!(payload.contains("继续下一步"));
+        let finished = builtin_results_payload(
+            &calls,
+            &results,
+            &["诊断通过".to_string()],
+            true,
+            false,
+        );
+        assert!(finished.contains("诊断通过"));
+        assert!(finished.contains("不要再调用工具"));
+    }
+
+    #[tokio::test]
+    async fn builtin_tool_calls_execute_through_allowlist() {
+        let dir = std::env::temp_dir().join(format!("foru-builtin-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "hello").unwrap();
+        let ws = Workspace {
+            root: dir.clone(),
+            permission: AgentPermission::Read,
+            max_files: 50,
+            max_read_bytes: 64 * 1024,
+            max_shell_secs: 5,
+            extra_excludes: String::new(),
+            backup_dir: dir.join(".bak"),
+        };
+        let defs = agent_tool_defs(AgentPermission::Read);
+        let allowed = builtin_allowed_names(defs.as_array().unwrap());
+
+        let (calls, _) = parse_builtin_tool_calls(
+            "<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.txt\"}}</tool_call>",
+        );
+        let results = execute_tools(
+            &calls,
+            &reqwest::Client::new(),
+            &crate::types::AppSettings::default(),
+            &allowed,
+            Some(&ws),
+            &CancelToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(results[0]["name"], "read_file", "results={results}");
+        assert_eq!(results[0]["result"]["preview"], "hello", "results={results}");
+
+        // 模型幻觉出未提供的写工具：必须被白名单拦下，不能真的删文件。
+        let (bad, _) = parse_builtin_tool_calls(
+            "<tool_call>{\"name\":\"delete_file\",\"arguments\":{\"path\":\"a.txt\"}}</tool_call>",
+        );
+        let blocked = execute_tools(
+            &bad,
+            &reqwest::Client::new(),
+            &crate::types::AppSettings::default(),
+            &allowed,
+            Some(&ws),
+            &CancelToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(blocked[0]["result"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("本轮没有向模型提供"));
+        assert!(dir.join("a.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn calls_mutate_workspace_detects_writes_but_not_reads() {
+        let write = serde_json::json!([{
+            "id": "1", "type": "function",
+            "function": {"name": "edit_file", "arguments": "{}"}
+        }]);
+        assert!(calls_mutate_workspace(&write));
+
+        let shell = serde_json::json!([{
+            "id": "1", "type": "function",
+            "function": {"name": "run_command", "arguments": "{}"}
+        }]);
+        assert!(calls_mutate_workspace(&shell));
+
+        let mcp_write = serde_json::json!([{
+            "id": "1", "type": "function",
+            "function": {"name": "mcp__fs__write_file", "arguments": "{}"}
+        }]);
+        assert!(calls_mutate_workspace(&mcp_write));
+
+        let reads = serde_json::json!([
+            {"id": "1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}},
+            {"id": "2", "type": "function", "function": {"name": "code_index", "arguments": "{}"}},
+            {"id": "3", "type": "function", "function": {"name": "git_status", "arguments": "{}"}}
+        ]);
+        assert!(!calls_mutate_workspace(&reads));
+    }
+
 }

@@ -1,6 +1,7 @@
 import { Channel, invoke } from '@tauri-apps/api/core'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import type {
+  AgentCheckState,
   AppSettings,
   ArchSupport,
   AttachmentRecord,
@@ -9,15 +10,24 @@ import type {
   CatalogModel,
   ChatEvent,
   ChatSummaryRecord,
+  CheckpointDiff,
+  CheckpointMeta,
+  CheckpointRestore,
   CliAgentInfo,
   CliInstallStatus,
+  DiagnosticCommand,
+  DiagnosticReport,
   DiagnosticsExport,
   DownloadEvent,
   DownloadRequest,
   EngineStatus,
   ExternalModels,
+  GitHunks,
+  GitOverview,
   HwInfo,
   LibraryItem,
+  LspServerConfig,
+  LspServerStatus,
   MessageRecord,
   MirrorAction,
   MirrorApplyResult,
@@ -27,9 +37,14 @@ import type {
   MirrorConfig,
   MirrorPlan,
   MirrorProbeResult,
+  McpServerConfig,
+  McpServerStatus,
+  McpToolInfo,
   MirrorStatus,
+  ModelProfile,
   ModelRecord,
   OnlineModel,
+  PlanStep,
   RequestTrace,
   SelfCheck,
   ServiceStatus,
@@ -45,6 +60,12 @@ import type {
   SessionRecord,
   SessionSummary,
   SwitchTarget,
+  TaskRun,
+  UndoItem,
+  UndoOutcome,
+  WorkspaceSummary,
+  WorktreeInfo,
+  WorktreeOutcome,
 } from './types'
 import { compactImageDataUrl, compactImageMap } from './utils'
 
@@ -131,15 +152,24 @@ export const ipc = {
     invoke<void>('chat_set_draft', { sessionId, content }),
   /** 压缩会话上下文：保留最近 keepRecent 条，把更早的消息交给模型生成摘要。
    *  返回 null 表示消息太少或没有新增可压缩内容。 */
-  chatCompress: (sessionId: string, keepRecent?: number) =>
+  chatCompress: (sessionId: string, keepRecent?: number, background?: boolean) =>
     invoke<ChatSummaryRecord | null>('chat_compress', {
       sessionId,
       keepRecent: keepRecent ?? null,
+      background: background ?? false,
     }),
   chatSummaryGet: (sessionId: string) =>
     invoke<ChatSummaryRecord | null>('chat_summary_get', { sessionId }),
+  /** 读取会话持久化的智能体任务计划步骤。 */
+  chatPlanGet: (sessionId: string) =>
+    invoke<PlanStep[]>('chat_plan_get', { sessionId }),
 
-  sessions: (query?: string) => invoke<SessionSummary[]>('session_list', { query: query || null }),
+  sessions: (query?: string, limit?: number, offset?: number) =>
+    invoke<SessionSummary[]>('session_list', {
+      query: query || null,
+      limit: limit ?? 300,
+      offset: offset ?? 0,
+    }),
   sessionCreate: (title?: string) => invoke<SessionRecord>('session_create', { title: title || null }),
   /** 从已有会话派生新会话；uptoMessageId 为可选分叉点（含该条）。 */
   sessionFork: (sourceId: string, uptoMessageId?: string, title?: string) =>
@@ -148,6 +178,9 @@ export const ipc = {
       uptoMessageId: uptoMessageId ?? null,
       title: title ?? null,
     }),
+  /** 复制会话为独立副本（无血缘），区别于派生分支。 */
+  sessionCopy: (sourceId: string) =>
+    invoke<SessionRecord>('session_copy', { sourceId, title: null }),
   sessionDetail: (sessionId: string) => invoke<SessionDetail>('session_detail', { sessionId }),
   sessionRename: (sessionId: string, title: string) =>
     invoke<void>('session_rename', { sessionId, title }),
@@ -190,6 +223,187 @@ export const ipc = {
   pathIsDir: (path: string) => invoke<boolean>('path_is_dir', { path }),
   attachFolder: (sessionId: string, path: string) =>
     invoke<AttachmentRecord[]>('attachment_import_folder', { sessionId, path }),
+  /** 扫描本地工作区：返回文件数量、体积与关键文件，供右栏展示。 */
+  workspaceScan: (path: string, maxFiles?: number) =>
+    invoke<WorkspaceSummary>('workspace_scan', { path, maxFiles: maxFiles ?? null }),
+  /** 输入框 @ 引用的候选文件（工作区相对路径，不读内容）。 */
+  workspaceMentions: (sessionId: string, query?: string, limit?: number) =>
+    invoke<string[]>('workspace_mentions', {
+      sessionId,
+      query: query ?? null,
+      limit: limit ?? null,
+    }),
+  /** 回应用户对一次工具操作的审批（可附带拒绝说明）；返回 false 表示该请求已超时或已处理。 */
+  agentApprovalRespond: (
+    requestId: string,
+    decision: 'allow' | 'allow_session' | 'deny',
+    reason?: string | null,
+  ) =>
+    invoke<boolean>('agent_approval_respond', {
+      requestId,
+      decision,
+      reason: reason ?? null,
+    }),
+  /** 撤销智能体的文件修改（单步或本轮全部）。 */
+  agentUndoBatch: (sessionId: string, items: UndoItem[]) =>
+    invoke<UndoOutcome>('agent_undo_batch', { sessionId, items }),
+  /** 读取项目记忆 .foru/MEMORY.md（跨会话约定与决策）。 */
+  workspaceMemoryGet: (sessionId: string) =>
+    invoke<{ path: string; content: string; entries: string[] }>('workspace_memory_get', { sessionId }),
+  /** 整份保存项目记忆；用户可在右栏面板直接编辑或删除条目。 */
+  workspaceMemorySet: (sessionId: string, content: string) =>
+    invoke<{ ok: boolean; path: string; bytes: number }>('workspace_memory_set', {
+      sessionId,
+      content,
+    }),
+  /** 列出会话的工作区检查点（最新在前，不含正文）。 */
+  checkpointList: (sessionId: string) =>
+    invoke<CheckpointMeta[]>('checkpoint_list', { sessionId }),
+  /** 手动建立检查点。 */
+  checkpointCreate: (sessionId: string, label?: string) =>
+    invoke<CheckpointMeta | null>('checkpoint_create', {
+      sessionId,
+      label: label ?? null,
+    }),
+  /** 对比两个检查点；任一侧传 `working` 表示当前工作区。 */
+  checkpointDiff: (sessionId: string, fromId: string, toId: string) =>
+    invoke<CheckpointDiff>('checkpoint_diff', { sessionId, fromId, toId }),
+  /** 把工作区整体回退到某个检查点。 */
+  checkpointRestore: (sessionId: string, checkpointId: string) =>
+    invoke<CheckpointRestore>('checkpoint_restore', { sessionId, checkpointId }),
+  /** 删除单个检查点。 */
+  checkpointDelete: (sessionId: string, checkpointId: string) =>
+    invoke<boolean>('checkpoint_delete', { sessionId, checkpointId }),
+  /** 清空会话的全部检查点，返回删除数量。 */
+  checkpointClear: (sessionId: string) =>
+    invoke<number>('checkpoint_clear', { sessionId }),
+  /** 提交前检查：读取工作区 git 分支与改动统计。 */
+  workspaceGitCheck: (sessionId: string) =>
+    invoke<GitOverview>('workspace_git_check', { sessionId }),
+  /** 读取工作区 diff 文本（可按文件过滤 / 只看已暂存区）。 */
+  workspaceGitDiff: (sessionId: string, path?: string | null, staged?: boolean) =>
+    invoke<string>('workspace_git_diff', {
+      sessionId,
+      path: path ?? null,
+      staged: staged ?? false,
+    }),
+  /** 逐 hunk 审阅：把 diff 拆成「文件 → 改动块」。 */
+  workspaceGitHunks: (sessionId: string, staged?: boolean) =>
+    invoke<GitHunks>('workspace_git_hunks', { sessionId, staged: staged ?? false }),
+  /** 撤销单个改动块（反向应用该 hunk），同文件其它块不受影响。 */
+  workspaceRevertHunk: (sessionId: string, path: string, index: number, staged?: boolean) =>
+    invoke<{ path: string; index: number; staged: boolean; remaining: number }>(
+      'workspace_revert_hunk',
+      { sessionId, path, index, staged: staged ?? false },
+    ),
+  /** 在工作区运行测试/构建等检查命令。 */
+  workspaceTaskRun: (sessionId: string, command: string, timeoutSecs?: number) =>
+    invoke<TaskRun>('workspace_task_run', {
+      sessionId,
+      command,
+      timeoutSecs: timeoutSecs ?? null,
+    }),
+  /** 读取本会话的验证状态（跨重启恢复上次结果与已试次数）。 */
+  agentCheckState: (sessionId: string) =>
+    invoke<AgentCheckState[]>('agent_check_state', { sessionId }),
+  /** MCP：读取用户配置的 stdio 服务器。 */
+  mcpListServers: () => invoke<McpServerConfig[]>('mcp_list_servers'),
+  /** MCP：保存配置并立即重连、刷新工具清单。 */
+  mcpSaveServers: (servers: McpServerConfig[]) =>
+    invoke<McpServerStatus[]>('mcp_save_servers', { servers }),
+  /** MCP：手动重连所有启用的服务器。 */
+  mcpRefresh: () => invoke<McpServerStatus[]>('mcp_refresh'),
+  mcpStatuses: () => invoke<McpServerStatus[]>('mcp_statuses'),
+  mcpTools: () => invoke<McpToolInfo[]>('mcp_tools'),
+  /** LSP：读取本机语言服务器配置。 */
+  lspListServers: () => invoke<LspServerConfig[]>('lsp_list_servers'),
+  /** LSP：保存配置并刷新命令可用性。 */
+  lspSaveServers: (servers: LspServerConfig[]) =>
+    invoke<LspServerStatus[]>('lsp_save_servers', { servers }),
+  /** LSP：重新检测所有服务器命令是否存在。 */
+  lspRefresh: () => invoke<LspServerStatus[]>('lsp_refresh'),
+  lspStatuses: () => invoke<LspServerStatus[]>('lsp_statuses'),
+  /** git worktree：列出会话仓库的隔离任务目录。 */
+  worktreeList: (sessionId: string) =>
+    invoke<WorktreeInfo[]>('worktree_list', { sessionId }),
+  worktreeStatus: (sessionId: string, name?: string) =>
+    invoke<Record<string, unknown>>('worktree_status', { sessionId, name: name ?? null }),
+  worktreeDiff: (sessionId: string, name: string) =>
+    invoke<WorktreeOutcome>('worktree_diff', { sessionId, name }),
+  worktreeCreate: (sessionId: string, name: string, base?: string, activate?: boolean) =>
+    invoke<WorktreeOutcome>('worktree_create', {
+      sessionId,
+      name,
+      base: base ?? null,
+      activate: activate ?? false,
+    }),
+  worktreeSwitch: (sessionId: string, name: string) =>
+    invoke<WorktreeOutcome>('worktree_switch', { sessionId, name }),
+  worktreeMerge: (sessionId: string, name: string, deleteBranch?: boolean) =>
+    invoke<WorktreeOutcome>('worktree_merge', { sessionId, name, deleteBranch: deleteBranch ?? false }),
+  worktreeRemove: (sessionId: string, name: string, deleteBranch?: boolean) =>
+    invoke<WorktreeOutcome>('worktree_remove', { sessionId, name, deleteBranch: deleteBranch ?? false }),
+  /** 检测工作区可用的诊断命令（设置里手填的优先）。 */
+  workspaceDiagnosticsCommand: (sessionId: string) =>
+    invoke<DiagnosticCommand | null>('workspace_diagnostics_command', { sessionId }),
+  /** 运行结构化诊断：返回分文件分级的条目与新增/已修复对比。 */
+  workspaceDiagnostics: (
+    sessionId: string,
+    command?: string | null,
+    timeoutSecs?: number,
+  ) =>
+    invoke<DiagnosticReport>('workspace_diagnostics', {
+      sessionId,
+      command: command ?? null,
+      timeoutSecs: timeoutSecs ?? null,
+    }),
+  /** 读取工作区文件片段（诊断「点击定位」预览用）。 */
+  workspaceReadFile: (sessionId: string, path: string, offset?: number, limit?: number) =>
+    invoke<{
+      path: string
+      content: string
+      startLine: number
+      endLine: number
+      totalLines: number
+      sizeBytes: number
+      truncated: boolean
+      note: string
+    }>('workspace_read_file', { sessionId, path, offset: offset ?? null, limit: limit ?? null }),
+  /** 清除验证状态：给 command 只清该命令，否则清空整个会话。 */
+  agentCheckClear: (sessionId: string, command?: string | null) =>
+    invoke<void>('agent_check_clear', { sessionId, command: command ?? null }),
+  /** 把对话里的代码块写入工作区文件（自动备份，可撤销）。 */
+  workspaceWriteFile: (sessionId: string, path: string, content: string) =>
+    invoke<{ path: string; action: string; bytes: number; backup?: string | null }>(
+      'workspace_write_file',
+      { sessionId, path, content },
+    ),
+  /** 列出工作区目录结构（只读，供工作区文件树浏览器使用）。 */
+  workspaceListFiles: (sessionId: string, path?: string | null, depth?: number) =>
+    invoke<{
+      path: string
+      count: number
+      truncated: boolean
+      entries: Array<{ path: string; type: 'dir' | 'file'; sizeBytes?: number }>
+    }>('workspace_list_files', {
+      sessionId,
+      path: path ?? null,
+      depth: depth ?? null,
+    }),
+  /** 暂存工作区更改。 */
+  workspaceGitStage: (sessionId: string, paths?: string[]) =>
+    invoke<{ ok: boolean }>('workspace_git_stage', { sessionId, paths: paths ?? [] }),
+  /** 提交工作区更改（无暂存内容时自动暂存全部）。 */
+  workspaceGitCommit: (sessionId: string, message: string) =>
+    invoke<{ ok: boolean; hash: string; message: string }>('workspace_git_commit', {
+      sessionId,
+      message,
+    }),
+  /** 为工作区创建初始化 AGENTS.md 规则模板。 */
+  workspaceCreateRules: (sessionId: string) =>
+    invoke<{ path: string; created: boolean; message: string }>('workspace_create_rules', {
+      sessionId,
+    }),
   detach: (attachmentId: string) => invoke<void>('attachment_delete', { attachmentId }),
   deleteSessions: (sessionIds: string[]) =>
     invoke<number>('session_delete_many', { sessionIds }),
@@ -211,6 +425,8 @@ export const ipc = {
   models: () => invoke<ModelRecord[]>('model_list'),
   scanModels: () => invoke<ModelRecord[]>('model_scan'),
   catalog: () => invoke<CatalogModel[]>('model_catalog'),
+  /** 本机模型的能力档案：视觉 / MTP / 工具实测、推荐量化、机器适配评分。 */
+  modelProfiles: () => invoke<ModelProfile[]>('model_profiles'),
   recommend: () =>
     invoke<{
       recommended: CatalogModel
@@ -231,6 +447,14 @@ export const ipc = {
   pauseDownload: (taskId: string) => invoke<boolean>('download_pause', { taskId }),
   resumeDownload: (taskId: string) => invoke<boolean>('download_resume', { taskId }),
   activeDownloads: () => invoke<Array<Record<string, unknown>>>('download_active'),
+  /** 下载目录所在磁盘的可用空间，用于下载中心展示与容量预警。 */
+  downloadDiskSpace: () =>
+    invoke<{
+      modelsDir: string
+      modelsFreeBytes: number | null
+      downloadsDir: string
+      downloadsFreeBytes: number | null
+    }>('download_disk_space'),
   modelsDir: () => invoke<string>('download_models_dir'),
   downloadsDir: () => invoke<string>('download_downloads_dir'),
   /** 读取未完成下载 .part 的实际字节数，用于恢复任务时校正续传偏移。 */
@@ -247,6 +471,8 @@ export const ipc = {
 
   settings: () => invoke<AppSettings>('settings_get'),
   saveSettings: (settings: AppSettings) => invoke<AppSettings>('settings_set', { settings }),
+  /** 压缩数据库，回收删除与历史累积留下的空间。宜在空闲时调用。 */
+  dbVacuum: () => invoke<{ beforeBytes: number; afterBytes: number; reclaimedBytes: number }>('db_vacuum'),
   autostartEnabled: () => invoke<boolean>('autostart_enabled'),
   autostartSet: (enabled: boolean) => invoke<AppSettings>('autostart_set', { enabled }),
   onboardingState: () => invoke<boolean>('onboarding_state'),
@@ -287,6 +513,8 @@ export async function chatStream(
   turnId: string,
   toggles?: ChatToggles,
   historyImages?: Record<string, string[]>,
+  /** 正文里 @ 点名的工作区相对路径：后端读取内容并注入本轮请求。 */
+  workspaceRefs?: string[],
 ): Promise<void> {
   const channel = new Channel<ChatEvent>()
   channel.onmessage = onEvent
@@ -307,6 +535,7 @@ export async function chatStream(
     searchEnabled: toggles?.searchEnabled ?? null,
     thinkingEffort: toggles?.thinkingLevel ?? null,
     historyImages: compactHistory ?? null,
+    workspaceRefs: workspaceRefs ?? [],
   })
 }
 

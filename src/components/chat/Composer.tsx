@@ -7,10 +7,13 @@ import { useChatStore } from '../../stores/chat'
 import { useModelsStore } from '../../stores/models'
 import { useUiStore } from '../../stores/ui'
 import {
+  FileTextIcon,
   SendIcon,
   StopIcon,
 } from '../ui/icons'
 import { ComposerAddMenu } from './ComposerAddMenu'
+import { ComposerAgentMode } from './ComposerAgentMode'
+import { ComposerModeSwitch } from './ComposerModeSwitch'
 import { ComposerContext } from './ComposerContext'
 import { ComposerQueue } from './ComposerQueue'
 import { ComposerThinking } from './ComposerThinking'
@@ -89,6 +92,13 @@ export const Composer = memo(function Composer({ onSend }: { onSend: (text: stri
   const dragDepth = useRef(0)
   const compactGeneration = streaming && !draft && pendingImages.length === 0 && stagedIds.length === 0
   const modelMissing = !activeId && !engine.modelName && engine.state === 'idle'
+  const workspacePath = useChatStore((s) => s.sessionConfig?.workspacePath ?? '')
+  const agentMode = useChatStore((s) => s.sessionConfig?.agentMode ?? false)
+  // @ 文件引用：候选列表按会话缓存，避免每次按键都扫一遍工作区。
+  const [mention, setMention] = useState<{ start: number; query: string } | null>(null)
+  const [mentionFiles, setMentionFiles] = useState<string[]>([])
+  const [mentionIndex, setMentionIndex] = useState(0)
+  const mentionCacheRef = useRef<{ sessionId: string; files: string[] } | null>(null)
   // 高度自适应：用 rAF 把「写 height=auto → 读 scrollHeight → 写回」合并到一帧，
   // 连续按键只触发一次布局计算，消除逐键 layout thrashing。
   useEffect(() => {
@@ -224,6 +234,61 @@ export const Composer = memo(function Composer({ onSend }: { onSend: (text: stri
     (draft.trim().length > 0 || pendingImages.length > 0) &&
     engine.state !== 'error'
   const canQueue = canSend && streaming
+
+  /**
+   * 光标前是否是 `@查询`：是则打开工作区文件候选。
+   * `@` 必须在行首或空白之后，查询里不含空白，避免邮箱地址和代码注解误触发。
+   */
+  const syncMention = (text: string, caret: number) => {
+    if (!workspacePath || !currentId) {
+      setMention(null)
+      return
+    }
+    const upto = text.slice(0, caret)
+    const at = upto.lastIndexOf('@')
+    const before = at > 0 ? upto[at - 1] : ''
+    const query = at >= 0 ? upto.slice(at + 1) : ''
+    if (at < 0 || (before && !/\s/.test(before)) || /\s/.test(query)) {
+      setMention(null)
+      return
+    }
+    setMention({ start: at, query })
+    setMentionIndex(0)
+    const cached = mentionCacheRef.current
+    if (cached?.sessionId === currentId) {
+      setMentionFiles(cached.files)
+      return
+    }
+    void ipc
+      .workspaceMentions(currentId, '', 200)
+      .then((files) => {
+        mentionCacheRef.current = { sessionId: currentId, files }
+        setMentionFiles(files)
+      })
+      .catch(() => setMentionFiles([]))
+  }
+
+  const mentionMatches = mention
+    ? mentionFiles
+        .filter((file) => file.toLowerCase().includes(mention.query.toLowerCase()))
+        .slice(0, 8)
+    : []
+
+  /** 把 `@查询` 替换成 `@路径 `，光标落在路径之后，方便继续输入。 */
+  const applyMention = (path: string) => {
+    const caret = textareaRef.current?.selectionStart ?? draft.length
+    const start = mention?.start ?? caret
+    const next = `${draft.slice(0, start)}@${path} ${draft.slice(caret)}`
+    setDraft(next.slice(0, MAX_MESSAGE_CHARS))
+    setMention(null)
+    const pos = Math.min(start + path.length + 2, next.length)
+    requestAnimationFrame(() => {
+      const node = textareaRef.current
+      if (!node) return
+      node.focus()
+      node.setSelectionRange(pos, pos)
+    })
+  }
 
   const ingestFiles = async (files: File[]) => {
     const imageItems: Array<{ name: string; dataUrl: string }> = []
@@ -401,7 +466,12 @@ export const Composer = memo(function Composer({ onSend }: { onSend: (text: stri
                   ? '补充说明这张图片（可直接发送）…'
                   : '给 ForU 发消息…（可粘贴截图、拖入文件）'
           }
-          onChange={(event) => setDraft(event.target.value.slice(0, MAX_MESSAGE_CHARS))}
+          onChange={(event) => {
+            const value = event.target.value.slice(0, MAX_MESSAGE_CHARS)
+            setDraft(value)
+            syncMention(value, event.target.selectionStart)
+          }}
+          onBlur={() => setMention(null)}
           onPaste={onPaste}
           onCompositionStart={() => { composingRef.current = true }}
           onCompositionEnd={() => {
@@ -409,6 +479,29 @@ export const Composer = memo(function Composer({ onSend }: { onSend: (text: stri
             composedAtRef.current = Date.now()
           }}
           onKeyDown={(event) => {
+            // @ 引用候选优先：↑↓ 选择、Enter/Tab 插入、Esc 关闭，不触发发送。
+            if (mention && mentionMatches.length > 0 && !event.nativeEvent.isComposing) {
+              if (event.key === 'ArrowDown') {
+                event.preventDefault()
+                setMentionIndex((index) => (index + 1) % mentionMatches.length)
+                return
+              }
+              if (event.key === 'ArrowUp') {
+                event.preventDefault()
+                setMentionIndex((index) => (index - 1 + mentionMatches.length) % mentionMatches.length)
+                return
+              }
+              if (event.key === 'Enter' || event.key === 'Tab') {
+                event.preventDefault()
+                applyMention(mentionMatches[Math.min(mentionIndex, mentionMatches.length - 1)])
+                return
+              }
+              if (event.key === 'Escape') {
+                event.preventDefault()
+                setMention(null)
+                return
+              }
+            }
             if (event.key !== 'Enter' || event.shiftKey) return
             // 三重保护：原生 isComposing、keyCode 229（IME 处理中）、以及刚结束组字的时间窗。
             if (
@@ -423,6 +516,29 @@ export const Composer = memo(function Composer({ onSend }: { onSend: (text: stri
             submit()
           }}
         />
+
+        {mention && mentionMatches.length > 0 ? (
+          <div className="composer__mentions" role="listbox" aria-label="引用工作区文件">
+            <div className="composer__mentions-head">引用文件 · ↑↓ 选择 · Enter 插入</div>
+            {mentionMatches.map((file, index) => (
+              <button
+                key={file}
+                type="button"
+                role="option"
+                aria-selected={index === mentionIndex}
+                className={`composer__mention${index === mentionIndex ? ' composer__mention--active' : ''}`}
+                // mousedown 时插入并阻止默认行为，避免 textarea 先失焦导致点击丢失。
+                onMouseDown={(event) => {
+                  event.preventDefault()
+                  applyMention(file)
+                }}
+              >
+                <FileTextIcon size={12} />
+                <span className="composer__mention-path">{file}</span>
+              </button>
+            ))}
+          </div>
+        ) : null}
 
         {quickOpen && !streaming ? (
           <div className="composer__quick-panel">
@@ -441,6 +557,8 @@ export const Composer = memo(function Composer({ onSend }: { onSend: (text: stri
           <div className="composer__tools">
             {!compactGeneration ? (
               <>
+                {/* 会话模式（对话 / Agent 编码）：第一位，切 Agent 自动启用智能体。 */}
+                <ComposerModeSwitch />
                 <ComposerAddMenu
                   onPickFile={() => void pickFile()}
                   onPickFolder={() => void pickFolder()}
@@ -456,6 +574,8 @@ export const Composer = memo(function Composer({ onSend }: { onSend: (text: stri
                 />
                 <GroupPicker />
                 <ComposerThinking />
+                {/* 批准方式只在 Agent 编码模式出现：对话模式没有文件操作可审批。 */}
+                {workspacePath && agentMode ? <ComposerAgentMode /> : null}
               </>
             ) : null}
 

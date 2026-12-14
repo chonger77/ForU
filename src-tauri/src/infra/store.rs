@@ -33,13 +33,15 @@ pub fn create_session(conn: &Connection, title: &str, model_id: Option<&str>) ->
         created_at: ts,
         updated_at: ts,
         model_id: model_id.map(|s| s.to_string()),
+        parent_session_id: None,
+        fork_message_id: None,
     })
 }
 
 pub fn get_session(conn: &Connection, id: &str) -> AppResult<Option<SessionRecord>> {
     let record = conn
         .query_row(
-            "SELECT id, title, created_at, updated_at, model_id FROM sessions WHERE id = ?1",
+            "SELECT id, title, created_at, updated_at, model_id, parent_session_id, fork_message_id FROM sessions WHERE id = ?1",
             [id],
             |row| {
                 Ok(SessionRecord {
@@ -48,6 +50,8 @@ pub fn get_session(conn: &Connection, id: &str) -> AppResult<Option<SessionRecor
                     created_at: row.get(2)?,
                     updated_at: row.get(3)?,
                     model_id: row.get(4)?,
+                    parent_session_id: row.get(5)?,
+                    fork_message_id: row.get(6)?,
                 })
             },
         )
@@ -56,6 +60,17 @@ pub fn get_session(conn: &Connection, id: &str) -> AppResult<Option<SessionRecor
 }
 
 pub fn list_sessions(conn: &Connection, query: Option<&str>) -> AppResult<Vec<SessionSummary>> {
+    list_sessions_page(conn, query, 300, 0)
+}
+
+/// 分页列出会话：limit=0 表示不限（仍由调用方约束）。长会话用户可按需加载更多，
+/// 不再被写死的 300 条上限截断。
+pub fn list_sessions_page(
+    conn: &Connection,
+    query: Option<&str>,
+    limit: usize,
+    offset: usize,
+) -> AppResult<Vec<SessionSummary>> {
     let query = query.map(str::trim).filter(|q| !q.is_empty());
     let like = query.map(|q| format!("%{}%", q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")));
     let fts = query
@@ -73,6 +88,7 @@ pub fn list_sessions(conn: &Connection, query: Option<&str>) -> AppResult<Vec<Se
     let sql = format!(
         r#"
         SELECT s.id, s.title, s.created_at, s.updated_at, s.model_id,
+          s.parent_session_id, s.fork_message_id,
           (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id),
           COALESCE(
             (SELECT content FROM messages m WHERE m.session_id = s.id AND m.role = 'user' ORDER BY created_at DESC LIMIT 1),
@@ -81,11 +97,12 @@ pub fn list_sessions(conn: &Connection, query: Option<&str>) -> AppResult<Vec<Se
         FROM sessions s
         WHERE (?1 IS NULL OR s.title LIKE ?1 ESCAPE '\' OR {message_filter})
         ORDER BY s.updated_at DESC
-        LIMIT 300
+        LIMIT ?3 OFFSET ?4
         "#
     );
+    let effective_limit = if limit == 0 { i64::MAX } else { limit as i64 };
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(params![like, fts], |row| {
+    let rows = stmt.query_map(params![like, fts, effective_limit, offset as i64], |row| {
         Ok(SessionSummary {
             session: SessionRecord {
                 id: row.get(0)?,
@@ -93,9 +110,11 @@ pub fn list_sessions(conn: &Connection, query: Option<&str>) -> AppResult<Vec<Se
                 created_at: row.get(2)?,
                 updated_at: row.get(3)?,
                 model_id: row.get(4)?,
+                parent_session_id: row.get(5)?,
+                fork_message_id: row.get(6)?,
             },
-            message_count: row.get(5)?,
-            last_message: row.get(6)?,
+            message_count: row.get(7)?,
+            last_message: row.get(8)?,
         })
     })?;
     let mut out = Vec::new();
@@ -207,9 +226,9 @@ pub fn load_compression_input(
         return Ok(CompressionInput { total, split_at: None, older: Vec::new() });
     };
     let mut stmt = conn.prepare(
-        "SELECT id, session_id, role, content, token_count, created_at, tool_calls_json, thinking, NULL, NULL, model
+        "SELECT id, session_id, role, content, token_count, created_at, tool_calls_json, thinking, NULL, NULL, model, elapsed_ms
          FROM (
-           SELECT id, session_id, role, content, token_count, created_at, tool_calls_json, thinking, model, rowid AS _rid
+           SELECT id, session_id, role, content, token_count, created_at, tool_calls_json, thinking, model, elapsed_ms, rowid AS _rid
            FROM messages
            WHERE session_id = ?1 AND created_at <= ?2 AND created_at > ?3
              AND role IN ('user', 'assistant')
@@ -233,6 +252,7 @@ pub fn load_compression_input(
                 images_json: row.get(8)?,
                 attachment_ids_json: row.get(9)?,
                 model: row.get(10)?,
+                elapsed_ms: row.get(11)?,
             })
         },
     )?;
@@ -274,7 +294,7 @@ pub fn set_chat_summary(
 
 pub fn list_messages(conn: &Connection, session_id: &str) -> AppResult<Vec<MessageRecord>> {
     let mut stmt = conn.prepare(
-        "SELECT id, session_id, role, content, token_count, created_at, tool_calls_json, thinking, images_json, attachment_ids_json, model
+        "SELECT id, session_id, role, content, token_count, created_at, tool_calls_json, thinking, images_json, attachment_ids_json, model, elapsed_ms
          FROM messages WHERE session_id = ?1 ORDER BY created_at ASC, rowid ASC",
     )?;
     let rows = stmt.query_map([session_id], |row| {
@@ -290,6 +310,7 @@ pub fn list_messages(conn: &Connection, session_id: &str) -> AppResult<Vec<Messa
             images_json: row.get(8)?,
             attachment_ids_json: row.get(9)?,
             model: row.get(10)?,
+            elapsed_ms: row.get(11)?,
         })
     })?;
     let mut out = Vec::new();
@@ -313,10 +334,10 @@ pub fn list_messages_tail(
         return Ok(Vec::new());
     }
     let mut stmt = conn.prepare(
-        "SELECT id, session_id, role, content, token_count, created_at, tool_calls_json, thinking, images_json, attachment_ids_json, model
+        "SELECT id, session_id, role, content, token_count, created_at, tool_calls_json, thinking, images_json, attachment_ids_json, model, elapsed_ms
          FROM (
            SELECT rowid AS _rid, id, session_id, role, content, token_count, created_at,
-                  tool_calls_json, thinking, images_json, attachment_ids_json, model
+                  tool_calls_json, thinking, images_json, attachment_ids_json, model, elapsed_ms
            FROM messages
            WHERE session_id = ?1
            ORDER BY created_at DESC, rowid DESC
@@ -337,6 +358,7 @@ pub fn list_messages_tail(
             images_json: row.get(8)?,
             attachment_ids_json: row.get(9)?,
             model: row.get(10)?,
+            elapsed_ms: row.get(11)?,
         })
     })?;
     let mut out = Vec::new();
@@ -348,8 +370,8 @@ pub fn list_messages_tail(
 
 pub fn insert_message(conn: &Connection, msg: &MessageRecord) -> AppResult<()> {
     conn.execute(
-        "INSERT INTO messages(id, session_id, role, content, token_count, created_at, tool_calls_json, thinking, images_json, attachment_ids_json, model)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+        "INSERT INTO messages(id, session_id, role, content, token_count, created_at, tool_calls_json, thinking, images_json, attachment_ids_json, model, elapsed_ms)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
         params![
             msg.id,
             msg.session_id,
@@ -361,7 +383,8 @@ pub fn insert_message(conn: &Connection, msg: &MessageRecord) -> AppResult<()> {
             msg.thinking,
             msg.images_json,
             msg.attachment_ids_json,
-            msg.model
+            msg.model,
+            msg.elapsed_ms
         ],
     )?;
     touch_session(conn, &msg.session_id)?;
@@ -442,10 +465,16 @@ pub fn session_exists(conn: &Connection, id: &str) -> AppResult<bool> {
     Ok(count > 0)
 }
 
-/// 从已有会话派生一个新会话：复制消息到新会话（生成新 id），原会话保持不变。
+/// 从已有会话派生一个新会话（真正的"分支"）：复制消息到新会话（生成新 id），
+/// 原会话保持不变，并写入血缘（来源会话 + 分叉点消息）。
 ///
-/// `upto_message_id` 为可选的分叉点（含该条）：只复制该消息及其之前的消息，
-/// 传入 None 时复制全部。角色、内容、工具调用、思考、图片、token 统计均原样保留。
+/// `upto_message_id` 为可选的分叉点（含该条）：只复制该消息及其之前的消息。
+/// 关键语义：若分叉点落在助手/tool 消息上，会自动回退到它之前最近的一条
+/// 用户提问 —— 新会话以「用户提问」结尾，用户可直接换思路重新生成，
+/// 与主流产品的「从这里分支」一致。找不到分叉点时按全部复制。
+///
+/// `title` 传空串时按分叉点内容智能命名；传非空则使用调用方标题。
+/// 角色、内容、工具调用、思考、图片、token、附件均原样保留（附件 id 重映射）。
 /// 全程在一个事务内完成，任一步失败都不会留下半复制的会话。
 pub fn fork_session(
     conn: &Connection,
@@ -453,24 +482,150 @@ pub fn fork_session(
     upto_message_id: Option<&str>,
     title: &str,
 ) -> AppResult<SessionRecord> {
+    fork_session_inner(conn, source_id, upto_message_id, title, true)
+}
+
+/// 顶栏"复制会话"：复制全部消息，但**不写血缘**、不做分叉点回退 —— 是一份
+/// 独立副本，与派生分支在语义上明确区分。标题传空串时自动生成"X 副本"。
+pub fn copy_session(conn: &Connection, source_id: &str, title: &str) -> AppResult<SessionRecord> {
+    // 副本命名与派生分支区分：默认 "{源标题} 副本"，而不是智能取名/加"分支"。
+    let copy_title = if title.trim().is_empty() {
+        let source_title = get_session(conn, source_id)
+            .ok()
+            .flatten()
+            .map(|s| s.title)
+            .unwrap_or_else(|| "对话".into());
+        format!("{} 副本", truncate_chars(&source_title, MAX_TITLE_CHARS.saturating_sub(3)))
+    } else {
+        title.trim().to_string()
+    };
+    fork_session_inner(conn, source_id, None, &copy_title, false)
+}
+
+fn fork_session_inner(
+    conn: &Connection,
+    source_id: &str,
+    upto_message_id: Option<&str>,
+    title: &str,
+    write_lineage: bool,
+) -> AppResult<SessionRecord> {
     let source = get_session(conn, source_id)?
         .ok_or_else(|| crate::error::AppError::Config("源会话不存在".into()))?;
 
-    // 确定分叉点：以 rowid 为序（与 list_messages 一致），找不到分叉点时按全部复制。
-    let cutoff_rowid = match upto_message_id {
-        Some(id) => conn
-            .query_row("SELECT rowid FROM messages WHERE id = ?1 AND session_id = ?2", params![id, source_id], |r| r.get::<_, i64>(0))
-            .optional()?,
+    // 确定分叉点（含该条）。若落在助手/tool 消息上，回退到它之前最近的用户
+    // 提问：让新会话以用户提问结尾，便于换思路重新生成。
+    let cutoff_rowid: Option<i64> = match upto_message_id {
+        Some(id) => {
+            let target: Option<(i64, String)> = conn
+                .query_row(
+                    "SELECT rowid, role FROM messages WHERE id = ?1 AND session_id = ?2",
+                    params![id, source_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            match target {
+                Some((rowid, role)) if role == "user" => Some(rowid),
+                Some((rowid, _)) => conn
+                    .query_row(
+                        "SELECT rowid FROM messages WHERE session_id = ?1 AND role = 'user' AND rowid < ?2 ORDER BY rowid DESC LIMIT 1",
+                        params![source_id, rowid],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .optional()?
+                    .or(Some(rowid)), // 前面没有用户消息时，至少保留到该条本身
+                None => None,
+            }
+        }
         None => None,
+    };
+
+    // 智能命名：标题为空时，取分叉点（回退后的用户提问）首行作为标题。
+    let final_title = if title.trim().is_empty() {
+        let preview = cutoff_rowid.and_then(|rid| {
+            conn.query_row(
+                "SELECT content FROM messages WHERE session_id = ?1 AND rowid = ?2",
+                params![source_id, rid],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+        });
+        match preview {
+            Some(content) => {
+                let first = content.lines().next().unwrap_or(&content).trim();
+                let clean = if first.is_empty() { "新分支" } else { first };
+                let t = truncate_chars(clean, MAX_TITLE_CHARS);
+                if t.is_empty() { "新分支".into() } else { t }
+            }
+            None => {
+                let base = truncate_chars(&source.title, MAX_TITLE_CHARS.saturating_sub(4));
+                format!("{base} · 分支")
+            }
+        }
+    } else {
+        truncate_chars(title.trim(), MAX_TITLE_CHARS)
     };
 
     // 用 unchecked_transaction 以支持从 &Connection 开启（db::call 只提供不可变引用）。
     let tx = conn.unchecked_transaction()?;
-    let new_session = create_session(&tx, title, source.model_id.as_deref())?;
+    let mut new_session = create_session(&tx, &final_title, source.model_id.as_deref())?;
+
+    // 写入血缘：来源会话 + 用户实际点击的分叉点消息。
+    // 即使语义回退到更早的用户提问，也记录用户点击的位置，便于"跳回原处"精准定位。
+    if write_lineage {
+        tx.execute(
+            "UPDATE sessions SET parent_session_id = ?2, fork_message_id = ?3 WHERE id = ?1",
+            params![new_session.id, source_id, upto_message_id],
+        )?;
+        new_session.parent_session_id = Some(source_id.to_string());
+        new_session.fork_message_id = upto_message_id.map(|s| s.to_string());
+    }
+
+    // 复制附件及其索引块，并建立「旧 ID -> 新 ID」映射。
+    // 派生会话要真正等价于"继续这个会话"：历史消息里的附件引用必须指向
+    // 新会话自己的附件，否则原会话一删附件，分支里的历史就缺上下文。
+    let mut attachment_id_map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for att in list_attachments(&tx, source_id)? {
+        let new_id = uuid::Uuid::new_v4().to_string();
+        tx.execute(
+            "INSERT INTO attachments(id, session_id, name, path, mime, size_bytes, created_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![
+                new_id, new_session.id, att.name, att.path, att.mime,
+                att.size_bytes, att.created_at
+            ],
+        )?;
+        attachment_id_map.insert(att.id.clone(), new_id.clone());
+
+        // 索引块按原样复制，保留 tekst 与向量，RAG 在分支里立即可用。
+        let mut stmt = tx.prepare(
+            "SELECT id, ord, text, embedding FROM chunks WHERE attachment_id = ?1",
+        )?;
+        let chunk_rows: Vec<(String, i64, String, Option<Vec<u8>>)> = stmt
+            .query_map([&att.id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        for (_, ord, text, embedding) in chunk_rows {
+            tx.execute(
+                "INSERT INTO chunks(id, attachment_id, session_id, ord, text, embedding, created_at)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                params![
+                    uuid::Uuid::new_v4().to_string(),
+                    new_id,
+                    new_session.id,
+                    ord,
+                    text,
+                    embedding,
+                    att.created_at
+                ],
+            )?;
+        }
+    }
 
     let copy_rows: Vec<(i64, MessageRecord)> = {
         let mut s = tx.prepare(
-            "SELECT rowid, id, session_id, role, content, token_count, created_at, tool_calls_json, thinking, images_json, attachment_ids_json, model
+            "SELECT rowid, id, session_id, role, content, token_count, created_at, tool_calls_json, thinking, images_json, attachment_ids_json, model, elapsed_ms
              FROM messages WHERE session_id = ?1 ORDER BY created_at ASC, rowid ASC",
         )?;
         let mut out = Vec::new();
@@ -489,6 +644,7 @@ pub fn fork_session(
                     images_json: row.get(9)?,
                     attachment_ids_json: row.get(10)?,
                     model: row.get(11)?,
+                    elapsed_ms: row.get(12)?,
                 },
             ))
         })? {
@@ -498,10 +654,20 @@ pub fn fork_session(
     };
     for (rowid, msg) in copy_rows {
         if let Some(cutoff) = cutoff_rowid {
+            // 行按 created_at 排序、rowid 只作分叉点定位；两者顺序可能不一致，
+            // 不能用 break 提前退出（会漏掉排在分叉点之后但 rowid 更小的消息），
+            // 逐条跳过 rowid 更大的消息即可。
             if rowid > cutoff {
-                break;
+                continue;
             }
         }
+        // 把历史消息里的附件 ID 换成新会话里对应的副本 ID。
+        let attachment_ids_json = msg.attachment_ids_json.as_deref().and_then(|raw| {
+            let ids: Vec<String> = serde_json::from_str(raw).ok()?;
+            Some(serde_json::to_string(
+                &ids.iter().map(|id| attachment_id_map.get(id).cloned().unwrap_or_else(|| id.clone())).collect::<Vec<_>>()
+            ).ok()?)
+        });
         let copied = MessageRecord {
             id: uuid::Uuid::new_v4().to_string(),
             session_id: new_session.id.clone(),
@@ -512,16 +678,18 @@ pub fn fork_session(
             tool_calls_json: msg.tool_calls_json,
             thinking: msg.thinking,
             images_json: msg.images_json,
-            attachment_ids_json: None,
+            attachment_ids_json,
             model: msg.model,
+            elapsed_ms: msg.elapsed_ms,
         };
         tx.execute(
-            "INSERT INTO messages(id, session_id, role, content, token_count, created_at, tool_calls_json, thinking, images_json, attachment_ids_json, model)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+            "INSERT INTO messages(id, session_id, role, content, token_count, created_at, tool_calls_json, thinking, images_json, attachment_ids_json, model, elapsed_ms)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
             params![
                 copied.id, copied.session_id, copied.role, copied.content,
                 copied.token_count, copied.created_at, copied.tool_calls_json,
-                copied.thinking, copied.images_json, copied.attachment_ids_json, copied.model
+                copied.thinking, copied.images_json, copied.attachment_ids_json, copied.model,
+                copied.elapsed_ms
             ],
         )?;
     }
@@ -740,6 +908,91 @@ pub fn delete_library_item(conn: &Connection, id: &str) -> AppResult<()> {
     Ok(())
 }
 
+/// 一条验证状态：某个会话的某条检查命令当前的通过/失败情况。
+/// 每个（会话, 命令）只有一行，重复运行只更新这一行。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentCheckRecord {
+    pub session_id: String,
+    pub command: String,
+    /// 失败分类：type / lint / test / build / timeout / unknown。
+    pub kind: String,
+    /// passed / failed / exhausted。
+    pub status: String,
+    /// 本次验证周期内已尝试运行的次数。
+    pub attempts: u32,
+    pub exit_code: Option<i32>,
+    pub failure_summary: String,
+    pub updated_at: i64,
+}
+
+/// 写入（或覆盖）一条验证状态。
+pub fn upsert_agent_check(conn: &Connection, record: &AgentCheckRecord) -> AppResult<()> {
+    conn.execute(
+        "INSERT INTO agent_checks(session_id, command, kind, status, attempts, exit_code, failure_summary, updated_at)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+         ON CONFLICT(session_id, command) DO UPDATE SET
+           kind = excluded.kind,
+           status = excluded.status,
+           attempts = excluded.attempts,
+           exit_code = excluded.exit_code,
+           failure_summary = excluded.failure_summary,
+           updated_at = excluded.updated_at",
+        params![
+            record.session_id,
+            record.command,
+            record.kind,
+            record.status,
+            record.attempts,
+            record.exit_code,
+            record.failure_summary,
+            record.updated_at
+        ],
+    )?;
+    Ok(())
+}
+
+/// 列出某会话的全部验证状态（最近更新的在前）。
+pub fn list_agent_checks(conn: &Connection, session_id: &str) -> AppResult<Vec<AgentCheckRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT session_id, command, kind, status, attempts, exit_code, failure_summary, updated_at
+         FROM agent_checks WHERE session_id = ?1 ORDER BY updated_at DESC",
+    )?;
+    let rows = stmt.query_map([session_id], |row| {
+        Ok(AgentCheckRecord {
+            session_id: row.get(0)?,
+            command: row.get(1)?,
+            kind: row.get(2)?,
+            status: row.get(3)?,
+            attempts: row.get::<_, i64>(4)?.max(0) as u32,
+            exit_code: row.get(5)?,
+            failure_summary: row.get(6)?,
+            updated_at: row.get(7)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+/// 清除验证状态：给了 command 只清该命令，否则清空整个会话。
+pub fn clear_agent_checks(conn: &Connection, session_id: &str, command: Option<&str>) -> AppResult<()> {
+    match command {
+        Some(command) => {
+            conn.execute(
+                "DELETE FROM agent_checks WHERE session_id = ?1 AND command = ?2",
+                params![session_id, command],
+            )?;
+        }
+        None => {
+            conn.execute("DELETE FROM agent_checks WHERE session_id = ?1", [session_id])?;
+        }
+    }
+    Ok(())
+}
+
 pub fn insert_attachment(conn: &Connection, att: &AttachmentRecord) -> AppResult<()> {
     conn.execute(
         "INSERT INTO attachments(id, session_id, name, path, mime, size_bytes, created_at)
@@ -787,15 +1040,6 @@ pub fn delete_attachment(conn: &Connection, id: &str) -> AppResult<()> {
     Ok(())
 }
 
-#[derive(Debug, Clone)]
-pub struct ChunkRow {
-    #[allow(dead_code)]
-    pub id: String,
-    #[allow(dead_code)]
-    pub attachment_id: String,
-    pub text: String,
-    pub embedding: Option<Vec<f32>>,
-}
 pub fn insert_chunk(
     conn: &Connection,
     attachment_id: &str,
@@ -825,34 +1069,6 @@ pub fn insert_chunk(
         ],
     )?;
     Ok(())
-}
-
-pub fn list_chunks(conn: &Connection, session_id: &str) -> AppResult<Vec<ChunkRow>> {
-    let mut stmt = conn.prepare(
-        "SELECT c.id, c.attachment_id, c.text, c.embedding FROM chunks c
-         JOIN attachments a ON a.id = c.attachment_id
-         WHERE c.session_id = ?1 ORDER BY a.created_at ASC, c.ord ASC",
-    )?;
-    let rows = stmt.query_map([session_id], |row| {
-        let blob: Option<Vec<u8>> = row.get(3)?;
-        let embedding = blob.map(|bytes| {
-            bytes
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect::<Vec<f32>>()
-        });
-        Ok(ChunkRow {
-            id: row.get(0)?,
-            attachment_id: row.get(1)?,
-            text: row.get(2)?,
-            embedding,
-        })
-    })?;
-    let mut out = Vec::new();
-    for row in rows {
-        out.push(row?);
-    }
-    Ok(out)
 }
 
 /// 关键词/向量混合召回，返回 (文本, 分数)。RAG 全部本地完成。
@@ -1051,6 +1267,7 @@ mod tests {
             images_json: None,
             attachment_ids_json: None,
             model: None,
+            elapsed_ms: None,
         }
     }
 
@@ -1271,18 +1488,137 @@ mod tests {
     }
 
     #[test]
-    fn fork_stops_at_cutoff_message() {
+    fn fork_copies_attachments_and_remaps_message_refs() {
+        use crate::types::AttachmentRecord;
+
+        let mut conn = seeded();
+        let src = create_session(&conn, "带附件会话", None).unwrap();
+        let att = AttachmentRecord {
+            id: "att-old".into(),
+            session_id: src.id.clone(),
+            name: "说明.md".into(),
+            path: "/tmp/说明.md".into(),
+            mime: "text/markdown".into(),
+            size_bytes: 123,
+            created_at: 42,
+            chunk_count: 0,
+        };
+        insert_attachment(&conn, &att).unwrap();
+        insert_chunk(&conn, &att.id, &src.id, 0, "索引正文", None).unwrap();
+
+        let mut user = msg(&src.id, "m1", "user", "请读附件", None);
+        user.attachment_ids_json = Some(r#"["att-old"]"#.into());
+        insert_message(&conn, &user).unwrap();
+
+        let forked = fork_session(&mut conn, &src.id, None, "分支").unwrap();
+        let copied = list_messages(&conn, &forked.id).unwrap();
+        let refs: Vec<String> = serde_json::from_str(
+            copied[0].attachment_ids_json.as_deref().unwrap(),
+        ).unwrap();
+        assert_eq!(refs.len(), 1);
+        assert_ne!(refs[0], "att-old");
+
+        let forked_attachments = list_attachments(&conn, &forked.id).unwrap();
+        assert_eq!(forked_attachments.len(), 1);
+        assert_eq!(forked_attachments[0].id, refs[0]);
+        assert_eq!(forked_attachments[0].chunk_count, 1);
+        // 原会话附件不受影响
+        assert_eq!(list_attachments(&conn, &src.id).unwrap()[0].id, "att-old");
+    }
+
+    #[test]
+    fn fork_from_user_message_keeps_cutoff() {
         let mut conn = seeded();
         let src = create_session(&conn, "原会话", None).unwrap();
         for (id, role, text) in [("m1", "user", "问题一"), ("m2", "assistant", "回答一"), ("m3", "user", "问题二")] {
             insert_message(&conn, &msg(&src.id, id, role, text, None)).unwrap();
         }
 
-        let forked = fork_session(&mut conn, &src.id, Some("m2"), "分支到回答一").unwrap();
+        // 从用户消息分叉：保留到该用户消息（含）。
+        let forked = fork_session(&mut conn, &src.id, Some("m1"), "分支到问题一").unwrap();
         let copied = list_messages(&conn, &forked.id).unwrap();
+        assert_eq!(copied.len(), 1, "从用户消息分叉应保留到该条（含）");
+        assert_eq!(copied[0].content, "问题一");
+    }
 
-        assert_eq!(copied.len(), 2, "应只复制到 m2（含）为止");
-        assert_eq!(copied[1].content, "回答一");
+    #[test]
+    fn fork_from_assistant_rewinds_to_user_question() {
+        let mut conn = seeded();
+        let src = create_session(&conn, "原会话", None).unwrap();
+        for (id, role, text) in [("m1", "user", "问题一"), ("m2", "assistant", "回答一"), ("m3", "user", "问题二"), ("m4", "assistant", "回答二")] {
+            insert_message(&conn, &msg(&src.id, id, role, text, None)).unwrap();
+        }
+
+        // 从助手消息分叉：回退到它之前最近的用户提问（m3），便于换思路重新生成。
+        let forked = fork_session(&mut conn, &src.id, Some("m4"), "").unwrap();
+        let copied = list_messages(&conn, &forked.id).unwrap();
+        assert_eq!(copied.len(), 3, "应复制 m1/m2/m3，到用户提问 m3 为止");
+        assert_eq!(copied.last().unwrap().content, "问题二");
+        assert_eq!(copied.last().unwrap().role, "user");
+        // 智能命名取分叉点用户提问首行
+        assert_eq!(forked.title, "问题二");
+    }
+
+    #[test]
+    fn fork_writes_lineage_and_copy_does_not() {
+        let mut conn = seeded();
+        let src = create_session(&conn, "原会话", None).unwrap();
+        for (id, role, text) in [("m1", "user", "问题一"), ("m2", "assistant", "回答一")] {
+            insert_message(&conn, &msg(&src.id, id, role, text, None)).unwrap();
+        }
+
+        let forked = fork_session(&mut conn, &src.id, Some("m2"), "").unwrap();
+        assert_eq!(forked.parent_session_id.as_deref(), Some(src.id.as_str()));
+        assert_eq!(forked.fork_message_id.as_deref(), Some("m2"));
+        // 从 DB 重新读取确认血缘已持久化
+        let reloaded = get_session(&conn, &forked.id).unwrap().unwrap();
+        assert_eq!(reloaded.parent_session_id.as_deref(), Some(src.id.as_str()));
+        assert_eq!(reloaded.fork_message_id.as_deref(), Some("m2"));
+
+        // 复制会话不写血缘
+        let copied = copy_session(&mut conn, &src.id, "").unwrap();
+        assert!(copied.parent_session_id.is_none());
+        assert!(copied.fork_message_id.is_none());
+        let copied_reloaded = get_session(&conn, &copied.id).unwrap().unwrap();
+        assert!(copied_reloaded.parent_session_id.is_none());
+        assert_eq!(list_messages(&conn, &copied.id).unwrap().len(), 2);
+        assert!(copied.title.contains("副本"));
+    }
+
+    #[test]
+    fn agent_check_state_roundtrip() {
+        let conn = seeded();
+        let record = AgentCheckRecord {
+            session_id: "s1".into(),
+            command: "pnpm test".into(),
+            kind: "test".into(),
+            status: "failed".into(),
+            attempts: 1,
+            exit_code: Some(1),
+            failure_summary: "1 failing".into(),
+            updated_at: 100,
+        };
+        upsert_agent_check(&conn, &record).unwrap();
+        // 同一（会话, 命令）只保留一行：再次写入是覆盖而不是追加
+        upsert_agent_check(
+            &conn,
+            &AgentCheckRecord {
+                attempts: 3,
+                status: "exhausted".into(),
+                ..record.clone()
+            },
+        )
+        .unwrap();
+        let listed = list_agent_checks(&conn, "s1").unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].attempts, 3);
+        assert_eq!(listed[0].status, "exhausted");
+        assert_eq!(listed[0].exit_code, Some(1));
+
+        // 其它会话不受影响
+        assert!(list_agent_checks(&conn, "s2").unwrap().is_empty());
+        clear_agent_checks(&conn, "s1", Some("pnpm test")).unwrap();
+        assert!(list_agent_checks(&conn, "s1").unwrap().is_empty());
     }
 
     #[test]

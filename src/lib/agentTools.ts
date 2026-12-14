@@ -1,0 +1,23 @@
+/** 由智能体调用、需要在「智能体活动」时间线里聚合展示的工具名。 */
+export const AGENT_TOOL_NAMES = new Set([
+  'update_plan',
+  'delegate_task',
+  'list_files',
+  'read_file',
+  'search_files',
+  'code_index',
+  'find_references',
+  'read_many_files',
+  'git_status',
+  'git_diff',
+  'git_log',
+  'web_fetch',
+  'move_file',
+  'copy_file',
+  'make_dir',
+  'write_file',
+  'edit_file',
+  'apply_patch',
+  'delete_file',
+  'run_command',
+])

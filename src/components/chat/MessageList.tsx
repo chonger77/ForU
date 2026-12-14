@@ -2,10 +2,10 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { useChatStore } from '../../stores/chat'
-import { useSettingsStore } from '../../stores/settings'
 import { useUiStore } from '../../stores/ui'
 import { ArrowDownIcon } from '../ui/icons'
 import { MessageBubble } from './MessageBubble'
+import { SummaryNotice } from './SummaryNotice'
 import { WelcomeView } from './WelcomeView'
 
 /** 超过该条数才启用虚拟化：小会话不必承担测量与定位开销。 */
@@ -138,7 +138,7 @@ export function MessageList({
   onPick: (text: string) => void
   onRegenerate: (messageId: string) => void
   onSkipThinking?: (messageId: string) => void
-  onEdit: (messageId: string, newContent: string, images?: string[]) => Promise<boolean>
+  onEdit: (messageId: string, newContent: string, images?: string[], attachmentIds?: string[]) => Promise<boolean>
   onResend: (messageId: string) => void
   onFork: (messageId: string) => void
   onDelete: (messageId: string) => void
@@ -147,12 +147,6 @@ export function MessageList({
   // useShallow 判定相等 → 整个列表对 token 更新零响应。正文由各气泡按 id 自订阅。
   const messageIds = useChatStore(useShallow((s) => s.messages.map((m) => m.id)))
   const count = messageIds.length
-  // 提示条必须反映后端真实截断值（settings.contextMessages，默认 20），
-  // 不能硬编码 60——否则用户以为模型看了 60 条，实际只有 20 条。
-  // 与后端 chat.rs 的 clamp(4, 60) 保持一致。
-  const contextMessages = useSettingsStore((s) =>
-    Math.min(60, Math.max(4, s.settings.contextMessages)),
-  )
   const listRef = useRef<HTMLDivElement>(null)
   const stickRef = useRef(true)
   const virtualize = count > VIRTUALIZE_THRESHOLD
@@ -233,24 +227,9 @@ export function MessageList({
   // 贴底跟随放到独立叶子组件：它按长度指纹重渲染，父列表对 token 零响应。
   // 气泡高度变化交给 measureElement 的 ResizeObserver 自动重测（只重测那一条）。
 
-  const contextHint =
-    count > contextMessages ? (
-      <div className="context-hint">
-        对话较长：模型生成时仅参考最近 {contextMessages} 条消息，更早的内容不影响当前回答。
-      </div>
-    ) : null
-
   // 上下文压缩摘要卡：完整历史仍在下方，这里只说明「模型实际看到的是什么」。
-  const summary = useChatStore((s) => s.summary)
-  const summaryCard = summary ? (
-    <details className="chat-summary-card">
-      <summary>
-        已压缩 {summary.compressedCount} 条早期对话
-        <span>模型只看到摘要，完整记录仍保留在下方</span>
-      </summary>
-      <p>{summary.summary}</p>
-    </details>
-  ) : null
+  // 抽成自包含组件：自带关闭按钮 + 30 秒自动退场（见 SummaryNotice）。
+  const summaryCard = <SummaryNotice />
 
   if (count === 0) {
     return (
@@ -260,11 +239,10 @@ export function MessageList({
     )
   }
 
-  const bubble = (id: string, index: number) => (
+  const bubble = (id: string) => (
     <MessageBubble
       key={id}
       messageId={id}
-      isLastAssistant={index === count - 1}
       waitingLabel={waitingLabel}
       onRegenerate={onRegenerate}
       onSkipThinking={onSkipThinking}
@@ -301,7 +279,6 @@ export function MessageList({
     return (
       <>
         {summaryCard}
-        {contextHint}
         <div className="message-list-frame">
           <div className="message-list message-list--virtual" ref={listRef} onScroll={onScroll}>
             <div className="message-list__spacer" style={{ height: rowVirtualizer.getTotalSize(), position: 'relative' }}>
@@ -313,7 +290,7 @@ export function MessageList({
                   className="message-list__row"
                   style={{ position: 'absolute', top: 0, left: 0, width: '100%', transform: `translateY(${row.start}px)` }}
                 >
-                  {bubble(String(row.key), row.index)}
+                  {bubble(String(row.key))}
                 </div>
               ))}
             </div>
@@ -328,10 +305,9 @@ export function MessageList({
   return (
     <>
       {summaryCard}
-      {contextHint}
       <div className="message-list-frame">
         <div className="message-list" ref={listRef} onScroll={onScroll}>
-          {messageIds.map((id, index) => bubble(id, index))}
+          {messageIds.map((id) => bubble(id))}
         </div>
         {scrollButton}
       </div>

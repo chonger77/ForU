@@ -188,6 +188,21 @@ impl ApiServer {
             }
         }
     }
+
+    /// 退出钩子专用：同步关闭 API 服务，不依赖 tokio runtime。
+    ///
+    /// `start()` 的 axum server 是独立 tokio task，进程不退出就会一直监听端口。
+    /// 退出线程没有 runtime，不能 `await stop()`；这里只用同步操作：
+    /// 发 shutdown 信号触发优雅关闭，并 abort 任务作为兜底（进程随即 exit，
+    /// OS 会回收监听 socket）。`watch::Sender::send` 与 `JoinHandle::abort` 均不用 runtime。
+    pub fn stop_sync(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            if let Some(running) = guard.take() {
+                let _ = running.shutdown.send(true);
+                running.handle.abort();
+            }
+        }
+    }
 }
 
 /// 带有限重试的端口绑定。
@@ -1082,6 +1097,7 @@ mod tests {
             tool_calls: calls,
             prompt_tokens: None,
             completion_tokens: None,
+            cached_tokens: None,
         };
 
         // 复现实测问题：思考烧穿预算，正文为空、思考非空 → 需要重试。
@@ -1137,6 +1153,7 @@ mod tests {
             tool_calls,
             prompt_tokens: None,
             completion_tokens: None,
+            cached_tokens: None,
         };
         let value = completion_json("local-model", &make(None));
         assert_eq!(value["choices"][0]["finish_reason"], "stop");
@@ -1328,5 +1345,15 @@ mod tests {
         assert!(collect_extra_sampling(&body).is_none());
         let body = json!({});
         assert!(collect_extra_sampling(&body).is_none());
+    }
+
+    /// 退出钩子在普通线程（无 tokio runtime）里调用 stop_sync，
+    /// 即使服务从未启动也必须安全空转、不 panic。
+    #[test]
+    fn stop_sync_without_runtime_is_noop_when_not_running() {
+        let server = ApiServer::new();
+        assert_eq!(server.running_port(), None);
+        server.stop_sync();
+        assert_eq!(server.running_port(), None);
     }
 }

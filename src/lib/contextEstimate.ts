@@ -28,6 +28,73 @@ function countImages(imagesJson: string | null | undefined): number {
   }
 }
 
+export interface PromptBreakdown {
+  /** 最近携带的历史消息文本。 */
+  recent: number
+  /** 历史消息中的图片视觉 token。 */
+  historyImages: number
+  /** 当前草稿文本。 */
+  draft: number
+  /** 待发送图片的视觉 token。 */
+  pendingImages: number
+  /** 系统提示 / 压缩摘要注入。 */
+  system: number
+  /** 已暂存附件的检索片段。 */
+  attachments: number
+  total: number
+}
+
+/**
+ * 分项估算：除了总数，还给出「窗口被什么占满」的构成，供上下文 HUD 展示。
+ * 保留单独函数是为了让 estimatePromptTokens 保持旧签名与行为不变。
+ */
+export function estimatePromptBreakdown({
+  messages,
+  draft,
+  attachments,
+  stagedAttachmentIds,
+  pendingImages,
+  systemPrompt,
+  summaryText = '',
+  contextMessages,
+}: {
+  messages: MessageRecord[]
+  draft: string
+  attachments: AttachmentRecord[]
+  stagedAttachmentIds: string[]
+  pendingImages: PendingImage[]
+  systemPrompt: string
+  summaryText?: string
+  contextMessages: number
+}): PromptBreakdown {
+  const recent = messages.slice(-Math.max(4, contextMessages))
+  let recentTokens = 0
+  let historyImageTokens = 0
+  for (const message of recent) {
+    recentTokens += estimateTextTokens(message.content)
+    historyImageTokens += countImages(message.imagesJson) * IMAGE_TOKENS
+  }
+  const staged = attachments.filter((item) => stagedAttachmentIds.includes(item.id))
+  const attachmentTokens = staged.reduce((sum, item) => sum + item.chunkCount * CHUNK_TOKENS, 0)
+  const systemTokens = estimateTextTokens(systemPrompt) + estimateTextTokens(summaryText)
+
+  const total = recentTokens + historyImageTokens
+    + estimateTextTokens(draft)
+    + pendingImages.length * IMAGE_TOKENS
+    + systemTokens
+    + attachmentTokens
+
+  return {
+    recent: recentTokens,
+    historyImages: historyImageTokens,
+    draft: estimateTextTokens(draft),
+    pendingImages: pendingImages.length * IMAGE_TOKENS,
+    system: systemTokens,
+    attachments: attachmentTokens,
+    total: Math.max(0, Math.round(total)),
+  }
+}
+
 export function estimatePromptTokens({
   messages,
   draft,
@@ -45,19 +112,13 @@ export function estimatePromptTokens({
   systemPrompt: string
   contextMessages: number
 }): number {
-  const recent = messages.slice(-Math.max(4, contextMessages))
-  let total = 0
-  for (const message of recent) {
-    total += estimateTextTokens(message.content)
-    total += countImages(message.imagesJson) * IMAGE_TOKENS
-  }
-  total += estimateTextTokens(draft)
-  total += pendingImages.length * IMAGE_TOKENS
-  total += estimateTextTokens(systemPrompt)
-
-  const staged = attachments.filter((item) => stagedAttachmentIds.includes(item.id))
-  if (staged.length > 0) {
-    total += staged.reduce((sum, item) => sum + item.chunkCount * CHUNK_TOKENS, 0)
-  }
-  return Math.max(0, Math.round(total))
+  return estimatePromptBreakdown({
+    messages,
+    draft,
+    attachments,
+    stagedAttachmentIds,
+    pendingImages,
+    systemPrompt,
+    contextMessages,
+  }).total
 }

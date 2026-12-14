@@ -8,16 +8,19 @@ import {
   type ThroughputSnapshot,
 } from '../lib/throughput'
 import type {
+  AgentApprovalRequest,
   AppSettings,
   AttachmentRecord,
   ChatEvent,
   ChatSummaryRecord,
+  DiagnosticReport,
   MessageRecord,
   PendingImage,
   ReasoningEffort,
   SessionConfig,
   SessionSummary,
   ToolCallEntry,
+  WorkspaceSummary,
 } from '../lib/types'
 import { useModelsStore } from './models'
 import { useSettingsStore } from './settings'
@@ -226,13 +229,85 @@ function parseToolCalls(results: unknown): ToolCallEntry[] {
   if (!Array.isArray(results)) return []
   return results.map((raw) => {
     const item = raw as Record<string, unknown>
+    const failed =
+      !!item.result &&
+      typeof item.result === 'object' &&
+      typeof (item.result as { error?: unknown }).error === 'string'
+    const usage = item.usage && typeof item.usage === 'object'
+      ? item.usage as ToolCallEntry['usage']
+      : undefined
     return {
       id: String(item.id ?? crypto.randomUUID()),
       name: String(item.name ?? 'tool'),
       arguments: item.arguments,
       result: item.result,
+      status: failed ? 'failed' : 'done',
+      durationMs: typeof item.durationMs === 'number' ? item.durationMs : undefined,
+      usage,
     }
   })
+}
+
+/** 模型原始 tool_calls → 进行中卡片；arguments 兼容 JSON 字符串与对象。 */
+function parseToolStarts(calls: unknown): ToolCallEntry[] {
+  if (!Array.isArray(calls)) return []
+  return calls.map((raw, index) => {
+    const item = raw as Record<string, unknown>
+    const fn = (item.function ?? {}) as Record<string, unknown>
+    const args = fn.arguments ?? item.arguments
+    let parsed: unknown = args
+    if (typeof args === 'string') {
+      try {
+        parsed = JSON.parse(args)
+      } catch {
+        parsed = args
+      }
+    }
+    return {
+      id: String(item.id ?? `call_${index}`),
+      name: String(fn.name ?? item.name ?? 'tool'),
+      arguments: parsed,
+      result: undefined,
+      status: 'running' as const,
+      startedAt: Date.now(),
+    }
+  })
+}
+
+/** 合并工具结果：优先按 id 匹配进行中的卡片，其次按同名工具匹配。 */
+function mergeToolResults(current: ToolCallEntry[], incoming: ToolCallEntry[]): ToolCallEntry[] {
+  const next = [...current]
+  for (const entry of incoming) {
+    let index = next.findIndex(
+      (item) => item.status === 'running' && item.id === entry.id,
+    )
+    if (index < 0) {
+      const sameArgs = JSON.stringify(entry.arguments)
+      index = next.findIndex(
+        (item) =>
+          item.status === 'running' &&
+          item.name === entry.name &&
+          JSON.stringify(item.arguments) === sameArgs,
+      )
+    }
+    if (index < 0) {
+      index = next.findIndex(
+        (item) => item.status === 'running' && item.name === entry.name,
+      )
+    }
+    if (index >= 0) {
+      const startedAt = next[index].startedAt
+      next[index] = {
+        ...entry,
+        startedAt,
+        durationMs:
+          entry.durationMs ?? (startedAt ? Date.now() - startedAt : undefined),
+      }
+    } else {
+      next.push(entry)
+    }
+  }
+  return next
 }
 
 function attachmentIdsForMessage(message: MessageRecord, attachments: AttachmentRecord[]): string[] {
@@ -321,12 +396,35 @@ interface ChatState {
   streamId: string | null
   thinking: string
   toolCalls: ToolCallEntry[]
+  /** 等待用户确认的工具操作；null = 当前没有待审批请求。 */
+  pendingApproval: AgentApprovalRequest | null
+  /** 工具轮次已耗尽的助手消息 id：该气泡展示「继续执行」入口。 */
+  continueFor: string | null
+  /** 回应审批：仅本次允许 / 本会话允许此类 / 拒绝。 */
+  respondApproval: (decision: 'allow' | 'allow_session' | 'deny') => Promise<void>
   error: string | null
   ttftMs: number | null
   /** 本轮发送时刻（performance.now）。首个 token 到达前用于展示「已等待 N 秒」。 */
   streamStartedAt: number | null
   promptTokens: number | null
   completionTokens: number | null
+  /** 命中提示缓存的 token 数；运行时不上报时为 null（界面显示「未提供」）。 */
+  cachedTokens: number | null
+  /** 最近若干轮的上下文占用（prompt tokens），用于展示增长趋势。 */
+  contextTrend: number[]
+  /**
+   * 本轮真实请求的分段占用（后端估算）：系统提示 / 历史 / 工具结果 / 本轮输入。
+   * null = 还没发过请求；比前端预估更可信，尤其是工具结果被算进去了。
+   */
+  contextUsage: {
+    segments: { label: string; tokens: number }[]
+    total: number
+    limit: number
+  } | null
+  /** 当前会话工作区的扫描摘要：上下文 HUD 用来估算工作区清单的 token 开销。 */
+  workspaceSummary: WorkspaceSummary | null
+  /** 最近一次自动诊断的报告：非空时执行过程里会出现「诊断」入口。 */
+  diagnostics: DiagnosticReport | null
   /** 实时生成速率快照（生成中持续更新）。 */
   throughput: ThroughputSnapshot
   /** 供 UI 定时刷新瞬时速率（滑动窗口在无新 delta 时也会衰减）。 */
@@ -337,15 +435,21 @@ interface ChatState {
   loadSessions: (query?: string) => Promise<void>
   selectSession: (id: string) => Promise<void>
   createSession: () => Promise<string | null>
-  /** 从既有会话派生新会话并切换过去；uptoMessageId 可选，表示只复制到该条（含）。 */
+  /** 从既有会话派生新会话（分支）并切换过去；uptoMessageId 可选，表示分叉点。 */
   forkSession: (sourceId: string, uptoMessageId?: string) => Promise<string | null>
+  /** 复制会话为独立副本并切换过去（无血缘，区别于派生分支）。 */
+  copySession: (sourceId: string) => Promise<string | null>
+  /** 从派生分支跳回原会话并定位到分叉消息。 */
+  jumpToParent: () => Promise<void>
   /** 编辑一条用户消息：截断该消息及其后所有消息，用新内容重新发送。
-   *  images 为编辑态最终的图片列表（data URL）；省略时沿用原消息的图片。 */
+   *  images 为编辑态最终的图片列表（data URL）；省略时沿用原消息的图片。
+   *  attachmentIds 为编辑态最终保留的附件 id；省略时沿用原消息的附件。 */
   editMessage: (
     messageId: string,
     newContent: string,
     settings: AppSettings,
     images?: string[],
+    attachmentIds?: string[],
   ) => Promise<boolean>
   /** 重新发送一条用户消息：恢复文本、图片与附件并追加新对话，不删除原记录。 */
   resendMessage: (messageId: string, settings: AppSettings) => Promise<void>
@@ -405,8 +509,16 @@ interface ChatState {
   loadSessionConfig: () => Promise<void>
   updateSessionConfig: (patch: Partial<SessionConfig>) => Promise<void>
   addFolderAttachments: (path: string) => Promise<void>
+  /** 设置/清除本会话工作区；设置时自动开启智能体。 */
+  setWorkspacePath: (path: string | null) => Promise<void>
+  /** 同步工作区扫描摘要给上下文 HUD（RightPanel 扫描完成后调用）。 */
+  setWorkspaceSummary: (summary: WorkspaceSummary | null) => void
   /** 发送后把当前会话标记为来自该文件夹，供左侧「分组」使用。 */
   tagSessionFolder: (sessionId: string, folder: string) => void
+  /** 重命名分组（只改归属标签） */
+  renameFolder: (from: string, to: string) => void
+  /** 解散分组（只解除归属，不删会话） */
+  deleteFolder: (name: string) => void
   /** 移出分组（会话回到「最近」）。 */
   untagSessionFolder: (sessionId: string) => void
   clearError: () => void
@@ -435,6 +547,76 @@ function maybeAutoCompress(sessionId: string, promptTokens: number | null) {
   })
 }
 
+/** 流结束/失败时收尾仍处于 running 的卡片，避免一直转圈。 */
+function settleToolCalls(calls: ToolCallEntry[], status: 'done' | 'failed'): ToolCallEntry[] {
+  return calls.map((call) =>
+    call.status === 'running'
+      ? {
+          ...call,
+          status,
+          durationMs: call.startedAt ? Date.now() - call.startedAt : undefined,
+        }
+      : call,
+  )
+}
+
+/** 思考标签的闭合/开场写法：模型可能只输出闭合标签（开场标签在模板里）。 */
+const THINK_CLOSERS = ['</thinking>', '</think>', '＜/thinking＞', '＜/think＞']
+const THINK_OPENERS = ['<thinking>', '<think>', '＜thinking＞', '＜think＞']
+
+/**
+ * 拆出「孤儿闭合标签」：没有开场标签、却出现 `</think>` 时，
+ * 标签前的内容其实是模型推理，标签本身不该出现在正文里。
+ * 返回 null 表示没有该问题（含正常成对标签的情况，交给后端解析）。
+ */
+function splitOrphanThink(text: string): { thinking: string; content: string } | null {
+  if (THINK_OPENERS.some((tag) => text.includes(tag))) return null
+  let at = -1
+  let matched = ''
+  for (const tag of THINK_CLOSERS) {
+    const index = text.indexOf(tag)
+    if (index >= 0 && (at < 0 || index < at)) {
+      at = index
+      matched = tag
+    }
+  }
+  if (at < 0) return null
+  return { thinking: text.slice(0, at), content: text.slice(at + matched.length) }
+}
+
+/** 历史消息兜底：把历史上被当成正文落库的推理搬到思考字段。 */
+function repairThinkLeak(message: MessageRecord): MessageRecord {
+  if (message.role !== 'assistant') return message
+  const split = splitOrphanThink(message.content)
+  if (!split) return message
+  return {
+    ...message,
+    content: split.content.trimStart(),
+    thinking: split.thinking.trim()
+      ? `${message.thinking ?? ''}${split.thinking}`
+      : message.thinking,
+  }
+}
+
+/**
+ * 引用 token 在第一个标点处截断（保留 `.` 文件名与 `:` 行号 / git:diff）。
+ * 中文里 `@src/a.rs，还有` 这种粘连很常见，只去掉末尾标点会带进「，还有」。
+ */
+export function cleanWorkspaceRef(raw: string): string {
+  return (raw.split(/[\s，。；、！？（）【】「」『』《》,;!?()[\]{}<>"'`]/)[0] ?? '').replace(/[.:]+$/, '')
+}
+
+/** 从正文里提取 `@相对路径` 形式的显式引用（去重，最多 8 个，与后端上限一致）。 */
+export function extractWorkspaceRefs(text: string): string[] {
+  const refs: string[] = []
+  for (const match of text.matchAll(/@([^\s@]+)/g)) {
+    const path = cleanWorkspaceRef(match[1])
+    if (!path || refs.includes(path)) continue
+    refs.push(path)
+  }
+  return refs.slice(0, 8)
+}
+
 export const useChatStore = create<ChatState>((set, get) => ({
   sessions: [],
   folderTags: loadFolderMap(),
@@ -456,11 +638,19 @@ export const useChatStore = create<ChatState>((set, get) => ({
   streamId: null,
   thinking: '',
   toolCalls: [],
+  pendingApproval: null,
+  continueFor: null,
   error: null,
   ttftMs: null,
   streamStartedAt: null,
   promptTokens: null,
   completionTokens: null,
+  cachedTokens: null,
+  contextTrend: [],
+  /** 本轮真实请求的分段占用；切换会话时清空，避免串到上一个会话。 */
+  contextUsage: null,
+  workspaceSummary: null,
+  diagnostics: null,
   throughput: EMPTY_THROUGHPUT,
   tickThroughput: () => {
     if (!throughputMeter) return
@@ -517,10 +707,18 @@ export const useChatStore = create<ChatState>((set, get) => ({
       thinking: '',
       // 工具卡片属于「一次生成」的瞬态：不清空会把上一次的工具卡片带进下一次生成。
       toolCalls: [],
+      // 审批弹窗只属于触发它的那一轮，切会话必须关闭。
+      pendingApproval: null,
       ttftMs: null,
       streamStartedAt: null,
       promptTokens: null,
       completionTokens: null,
+      cachedTokens: null,
+      // 占用趋势属于会话：切换会话必须清空，否则会混入上一个会话的曲线。
+      contextTrend: [],
+      contextUsage: null,
+      // 诊断报告属于「一次生成」的瞬态：切会话必须清空，避免串到别的会话。
+      diagnostics: null,
       throughput: EMPTY_THROUGHPUT,
       pendingImages: restoredStaged?.pendingImages ?? [],
       // 按会话恢复未发送的附件/文件夹标签；新会话仍从空开始。
@@ -537,7 +735,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
       ])
       if (epoch !== sessionEpoch || get().currentId !== id) return
       // 会话可能已被其它操作删除，detail 为空时安全降级为空消息，避免崩溃。
-      set({ messages: detail?.messages ?? [], draft: savedDraft ?? '', summary })
+      // 历史里可能存着「推理被当正文」的旧消息，加载时统一矫正一次。
+      const restored = (detail?.messages ?? []).map(repairThinkLeak)
+      set({ messages: restored, draft: savedDraft ?? '', summary })
       void ipc.setOpenSession(id)
       await Promise.all([get().refreshAttachments(), get().loadSessionConfig()])
     } catch (error) {
@@ -588,10 +788,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
         error: null,
         thinking: '',
         toolCalls: [],
+        pendingApproval: null,
         ttftMs: null,
         streamStartedAt: null,
         promptTokens: null,
         completionTokens: null,
+        cachedTokens: null,
+        contextTrend: [],
+        diagnostics: null,
         throughput: EMPTY_THROUGHPUT,
       }))
       throughputMeter = null
@@ -610,7 +814,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
       if (!created?.id) throw new Error('后端未返回派生会话')
       await get().loadSessions()
       await get().selectSession(created.id)
-      useUiStore.getState().toast('success', '已在新会话中继续，原会话保持不变')
+      const where = created.forkMessageId ? '，可从头部跳回原处' : ''
+      useUiStore.getState().toast('success', `已创建分支「${created.title}」${where}`)
       return created.id
     } catch (error) {
       useUiStore.getState().toast('error', `派生会话失败：${errorMessage(error)}`)
@@ -618,7 +823,38 @@ export const useChatStore = create<ChatState>((set, get) => ({
     }
   },
 
-  editMessage: async (messageId, newContent, settings, imagesOverride) => {
+  copySession: async (sourceId) => {
+    try {
+      const created = await ipc.sessionCopy(sourceId)
+      if (!created?.id) throw new Error('后端未返回副本会话')
+      await get().loadSessions()
+      await get().selectSession(created.id)
+      useUiStore.getState().toast('success', `已复制为「${created.title}」`)
+      return created.id
+    } catch (error) {
+      useUiStore.getState().toast('error', `复制会话失败：${errorMessage(error)}`)
+      return null
+    }
+  },
+
+  jumpToParent: async () => {
+    const current = get().sessions.find((s) => s.id === get().currentId)
+    const parentId = current?.parentSessionId
+    if (!parentId) return
+    const forkMessageId = current?.forkMessageId
+    // 父会话可能已被删除：先确认它还在，否则给出明确提示而不是跳到空视图。
+    const parentExists = get().sessions.some((s) => s.id === parentId)
+      || !!(await ipc.sessionDetail(parentId).catch(() => null))
+    if (!parentExists) {
+      useUiStore.getState().toast('info', '原会话已被删除，无法跳回')
+      return
+    }
+    await get().selectSession(parentId)
+    // selectSession 完成后消息已 set；跳转在 MessageList 的 messageIds effect 里消费。
+    if (forkMessageId) useUiStore.getState().requestJump(forkMessageId)
+  },
+
+  editMessage: async (messageId, newContent, settings, imagesOverride, attachmentIdsOverride) => {
     if (get().streaming) return false
     const trimmed = newContent.trim()
     const list = get().messages
@@ -634,10 +870,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
       name: list[idx].imageNames?.[i] ?? `图片 ${i + 1}`,
       dataUrl,
     }))
-    // 纯图片消息允许没有文字：把「（图片）」占位清掉后仍可照常重发。
-    if (!trimmed && images.length === 0) return false
-
-    const attachmentIds = attachmentIdsForMessage(list[idx], get().attachments)
+    // 附件同理：编辑态删过文件就以编辑态结果为准，否则原样保留（md 等文件不会静默丢失）。
+    const attachmentIds = attachmentIdsOverride ?? attachmentIdsForMessage(list[idx], get().attachments)
+    // 纯图片 / 纯附件消息允许没有文字：把「（图片）」占位清掉后仍可照常重发。
+    if (!trimmed && images.length === 0 && attachmentIds.length === 0) return false
     // 必须在破坏性截断之前校验：输入框待发图片 + 原消息图片合并后超过后端 8 张
     // 上限时，若照常发送会整轮失败，用户新暂存的多张图片还会被 send 清空且无法回滚。
     if (get().pendingImages.length + images.length > 8) {
@@ -917,8 +1153,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
     const sessionBefore = get().sessions.find((s) => s.id === sessionId)
     const shouldAutoTitle = !sessionBefore || sessionBefore.title === '新对话'
     const finalTitle = shouldAutoTitle ? titleCandidate : sessionBefore?.title ?? titleCandidate
+    // 续跑标记含零宽字符，气泡里显示成可读文案；发给后端的仍是原标记。
+    const displayContent = trimmed.includes('\u200Bforu:continue\u200B')
+      ? '继续执行未完成的任务'
+      : trimmed
     const userMessage: MessageRecord = {
-      ...localMessage(sessionId, 'user', trimmed || '（图片）'),
+      ...localMessage(sessionId, 'user', displayContent || '（图片）'),
       imagesJson: images.length > 0 ? JSON.stringify(images) : null,
       imageNames: images.length > 0 ? imageNames : null,
       attachmentIdsJson: JSON.stringify(attachmentIds),
@@ -951,11 +1191,17 @@ export const useChatStore = create<ChatState>((set, get) => ({
       streamId: assistantId,
       thinking: '',
       toolCalls: [],
+      // 新一轮开始：清空上一轮的诊断报告，避免面板显示旧会话的错误。
+      diagnostics: null,
+      pendingApproval: null,
+      // 新一轮开始：上一条消息的「继续执行」入口失效，避免误点到旧轮次。
+      continueFor: null,
       error: null,
       ttftMs: null,
       streamStartedAt: now(),
       promptTokens: null,
       completionTokens: null,
+      cachedTokens: null,
       throughput: EMPTY_THROUGHPUT,
       draft: override ? state.draft : '',
       pendingImages: override ? state.pendingImages : [],
@@ -1071,7 +1317,17 @@ export const useChatStore = create<ChatState>((set, get) => ({
           }
           produced += event.data.text
           throughputMeter?.push(event.data.text)
-          buffer.commit({ content: produced })
+          // 模型只输出闭合思考标签时，标签前的内容是推理：搬去 thinking，
+          // 否则会像普通回答一样直接显示出来（还会带一个 </think> 尾巴）。
+          const leaked = splitOrphanThink(produced)
+          if (leaked) {
+            producedThinking += leaked.thinking
+            produced = leaked.content
+            buffer.commit({ content: produced })
+            if (producedThinking) buffer.commit({ thinking: producedThinking })
+          } else {
+            buffer.commit({ content: produced })
+          }
           break
         }
         case 'thinking': {
@@ -1102,16 +1358,78 @@ export const useChatStore = create<ChatState>((set, get) => ({
           useUiStore.getState().toast('info', event.data.message)
           break
         }
-        case 'toolCall': {
-          const entries = parseToolCalls(event.data.results)
+        case 'contextUsage': {
+          // 真实请求的分段占用：用于「记忆面板」里的窗口构成与溯源。
+          set({ contextUsage: event.data })
+          break
+        }
+        case 'diagnostics': {
+          // 写操作后的自动诊断：执行过程面板据此展示结构化错误。
+          set({ diagnostics: event.data.report })
+          break
+        }
+        case 'roundLimit': {
+          // 工具轮次耗尽：这个气泡上挂一个「继续执行」，让用户可以一键续跑。
+          set({ continueFor: assistantId })
+          break
+        }
+        case 'approvalRequest': {
+          // 写文件/执行命令前的确认：弹窗挂到 Composer 上方，本轮工具在此等待。
+          set({ pendingApproval: event.data.request })
+          break
+        }
+        case 'approvalResolved': {
+          set((state) =>
+            state.pendingApproval?.id === event.data.requestId
+              ? { pendingApproval: null }
+              : {},
+          )
+          break
+        }
+        case 'toolCallStart': {
+          const entries = parseToolStarts(event.data.calls)
           if (entries.length > 0) {
             set((state) => ({ toolCalls: [...state.toolCalls, ...entries] }))
           }
           break
         }
+        case 'toolCall': {
+          const entries = parseToolCalls(event.data.results)
+          if (entries.length > 0) {
+            set((state) => ({ toolCalls: mergeToolResults(state.toolCalls, entries) }))
+          }
+          break
+        }
+        case 'toolProgress': {
+          // 命令执行中的增量日志：追加到对应卡片，等最终结果到达时整条清掉。
+          const { callId, stream, chunk } = event.data
+          if (!chunk) break
+          const matchLive = (item: ToolCallEntry) =>
+            item.id === callId ||
+            // 部分运行时（如 Ollama 原生）不回 tool_call id：命令在第二阶段
+            // 串行执行，同一时刻只有一个在跑的 run_command，退回按它匹配。
+            (!callId && item.status === 'running' && item.name === 'run_command')
+          set((state) => ({
+            toolCalls: state.toolCalls.map((item) => {
+              if (!matchLive(item)) return item
+              const live = item.liveOutput ?? { stdout: '', stderr: '' }
+              // 单张卡片最多保留 12k 字符：长构建日志没必要全塞进前端内存。
+              const tail = (text: string) => (text.length > 12000 ? text.slice(-12000) : text)
+              return {
+                ...item,
+                liveOutput:
+                  stream === 'stderr'
+                    ? { ...live, stderr: tail(live.stderr + chunk) }
+                    : { ...live, stdout: tail(live.stdout + chunk) },
+              }
+            }),
+          }))
+          break
+        }
         case 'done': {
           // 本轮成功，清掉可能存在的旧失败记录（如重试路径先失败后成功）。
           pendingTurnErrors.delete(sessionId)
+          set((state) => ({ toolCalls: settleToolCalls(state.toolCalls, 'done') }))
           // 先把缓冲区里未提交的增量刷出：done 之后不会再有 delta 到达，
           // 不刷就会丢掉最后几个 token。
           buffer.flush()
@@ -1124,6 +1442,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
             : null
           throughputMeter?.finalize(exactCompletion ?? undefined)
           const finalThroughput = throughputMeter?.snapshot() ?? EMPTY_THROUGHPUT
+          const finalPrompt = event.data.promptTokens != null
+            ? Math.max(0, event.data.promptTokens)
+            : get().promptTokens
+          const finalCompletion = exactCompletion ?? get().completionTokens
           set((state) => ({
             messages: state.messages.map((m) =>
               m.id === assistantId
@@ -1135,13 +1457,19 @@ export const useChatStore = create<ChatState>((set, get) => ({
                   }
                 : m,
             ),
-            promptTokens: event.data.promptTokens != null
-              ? Math.max(0, event.data.promptTokens)
-              : state.promptTokens,
-            completionTokens: exactCompletion ?? state.completionTokens,
+            promptTokens: finalPrompt,
+            completionTokens: finalCompletion,
+            cachedTokens: event.data.cachedTokens != null
+              ? Math.max(0, event.data.cachedTokens)
+              : null,
+            // 只保留最近 12 轮：足够看出「是否在持续吃紧」，又不会无限增长。
+            contextTrend: finalPrompt != null && finalPrompt > 0
+              ? [...state.contextTrend, finalPrompt].slice(-12)
+              : state.contextTrend,
             throughput: finalThroughput,
             streaming: false,
             streamId: null,
+            pendingApproval: null,
           }))
           // 首轮对话完成后，用当前已加载模型归纳一个真正概括内容的标题，
           // 替换发送时 deriveTitle 的本地兜底标题。异步且不阻塞对话。
@@ -1156,6 +1484,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
           // 取消前同样要刷出缓冲区：否则用户会看到最后几个 token 凭空消失。
           buffer.flush()
           throughputMeter?.stop()
+          const stoppedThroughput = throughputMeter?.snapshot() ?? EMPTY_THROUGHPUT
           if (event.data.message) {
             const final = event.data.message
             set((state) => ({
@@ -1171,11 +1500,13 @@ export const useChatStore = create<ChatState>((set, get) => ({
           set({
             streaming: false,
             streamId: null,
-            throughput: throughputMeter?.snapshot() ?? EMPTY_THROUGHPUT,
+            throughput: stoppedThroughput,
+            pendingApproval: null,
           })
           break
         }
         case 'error': {
+          set((state) => ({ toolCalls: settleToolCalls(state.toolCalls, 'failed') }))
           // 后端 error 帧携带它实际生成的完整正文。Channel 不保证每个 delta
           // 都送达，用它兜底可以修回本地少收的尾部内容。
           const serverPartial = event.data.partial
@@ -1190,11 +1521,13 @@ export const useChatStore = create<ChatState>((set, get) => ({
           removeEmptyAssistant()
           sendError = event.data.message || '生成失败，请检查模型或服务状态'
           pendingTurnErrors.set(sessionId, sendError)
+          const errorThroughput = throughputMeter?.snapshot() ?? EMPTY_THROUGHPUT
           set({
             streaming: false,
             streamId: null,
             error: sendError,
-            throughput: throughputMeter?.snapshot() ?? EMPTY_THROUGHPUT,
+            throughput: errorThroughput,
+            pendingApproval: null,
           })
           break
         }
@@ -1215,6 +1548,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
           thinkingLevel: thinkingLevel ?? undefined,
         },
         historyImageOverrides(get().messages, sessionId),
+        extractWorkspaceRefs(trimmed),
       )
     } catch (error) {
       // 异常收尾同样先刷出缓冲：已生成的内容不能因为没走 done/cancelled 而丢失。
@@ -1225,11 +1559,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
       sendError = errorMessage(error)
       pendingTurnErrors.set(sessionId, sendError)
       if (get().currentId === sessionId && get().streamId === assistantId) {
+        const catchThroughput = throughputMeter?.snapshot() ?? EMPTY_THROUGHPUT
         set({
           streaming: false,
           streamId: null,
           error: sendError,
-          throughput: throughputMeter?.snapshot() ?? EMPTY_THROUGHPUT,
+          throughput: catchThroughput,
         })
       }
     } finally {
@@ -1398,7 +1733,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
     try {
       const deleted = await ipc.messageDelete(messageId)
       if (deleted) {
-        set((state) => ({ messages: state.messages.filter((m) => m.id !== messageId) }))
+        set((state) => ({
+          messages: state.messages.filter((m) => m.id !== messageId),
+        }))
         void get().loadSessions()
       }
     } catch (error) {
@@ -1494,7 +1831,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       // 只复位「本轮」生成：streamId 已变说明用户又开了新轮，不能误伤。
       const resetIfSameTurn = () => {
         if (targetId && get().streaming && get().streamId === targetId) {
-          set({ streaming: false, streamId: null })
+          set({ streaming: false, streamId: null, pendingApproval: null })
         }
       }
       // 看门狗：IPC 成功但后端未发 cancelled 事件（引擎半死）时，
@@ -1516,6 +1853,19 @@ export const useChatStore = create<ChatState>((set, get) => ({
     stopPendingPromise = guarded
     void guarded.finally(() => { stopPendingPromise = null })
     return guarded
+  },
+
+  respondApproval: async (decision) => {
+    const request = get().pendingApproval
+    if (!request) return
+    // 先本地关闭弹窗：后端收到决定后会推送 approvalResolved，
+    // 但用户连点两下时不能把同一个请求重复回应一次。
+    set({ pendingApproval: null })
+    try {
+      await ipc.agentApprovalRespond(request.id, decision)
+    } catch (error) {
+      useUiStore.getState().toast('error', `审批失败：${errorMessage(error)}`)
+    }
   },
 
   addPendingImage: (name, dataUrl) => {
@@ -1603,7 +1953,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     }
     set({ compressing: true })
     try {
-      const summary = await ipc.chatCompress(sessionId)
+      const summary = await ipc.chatCompress(sessionId, undefined, options?.silent ?? false)
       if (get().currentId === sessionId) set({ summary })
       if (!summary) {
         if (!options?.silent) {
@@ -1644,6 +1994,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
       systemPrompt: '',
       reasoningEffort: '',
       modelId: null,
+      workspacePath: '',
+      agentMode: false,
+      agentPermission: 'edit',
+      agentAutoApprove: false,
     }
     const next = { ...base, ...patch }
     // 乐观更新
@@ -1680,25 +2034,36 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   addFolderAttachments: async (path) => {
+    await get().setWorkspacePath(path)
+  },
+
+  setWorkspaceSummary: (summary) => set({ workspaceSummary: summary }),
+
+  setWorkspacePath: async (path) => {
     let sessionId = get().currentId
     if (!sessionId) sessionId = await get().createSession()
     if (!sessionId) return
-    const before = new Set(get().attachments.map((item) => item.id))
     const epoch = sessionEpoch
     try {
-      const records = await ipc.attachFolder(sessionId, path)
+      if (!path) {
+        await get().updateSessionConfig({ workspacePath: '', agentMode: false })
+        if (epoch === sessionEpoch && get().currentId === sessionId) {
+          useUiStore.getState().toast('info', '已移除本会话工作区')
+        }
+        return
+      }
+      // 先扫描一次：既校验目录可读，也把真实文件数告诉用户，
+      // 避免「选了文件夹但模型看不到」的旧问题再次出现。
+      const summary = await ipc.workspaceScan(path)
       if (epoch !== sessionEpoch || get().currentId !== sessionId) return
-      await get().refreshAttachments()
-      const added = get().attachments.filter((item) => !before.has(item.id)).map((item) => item.id)
-      set((state) => ({
-        stagedAttachmentIds: [...state.stagedAttachmentIds, ...added],
-        pendingFolderTag: folderLabel(path),
-      }))
+      await get().updateSessionConfig({ workspacePath: summary.path, agentMode: true })
+      if (epoch !== sessionEpoch || get().currentId !== sessionId) return
+      const label = folderLabel(summary.path)
+      set({ pendingFolderTag: label })
+      get().tagSessionFolder(sessionId, label)
       useUiStore.getState().toast(
         'success',
-        records.length > 0
-          ? `已索引 ${records.length} 个文件，展开上下文托盘查看`
-          : '文件夹中未找到可索引的文件',
+        `已设为工作区：${summary.fileCount} 个文件${summary.truncated ? '（已截断）' : ''}。智能体可直接读取与修改，权限可在右栏调整`,
       )
     } catch (error) {
       useUiStore.getState().toast('error', errorMessage(error))
@@ -1718,6 +2083,39 @@ export const useChatStore = create<ChatState>((set, get) => ({
     delete next[sessionId]
     saveFolderMap(next)
     set({ folderTags: next })
+  },
+
+  /** 重命名分组：会话本身不动，只把它们的归属标签一起改名。 */
+  renameFolder: (from, to) => {
+    const name = to.trim()
+    if (!name || name === from) return
+    const next = { ...get().folderTags }
+    for (const [id, tag] of Object.entries(next)) {
+      if (tag === from) next[id] = name
+    }
+    saveFolderMap(next)
+    set({
+      folderTags: next,
+      pendingFolderTag: get().pendingFolderTag === from ? name : get().pendingFolderTag,
+    })
+  },
+
+  /** 解散分组：只解除归属，聊天记录一条都不删。 */
+  deleteFolder: (name) => {
+    const next = { ...get().folderTags }
+    let changed = false
+    for (const [id, tag] of Object.entries(next)) {
+      if (tag === name) {
+        delete next[id]
+        changed = true
+      }
+    }
+    if (!changed) return
+    saveFolderMap(next)
+    set({
+      folderTags: next,
+      pendingFolderTag: get().pendingFolderTag === name ? null : get().pendingFolderTag,
+    })
   },
 
   clearError: () => {

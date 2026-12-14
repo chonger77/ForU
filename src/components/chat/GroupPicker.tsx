@@ -59,11 +59,18 @@ export function GroupPicker() {
     setDraft('')
   }
 
+  const addFolderAttachments = useChatStore((s) => s.addFolderAttachments)
+
+  /**
+   * 挑一个本机文件夹：把它设为当前会话的本地工作区（会开启智能体），
+   * 模型可以直接读取、搜索和改写里面的文件，同时用它作为会话分组名。
+   */
   const pickLocalFolder = async () => {
     try {
       const selected = await openDialog({ multiple: false, directory: true })
       if (typeof selected !== 'string') return
       choose(folderLabel(selected))
+      await addFolderAttachments(selected)
     } catch (error) {
       toast('error', `选择文件夹失败：${errorMessage(error)}`)
     }
@@ -142,7 +149,7 @@ export function GroupPicker() {
 
         <button type="button" className="popover__item" onClick={() => void pickLocalFolder()}>
           <span className="popover__item-icon"><FolderIcon size={13} /></span>
-          <span className="popover__item-label">选择本地文件夹</span>
+          <span className="popover__item-label">选择本地文件夹作为工作区</span>
         </button>
       </Popover>
     </>

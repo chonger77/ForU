@@ -244,7 +244,8 @@ pub struct EngineManager {
     /// 请求路径识别出 Metal 粘性计算错误时置位；看门狗据此主动重建引擎。
     /// 这类错误进程仍存活、端口仍监听，仅靠 is_running() 永远发现不了。
     restart_requested: AtomicBool,
-    chat_lock: tokio::sync::Mutex<()>,
+    /// 推理槽位在 adapter 模块全局共享（子智能体/诊断也用），manager 这里只保留
+    /// 方法转发，不再持有独立信号量，避免两套槽位各自为政。
     /// 串行化模型切换：抢占式连点时，避免两次 build_active 并发交错，
     /// 导致先完成的旧目标最后覆盖 inner（表现为"最后点的模型没生效"）。
     switch_lock: tokio::sync::Mutex<()>,
@@ -280,7 +281,6 @@ impl EngineManager {
             current_turbo: AtomicBool::new(false),
             crash_count: AtomicU32::new(0),
             restart_requested: AtomicBool::new(false),
-            chat_lock: tokio::sync::Mutex::new(()),
             switch_lock: tokio::sync::Mutex::new(()),
             log_tail: Arc::new(Mutex::new(VecDeque::new())),
             reasoning_runtime: Mutex::new(HashSet::new()),
@@ -340,23 +340,60 @@ impl EngineManager {
             .unwrap_or_default()
     }
 
-    pub async fn acquire_chat(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.chat_lock.lock().await
+    /// 占用唯一的推理槽位。只包住 adapter.chat_* 调用，调用结束 drop 即释放；
+    /// 工具执行（shell/网络/文件 IO）期间不持有，其它会话可插入推理。
+    pub async fn acquire_chat(&self) -> tokio::sync::OwnedSemaphorePermit {
+        super::adapter::acquire_inference_slot().await
     }
 
-    /// 非阻塞尝试获取对话锁：供标题生成等可选后台任务使用。
-    /// 拿不到（用户对话进行中）就跳过，绝不排队阻塞用户消息的首字延迟。
-    pub fn acquire_chat_try(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
-        self.chat_lock.try_lock().ok()
+    /// 非阻塞尝试占用推理槽位：标题生成等可选后台任务拿不到就跳过。
+    pub fn acquire_chat_try(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        super::adapter::try_acquire_inference_slot()
     }
 
-    /// 是否有请求正在占用唯一的对话槽位。空闲卸载守护据此跳过正在生成的引擎。
+    /// 推理槽位是否被占用（空闲卸载守护据此跳过正在生成的引擎）。
     pub fn chat_busy(&self) -> bool {
-        self.chat_lock.try_lock().is_err()
+        super::adapter::inference_busy()
     }
 
     pub async fn adapter(&self) -> Option<Arc<dyn EngineAdapter>> {
         self.inner.lock().await.as_ref().map(|a| a.adapter.clone())
+    }
+
+    /// 按「服务商 + 模型名」单独构造一个适配器，供子智能体访问另一个模型。
+    ///
+    /// 不切换、不影响主引擎：主对话可以继续用本地模型，子智能体走 Ollama
+    /// 或云端服务。这里不做健康检查（子智能体自己有超时与错误回灌），
+    /// 但会校验地址格式，避免把明显无效的配置带进对话。
+    pub async fn adapter_for_provider(
+        &self,
+        provider_id: &str,
+        model: &str,
+    ) -> AppResult<Arc<dyn EngineAdapter>> {
+        let id = provider_id.trim();
+        let model = model.trim();
+        if id.is_empty() || model.is_empty() {
+            return Err(AppError::Engine("子智能体的服务商或模型为空".into()));
+        }
+        let config = super::providers::find(&self.db, id)
+            .await?
+            .ok_or_else(|| AppError::Engine(format!("找不到服务商「{id}」，请先在模型库中配置")))?;
+        super::providers::validate_base_url(&config.base_url)?;
+        let base = config.base_url.trim_end_matches('/').to_string();
+        if config.protocol == "ollama" {
+            return Ok(Arc::new(OllamaAdapter::new(
+                self.http.clone(),
+                base,
+                model.to_string(),
+            )));
+        }
+        Ok(Arc::new(OpenAiCompat::new(
+            self.http.clone(),
+            base,
+            Some(config.api_key).filter(|key| !key.is_empty()),
+            model,
+            &config.name,
+        )))
     }
 
     /// 若引擎空闲卸载后无适配器，尝试用上次的目标自动重新加载。
@@ -399,18 +436,6 @@ impl EngineManager {
     fn emit_status(&self) {
         let status = self.status();
         self.emit("engine:status", &status);
-    }
-
-    /// 加载过程中的阶段化进度：复用 engine:status 的 message 字段，让前端
-    /// 能看到「正在加载权重…」而非一句静态的「加载中」。只在当前确为 loading
-    /// 态时更新，避免异步任务用旧阶段文案覆盖已经 ready 的新状态。
-    fn set_loading_message(&self, message: impl Into<String>) {
-        let mut status = self.status();
-        if status.state != "loading" {
-            return;
-        }
-        status.message = Some(message.into());
-        self.set_status(status);
     }
 
     /// 更新加载阶段进度 + 文案：前端据此画分段进度条，感知「走到哪一步」。

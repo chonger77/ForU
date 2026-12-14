@@ -7,10 +7,42 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 
 use crate::error::AppResult;
 use crate::types::ModelRecord;
+
+/// 全局推理槽位：本地引擎一次只能服务一个推理请求（llama.cpp `--parallel 1`、
+/// MLX 同理）。放这里是因为子智能体 / 自动诊断等路径拿不到 EngineManager，
+/// 但都必须和主对话共用同一个槽位，否则并发推理会互相抢占、首字延迟飙升。
+/// 用 OnceLock 建一个容量为 1 的信号量，进程内所有推理点共享。
+static INFERENCE_SLOTS: std::sync::OnceLock<Arc<Semaphore>> = std::sync::OnceLock::new();
+
+fn inference_semaphore() -> Arc<Semaphore> {
+    INFERENCE_SLOTS
+        .get_or_init(|| Arc::new(Semaphore::new(1)))
+        .clone()
+}
+
+/// 占用唯一的推理槽位，直到返回的 permit 被 drop。
+/// 只包住 `chat_stream` / `chat_once` 调用本身；文件 IO、shell、网络等待期间必须释放，
+/// 否则一个慢工具会把整个应用的所有会话堵死。
+pub async fn acquire_inference_slot() -> tokio::sync::OwnedSemaphorePermit {
+    inference_semaphore()
+        .acquire_owned()
+        .await
+        .expect("推理槽位信号量为 1 且永不关闭")
+}
+
+/// 非阻塞尝试占用推理槽位：标题生成等可选后台任务拿不到就跳过。
+pub fn try_acquire_inference_slot() -> Option<tokio::sync::OwnedSemaphorePermit> {
+    inference_semaphore().try_acquire_owned().ok()
+}
+
+/// 推理槽位当前是否被占用（空闲卸载守护据此跳过正在生成的引擎）。
+pub fn inference_busy() -> bool {
+    inference_semaphore().available_permits() == 0
+}
 
 /// 一张输入图片：保留原始 MIME，避免下游适配器把 JPEG/WebP 误标成 PNG。
 /// `data` 是裸 base64（不含 `data:` 前缀），各适配器按需重建协议字段。
@@ -142,6 +174,9 @@ pub struct ChatDone {
     pub tool_calls: Option<Value>,
     pub prompt_tokens: Option<i64>,
     pub completion_tokens: Option<i64>,
+    /// 命中提示缓存的 token 数（OpenAI 兼容的 cached_tokens / llama-server 的 cache_n）。
+    /// 运行时不上报时为 None——界面据此显示「未提供」，不会伪造命中率。
+    pub cached_tokens: Option<i64>,
 }
 
 /// 统计文本里的 Unicode 替换字符（U+FFFD）。
@@ -374,6 +409,29 @@ mod tests {
         assert!(!stream_is_corrupted("你好，世界"));
         assert!(!stream_is_corrupted("这里有一个替换符 \u{FFFD} 而已"));
         assert_eq!(replacement_char_count("a\u{FFFD}b\u{FFFD}"), 2);
+    }
+
+    #[tokio::test]
+    async fn inference_slot_is_exclusive_and_reusable_after_drop() {
+        let first = acquire_inference_slot().await;
+        assert!(inference_busy());
+        assert!(try_acquire_inference_slot().is_none(), "槽位被占时不得并发推理");
+
+        // 第二个获取者必须等待，直到第一个 drop。
+        let waiter = tokio::spawn(async {
+            let _permit = acquire_inference_slot().await;
+            tokio::task::yield_now().await;
+        });
+        tokio::task::yield_now().await;
+        // 第一个仍持有，waiter 无法完成。
+        assert!(!waiter.is_finished());
+
+        drop(first);
+        // 释放后 waiter 应立即拿到并完成（它可能瞬间持有，故不断言 busy 状态）。
+        tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+            .await
+            .expect("槽位释放后等待者应获得许可")
+            .expect("任务不应 panic");
     }
 
     #[tokio::test]

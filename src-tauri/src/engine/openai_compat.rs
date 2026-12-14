@@ -13,6 +13,7 @@ use crate::error::{AppError, AppResult};
 use crate::infra::fsutil::now_ms;
 use crate::types::ModelRecord;
 
+use super::protocol::{self, Reasoner};
 use super::adapter::{
     read_body_text, CancelToken, Capabilities, ChatDone, ChatMessage, ChatReq, CorruptionTracker,
     Delta, DeltaSink, EngineAdapter,
@@ -236,7 +237,7 @@ impl EngineAdapter for OpenAiCompat {
         let mut buffer = String::new();
         let mut done = ChatDone::default();
         let mut corruption = CorruptionTracker::new();
-        let mut think_parser = ThinkTagParser::default();
+        let mut think_parser = Reasoner::default();
         let mut tool_calls: Vec<Value> = Vec::new();
         let mut finish_received = false;
 
@@ -382,7 +383,7 @@ impl EngineAdapter for OpenAiCompat {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        let (content, inline_thinking) = split_inline_think(&content);
+        let (content, inline_thinking) = protocol::split_reasoning(&content);
         let field_thinking = message
             .and_then(|m| m.get("reasoning_content").or_else(|| m.get("reasoning")))
             .and_then(|v| v.as_str())
@@ -401,6 +402,7 @@ impl EngineAdapter for OpenAiCompat {
             completion_tokens: usage
                 .and_then(|u| u.get("completion_tokens"))
                 .and_then(|v| v.as_i64()),
+            cached_tokens: cached_tokens_of(&value),
         })
     }
 
@@ -446,140 +448,13 @@ const MAX_TOOL_CALL_INDEX: u64 = 64;
 /// 解析一个完整 SSE block 内的所有 `data:` 行（可能含多行 usage/delta）。
 /// 返回值表示收到 `[DONE]`；`finish_reason` 只置位 seen_finish，由调用方
 /// 决定是否继续等一小段尾帧，避免丢掉其后的 usage chunk。
-/// 部分模型（Nanbeige、Qwen 等）把思考写在正文的 `<think>…</think>` 里，
-/// 而不是 OpenAI 的 `reasoning_content` 字段。不解析的话前端会把整段推理
-/// 当成回答原文显示出来。这里同时兼容 `<thinking>` 与全角 `＜think＞`。
-const THINK_TAG_PAIRS: &[(&str, &str)] = &[
-    ("<thinking>", "</thinking>"),
-    ("<think>", "</think>"),
-    ("＜thinking＞", "＜/thinking＞"),
-    ("＜think＞", "＜/think＞"),
-];
-
-/// 尾部有多少字节仍可能是某个标签的开头。只保留这部分，
-/// 其余 token 立即交给调用方，避免正常回答被无谓缓冲到流结束。
-fn tag_prefix_suffix_len(text: &str) -> usize {
-    let tags: Vec<&str> = THINK_TAG_PAIRS
-        .iter()
-        .flat_map(|(open, close)| [*open, *close])
-        .collect();
-    let max_tag = tags.iter().map(|tag| tag.len()).max().unwrap_or(0);
-    let mut pos = text.len().saturating_sub(max_tag.saturating_sub(1));
-    while pos < text.len() && !text.is_char_boundary(pos) {
-        pos += 1;
-    }
-    let mut keep = 0;
-    while pos < text.len() {
-        let suffix = &text[pos..];
-        if tags.iter().any(|tag| tag.starts_with(suffix)) {
-            keep = text.len() - pos;
-        }
-        pos += 1;
-        while pos < text.len() && !text.is_char_boundary(pos) {
-            pos += 1;
-        }
-    }
-    keep
-}
-
-/// 流式思考标签状态机。SSE delta 可能在任意字节切开标签，
-/// 用尾部缓冲拼接后再判定。
-#[derive(Default)]
-struct ThinkTagParser {
-    pending: String,
-    close: Option<&'static str>,
-}
-
-impl ThinkTagParser {
-    fn find_open(text: &str) -> Option<(usize, usize, &'static str)> {
-        let mut best: Option<(usize, usize, &'static str)> = None;
-        for (open, close) in THINK_TAG_PAIRS {
-            if let Some(pos) = text.find(open) {
-                let better = best.map_or(true, |(p, len, _)| {
-                    pos < p || (pos == p && open.len() > len)
-                });
-                if better {
-                    best = Some((pos, open.len(), close));
-                }
-            }
-        }
-        best
-    }
-
-    /// 输入一段新文本，输出 (思考片段, 正文片段)。
-    fn push(&mut self, chunk: &str) -> (String, String) {
-        if chunk.is_empty() {
-            return (String::new(), String::new());
-        }
-        self.pending.push_str(chunk);
-        let mut thinking = String::new();
-        let mut content = String::new();
-        loop {
-            if let Some(close) = self.close {
-                if let Some(pos) = self.pending.find(close) {
-                    thinking.push_str(&self.pending[..pos]);
-                    let end = pos + close.len();
-                    self.pending.drain(..end);
-                    self.close = None;
-                    continue;
-                }
-            } else if let Some((pos, len, close)) = Self::find_open(&self.pending) {
-                content.push_str(&self.pending[..pos]);
-                self.pending.drain(..pos + len);
-                self.close = Some(close);
-                continue;
-            }
-            break;
-        }
-        // 只保留「可能是不完整标签开头」的尾部；普通文字立即输出，
-        // 既不延迟正常 token，也不会把跨 delta 的 `<think>` 拆散。
-        let cut = self.pending.len() - tag_prefix_suffix_len(&self.pending);
-        if cut > 0 {
-            let flush: String = self.pending.drain(..cut).collect();
-            if self.close.is_some() {
-                thinking.push_str(&flush);
-            } else {
-                content.push_str(&flush);
-            }
-        }
-        (thinking, content)
-    }
-
-    /// 流结束时把残留尾部吐出（未闭合标签的尾部归思考）。
-    fn finish(&mut self) -> (String, String) {
-        let rest = std::mem::take(&mut self.pending);
-        let in_think = self.close.take().is_some();
-        if in_think {
-            (rest, String::new())
-        } else {
-            (String::new(), rest)
-        }
-    }
-}
-
-/// 非流式响应：把正文里内嵌的思考标签拆出来。
-fn split_inline_think(text: &str) -> (String, Option<String>) {
-    let mut parser = ThinkTagParser::default();
-    let (think, content) = parser.push(text);
-    let (tail_think, tail_content) = parser.finish();
-    let mut thinking = think;
-    thinking.push_str(&tail_think);
-    let mut content = content;
-    content.push_str(&tail_content);
-    if thinking.is_empty() {
-        (content, None)
-    } else {
-        (content, Some(thinking))
-    }
-}
-
 fn consume_sse_block(
     block: &str,
     done: &mut ChatDone,
     tool_calls: &mut Vec<Value>,
     corruption: &mut CorruptionTracker,
     seen_finish: &mut bool,
-    think_parser: &mut ThinkTagParser,
+    think_parser: &mut Reasoner,
     sink: &mut (dyn FnMut(Delta) -> AppResult<()> + Send),
 ) -> AppResult<bool> {
     // 不能在 [DONE] 处立刻返回：同一 SSE block 里它后面可能还有 usage 行。
@@ -601,6 +476,9 @@ fn consume_sse_block(
         };
         if let Some(err) = value.get("error") {
             return Err(AppError::Engine(format!("后端错误: {err}")));
+        }
+        if let Some(n) = cached_tokens_of(&value) {
+            done.cached_tokens = Some(n);
         }
         if let Some(usage) = value.get("usage") {
             if let Some(n) = usage.get("prompt_tokens").and_then(|v| v.as_i64()) {
@@ -657,6 +535,18 @@ fn consume_sse_block(
         }
     }
     Ok(finished)
+}
+
+/// 提取「命中提示缓存」的 token 数。
+/// - OpenAI / vLLM：`usage.prompt_tokens_details.cached_tokens`
+/// - llama-server：非流式响应的 `timings.cache_n`（从 KV 缓存复用的 token 数）
+/// 两者都没有时返回 None，界面展示「运行时未提供」，绝不估算成命中率。
+fn cached_tokens_of(value: &Value) -> Option<i64> {
+    value
+        .pointer("/usage/prompt_tokens_details/cached_tokens")
+        .and_then(|v| v.as_i64())
+        .or_else(|| value.pointer("/timings/cache_n").and_then(|v| v.as_i64()))
+        .filter(|n| *n >= 0)
 }
 
 fn merge_tool_calls(acc: &mut Vec<Value>, incoming: &[Value]) {
@@ -876,24 +766,8 @@ mod tests {
     }
 
     #[test]
-    fn splits_inline_think_tags_from_content() {
-        let (content, thinking) = split_inline_think("<think> 需要友好回答 </think>\n你好！");
-        assert_eq!(content, "\n你好！");
-        assert_eq!(thinking.as_deref(), Some(" 需要友好回答 "));
-
-        let (content, thinking) = split_inline_think("＜think＞推理＜/think＞答案");
-        assert_eq!(content, "答案");
-        assert_eq!(thinking.as_deref(), Some("推理"));
-
-        // 没有标签时正文必须逐字节保持原样。
-        let (content, thinking) = split_inline_think("普通回答");
-        assert_eq!(content, "普通回答");
-        assert!(thinking.is_none());
-    }
-
-    #[test]
     fn streamed_think_tag_split_across_deltas_is_recognized() {
-        let mut parser = ThinkTagParser::default();
+        let mut parser = Reasoner::default();
         let mut thinking = String::new();
         let mut content = String::new();
         for chunk in ["<thi", "nk>思考", "</thi", "nk>正文"] {
@@ -918,7 +792,7 @@ mod tests {
         let mut done = ChatDone::default();
         let mut calls = Vec::new();
         let mut corruption = CorruptionTracker::new();
-        let mut think_parser = ThinkTagParser::default();
+        let mut think_parser = Reasoner::default();
         let mut finish = false;
         let mut sink = |_delta: Delta| Ok(());
         let finished = consume_sse_block(
@@ -938,7 +812,7 @@ mod tests {
         let mut done = ChatDone::default();
         let mut calls = Vec::new();
         let mut corruption = CorruptionTracker::new();
-        let mut think_parser = ThinkTagParser::default();
+        let mut think_parser = Reasoner::default();
         let mut finish = false;
         let mut sink = |_delta: Delta| Ok(());
         let finished = consume_sse_block(

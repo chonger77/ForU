@@ -1,8 +1,7 @@
-import { useMemo, useState } from 'react'
+import { useMemo, useState, useEffect } from 'react'
 import { open } from '@tauri-apps/plugin-dialog'
 import { errorMessage, ipc, startWindowDrag } from '../../lib/ipc'
 import { modelSupports } from '../../lib/capabilities'
-import { displayTps, formatDuration, formatTps, perTokenMs } from '../../lib/throughput'
 import { formatBytes, shortModelName } from '../../lib/utils'
 import {
   THINKING_LABELS,
@@ -10,16 +9,17 @@ import {
   THINKING_SOURCE_LABELS,
   resolveThinking,
 } from '../../lib/thinking'
-import type { AppSettings, SessionConfig } from '../../lib/types'
+import type { AgentPermission, AppSettings, PlanStep, SessionConfig, WorkspaceSummary } from '../../lib/types'
 import { useChatStore } from '../../stores/chat'
 import { useModelsStore } from '../../stores/models'
 import { useSettingsStore } from '../../stores/settings'
-import { useUiStore } from '../../stores/ui'
+import { useUiStore, CODE_THEMES } from '../../stores/ui'
 import {
   ActivityIcon,
   BrainIcon,
   EyeIcon,
   FileTextIcon,
+  FolderIcon,
   PanelRightIcon,
   RefreshIcon,
   StopIcon,
@@ -28,8 +28,12 @@ import {
   ZapIcon,
 } from '../ui/icons'
 import { Button, IconButton, StatusDot } from '../ui/primitives'
+import { Switch } from '../ui/Switch'
 import { Tooltip } from '../ui/Tooltip'
 import { RoleSelector } from '../chat/RoleSelector'
+import { CheckpointTimeline } from '../chat/CheckpointTimeline'
+import { ProjectMemoryPanel } from '../chat/ProjectMemoryPanel'
+import { WorktreePanel } from '../chat/WorktreePanel'
 import { ROLE_PRESETS } from '../../lib/roles'
 
 const STATE_DOT: Record<string, 'ready' | 'loading' | 'error' | 'idle'> = {
@@ -39,189 +43,6 @@ const STATE_DOT: Record<string, 'ready' | 'loading' | 'error' | 'idle'> = {
   idle: 'idle',
 }
 
-/**
- * 性能统计区：单独抽成子组件，自行订阅速率快照。
- *
- * 为什么要拆：速率快照在流式生成期间每次提交都会变，若由 RightPanel 订阅，
- * 整个右栏（600 行 JSX）会跟着每个 token 一起重渲染。拆出去之后，
- * 只有这一小块跟着刷新，其余右栏内容与流式输出彻底解耦。
- */
-function PerformanceStats({ messageCount, attachmentChunks }: { messageCount: number; attachmentChunks: number }) {
-  const throughput = useChatStore((s) => s.throughput)
-  const streaming = useChatStore((s) => s.streaming)
-  const ttftMs = useChatStore((s) => s.ttftMs)
-  const promptTokens = useChatStore((s) => s.promptTokens)
-  const completionTokens = useChatStore((s) => s.completionTokens)
-  const sessionConfig = useChatStore((s) => s.sessionConfig)
-  const summary = useChatStore((s) => s.summary)
-  const compressing = useChatStore((s) => s.compressing)
-  const compressContext = useChatStore((s) => s.compressContext)
-  const hasMessages = useChatStore((s) => s.messages.length > 0)
-  const globalNumCtx = useSettingsStore((s) => s.settings.numCtx)
-  // 引擎实际采用的窗口（MLX 由模型决定），作为未显式设置 num_ctx 时的分母。
-  const activeCtx = useModelsStore((s) => s.engine.activeCtx)
-  // MLX 等运行时只能设「软上限」：占用条应以这个有效上限为分母。
-  const ctxLimit = useModelsStore((s) => s.engine.ctxLimit)
-  // 加速状态（后端 / 投机解码）只需要这一份快照，避免订阅整个 store。
-  const engine = useModelsStore((s) => s.engine)
-  // 0 表示交给引擎自动决定；此时没有可靠的窗口值，不展示估算进度条。
-  // 会话/全局未显式设置 num_ctx 时，用引擎实际窗口作分母，
-  // 否则占用条永远不显示，用户也无从判断还剩多少上下文。
-  const numCtx = ctxLimit || sessionConfig?.numCtx || globalNumCtx || activeCtx || 0
-  const ctxRatio = numCtx > 0 && promptTokens !== null ? promptTokens / numCtx : 0
-
-  const decodeMs = throughput.elapsedMs
-  const totalMs = ttftMs === null ? decodeMs : ttftMs + decodeMs
-  const perToken = perTokenMs(throughput)
-
-  return (
-    <section className="panel-section panel-section--performance">
-      <div className="panel-title">
-        <span>性能 · 本次生成</span>
-        {streaming ? <span className="live-badge"><span className="live-badge__dot" />实时</span> : null}
-      </div>
-      <div className="perf-hero">
-        <div className="perf-hero__value">
-          {decodeMs > 0 ? formatTps(displayTps(throughput, streaming)) : '—'}
-        </div>
-        <div className="perf-hero__unit">tok/s</div>
-        <div className="perf-hero__sub">
-          {throughput.exact
-            ? '引擎精确平均 · 不含首字延迟'
-            : streaming
-              ? `实时估算 · 窗口 ${formatTps(throughput.instantaneous)}`
-              : decodeMs > 0
-                ? '本次平均（估算）'
-                : '等待生成'}
-        </div>
-      </div>
-      <div className="stat-grid">
-        <div className="stat" title="输出 tokens ÷ 解码耗时（首字→末字），不含首字延迟">
-          <div className="stat__label">平均速率</div>
-          <div className="stat__value">
-            {throughput.average > 0 ? `${formatTps(throughput.average)}` : '—'}
-            <span className="stat__unit">tok/s</span>
-          </div>
-        </div>
-        <div className="stat" title="滑动窗口估算峰值；结束后按精确/估算 token 比例校正">
-          <div className="stat__label">峰值速率</div>
-          <div className="stat__value">
-            {throughput.peak > 0 ? `${formatTps(throughput.peak)}` : '—'}
-            <span className="stat__unit">tok/s</span>
-          </div>
-        </div>
-        <div className="stat" title="从发送到第一个可见 token：含 prompt eval 与服务端排队">
-          <div className="stat__label">首字延迟</div>
-          <div className="stat__value">{ttftMs === null ? '—' : `${ttftMs} ms`}</div>
-        </div>
-        <div className="stat" title="首字到达 → 末字到达；不含首字延迟与 usage 帧处理时间">
-          <div className="stat__label">解码耗时</div>
-          <div className="stat__value">{formatDuration(decodeMs)}</div>
-        </div>
-        <div className="stat" title="解码耗时 ÷ 输出 tokens = 1000 ÷ 平均速率，恒不使用瞬时速率">
-          <div className="stat__label">每 Token 耗时</div>
-          <div className="stat__value">{perToken > 0 ? `${perToken.toFixed(1)} ms` : '—'}</div>
-        </div>
-        <div className="stat">
-          <div className="stat__label">输出 Tokens</div>
-          <div className="stat__value">
-            {completionTokens !== null
-              ? completionTokens
-              : throughput.totalTokens > 0
-                ? `~${Math.round(throughput.totalTokens)}`
-                : '—'}
-          </div>
-        </div>
-        <div className="stat">
-          <div className="stat__label">输入 / 输出</div>
-          <div className="stat__value stat__value--sm">
-            {promptTokens === null && completionTokens === null
-              ? '—'
-              : `${promptTokens ?? '—'} / ${completionTokens ?? '—'}`}
-          </div>
-        </div>
-        <div className="stat" title="首字延迟 + 解码耗时">
-          <div className="stat__label">总耗时</div>
-          <div className="stat__value">{totalMs > 0 ? formatDuration(totalMs) : '—'}</div>
-        </div>
-        <div className="stat" title="本次收到的流式增量次数（近似模型输出块数）">
-          <div className="stat__label">消息 / 流式块</div>
-          <div className="stat__value stat__value--sm">{messageCount} / {throughput.chunkCount}</div>
-        </div>
-        <div className="stat" title="当前会话附件切分出的检索片段数">
-          <div className="stat__label">附件段</div>
-          <div className="stat__value stat__value--sm">{attachmentChunks}</div>
-        </div>
-      </div>
-      {engine.backend ? (
-        <div className="perf-accel" title="当前推理引擎已启用的加速项">
-          <span className="perf-accel__label">加速</span>
-          <span className="perf-accel__items">
-            {engine.backend.startsWith('llama') ? (
-              <>
-                <span className="perf-chip">Metal</span>
-                <span className="perf-chip">Flash Attn</span>
-                <span className="perf-chip">KV q8</span>
-              </>
-            ) : null}
-            {engine.backend.startsWith('mlx') ? <span className="perf-chip">Metal · MLX</span> : null}
-            {engine.turbo ? <span className="perf-chip perf-chip--on">极速模式</span> : null}
-            {engine.draft ? (
-              <span className="perf-chip perf-chip--on">投机解码</span>
-            ) : engine.backend.startsWith('llama') || engine.backend.startsWith('mlx') ? (
-              <span className="perf-chip perf-chip--off">未启用投机解码</span>
-            ) : (
-              <span className="perf-chip">由外部服务管理</span>
-            )}
-          </span>
-        </div>
-      ) : null}
-      {numCtx > 0 ? (
-        <div
-          className="ctx-meter"
-          title="本轮实际送入模型的 tokens 占上下文窗口的比例；历史消息、图片、工具结果与系统提示都计入"
-        >
-          <div className="ctx-meter__head">
-            <span>上下文占用</span>
-            <span>
-              {promptTokens === null
-                ? `窗口 ${numCtx.toLocaleString()}`
-                : `${promptTokens.toLocaleString()} / ${numCtx.toLocaleString()} · ${Math.round(ctxRatio * 100)}%`}
-            </span>
-          </div>
-          <div className="ctx-meter__track">
-            <div
-              className={`ctx-meter__fill${ctxRatio > 0.85 ? ' ctx-meter__fill--warn' : ''}`}
-              style={{ width: `${Math.min(100, Math.max(0, ctxRatio * 100))}%` }}
-            />
-          </div>
-          {ctxRatio > 0.85 ? (
-            <div className="ctx-meter__warn">接近上下文上限，可压缩上下文或减少历史图片</div>
-          ) : null}
-        </div>
-      ) : null}
-      <div className="ctx-actions">
-        <button
-          type="button"
-          className="btn btn--ghost btn--sm"
-          disabled={compressing || streaming || !hasMessages}
-          title="把较早的对话交给当前模型生成摘要，后续只发送摘要；数据库里的完整记录不会删除"
-          onClick={() => void compressContext()}
-        >
-          {compressing ? '压缩中…' : summary ? '重新压缩上下文' : '压缩上下文'}
-        </button>
-        <span className="ctx-actions__note">
-          {summary
-            ? `已压缩 ${summary.compressedCount} 条早期消息`
-            : '上下文过长时可手动压缩；接近窗口上限时会自动兜底'}
-        </span>
-      </div>
-      <div className="perf-footnote">
-        口径：tok/s = 输出 tokens ÷ 解码耗时（首字→末字，不含首字延迟）。生成中由文本估算，结束后由引擎 usage 精确校正；峰值按同一比例校正。
-      </div>
-    </section>
-  )
-}
 
 export function RightPanel() {
   const engine = useModelsStore((s) => s.engine)
@@ -233,17 +54,16 @@ export function RightPanel() {
   const services = useModelsStore((s) => s.services)
 
   const attachments = useChatStore((s) => s.attachments)
-  // 只订阅消息条数：整段 messages 数组在流式输出期间每个 token 都会换引用，
-  // 订阅它会让整个右栏跟着每个 token 重渲染。
-  const messageCount = useChatStore((s) => s.messages.length)
   const currentId = useChatStore((s) => s.currentId)
   const sessionConfig = useChatStore((s) => s.sessionConfig)
   const configSaving = useChatStore((s) => s.configSaving)
   const configError = useChatStore((s) => s.configError)
+  const toolCount = useChatStore((s) => s.toolCalls.length)
   const updateSessionConfig = useChatStore((s) => s.updateSessionConfig)
   const setThinkingOverride = useChatStore((s) => s.setThinkingOverride)
   const addAttachment = useChatStore((s) => s.addAttachment)
   const removeAttachment = useChatStore((s) => s.removeAttachment)
+  const setWorkspacePath = useChatStore((s) => s.setWorkspacePath)
   const globalSettings = useSettingsStore((s) => s.settings)
 
   const stopEngine = useModelsStore((s) => s.stopEngine)
@@ -253,11 +73,112 @@ export function RightPanel() {
   const toggleRight = useUiStore((s) => s.toggleRight)
   const rightOpen = useUiStore((s) => s.rightOpen)
   const toast = useUiStore((s) => s.toast)
+  const codeTheme = useUiStore((s) => s.codeTheme)
+  const setCodeTheme = useUiStore((s) => s.setCodeTheme)
   const [probing, setProbing] = useState(false)
   const [ragPreviewOpen, setRagPreviewOpen] = useState(false)
   const [ragQuery, setRagQuery] = useState('')
   const [ragHits, setRagHits] = useState<Array<{ text: string; score: number }>>([])
   const [ragBusy, setRagBusy] = useState(false)
+  const [workspaceScan, setWorkspaceScan] = useState<{ path: string; summary: WorkspaceSummary } | null>(null)
+  const [workspaceBusy, setWorkspaceBusy] = useState(false)
+  const [rulesBusy, setRulesBusy] = useState(false)
+  const [planSteps, setPlanSteps] = useState<PlanStep[]>([])
+  const [planOpen, setPlanOpen] = useState(false)
+  const workspacePath = sessionConfig?.workspacePath ?? ''
+  const agentMode = sessionConfig?.agentMode ?? false
+  const agentPermission = sessionConfig?.agentPermission ?? 'edit'
+  const agentAutoApprove = sessionConfig?.agentAutoApprove ?? false
+  // 路径变化时旧扫描结果立即失效；只渲染与当前路径匹配的摘要。
+  const workspace = workspaceScan?.path === workspacePath ? workspaceScan.summary : null
+
+  useEffect(() => {
+    if (!workspacePath) {
+      useChatStore.getState().setWorkspaceSummary(null)
+      return
+    }
+    let alive = true
+    void ipc.workspaceScan(workspacePath)
+      .then((summary) => {
+        if (alive) {
+          setWorkspaceScan({ path: workspacePath, summary })
+          // 同步给上下文 HUD：Agent 模式下工作区清单会注入 system，是窗口开销的大头。
+          useChatStore.getState().setWorkspaceSummary(summary)
+        }
+      })
+      .catch(() => { if (alive) setWorkspaceScan(null) })
+    return () => { alive = false }
+  }, [workspacePath])
+
+  // 计划由后端持久化到会话 kv：切会话、重启应用都能恢复；工具轮次变化时重新读取。
+  useEffect(() => {
+    let alive = true
+    if (!currentId) {
+      void Promise.resolve([] as PlanStep[]).then((steps) => { if (alive) setPlanSteps(steps) })
+      return () => { alive = false }
+    }
+    void ipc.chatPlanGet(currentId)
+      .then((steps) => { if (alive) setPlanSteps(steps ?? []) })
+      .catch(() => { if (alive) setPlanSteps([]) })
+    return () => { alive = false }
+  }, [currentId, toolCount])
+
+  const pickWorkspace = async (): Promise<string | null> => {
+    setWorkspaceBusy(true)
+    try {
+      const selected = await open({ multiple: false, directory: true })
+      if (typeof selected !== 'string') return null
+      await setWorkspacePath(selected)
+      return selected
+    } catch (error) {
+      toast('error', `选择工作区失败：${errorMessage(error)}`)
+      return null
+    } finally {
+      setWorkspaceBusy(false)
+    }
+  }
+
+  /**
+   * 自动批准：语义上依附于智能体。未选工作区时直接点开也走引导流程；
+   * 智能体未开启时顺手一并开启，避免出现「自动批准开着但智能体关着」的无效组合。
+   * （智能体的开启/关闭入口在输入框工具栏的「对话 / Agent 编码」切换。）
+   */
+  const toggleAutoApprove = async (checked: boolean) => {
+    if (!checked) {
+      await updateSessionConfig({ agentAutoApprove: false })
+      return
+    }
+    if (!workspacePath) {
+      const selected = await pickWorkspace()
+      if (!selected) return
+      // 工作区设置失败（目录不可读等）时不会写入 config，这里兜底确认。
+      if (!useChatStore.getState().sessionConfig?.workspacePath) return
+      await updateSessionConfig({ agentAutoApprove: true })
+      return
+    }
+    await updateSessionConfig({
+      agentAutoApprove: true,
+      ...(!agentMode ? { agentMode: true } : {}),
+    })
+  }
+
+  /** 生成 AGENTS.md：按工作区技术栈写一份最小规则模板，之后智能体会自动读取。 */
+  const createRules = async () => {
+    if (!currentId || !workspacePath) return
+    setRulesBusy(true)
+    try {
+      const result = await ipc.workspaceCreateRules(currentId)
+      toast(result.created ? 'success' : 'info', result.message)
+      if (result.created) {
+        const summary = await ipc.workspaceScan(workspacePath)
+        setWorkspaceScan({ path: workspacePath, summary })
+      }
+    } catch (error) {
+      toast('error', `生成规则文件失败：${errorMessage(error)}`)
+    } finally {
+      setRulesBusy(false)
+    }
+  }
 
   // 模型清单用 useMemo 缓存：模型列表变化很慢，没必要每次渲染都重建 Map。
   const allModels = useMemo(() => {
@@ -303,6 +224,11 @@ export function RightPanel() {
   const temp = useGlobal ? globalSettings.temperature : (sessionConfig?.temperature ?? globalSettings.temperature)
   const topP = useGlobal ? globalSettings.topP : (sessionConfig?.topP ?? globalSettings.topP)
   const maxTokens = useGlobal ? globalSettings.maxTokens : (sessionConfig?.maxTokens ?? globalSettings.maxTokens)
+  const topK = useGlobal ? globalSettings.topK : (sessionConfig?.topK ?? globalSettings.topK)
+  const repeatPenalty = useGlobal
+    ? (globalSettings.repeatPenalty ?? 1.1)
+    : (sessionConfig?.repeatPenalty ?? globalSettings.repeatPenalty ?? 1.1)
+  const numCtx = useGlobal ? globalSettings.numCtx : (sessionConfig?.numCtx ?? globalSettings.numCtx)
   const systemPrompt = useGlobal ? globalSettings.systemPrompt : (sessionConfig?.systemPrompt ?? '')
   // 反向匹配：若当前系统提示词恰好等于某个内置角色预设，则高亮该角色；
   // 否则视为「自定义」，角色选择器显示「选择角色」。
@@ -330,6 +256,17 @@ export function RightPanel() {
   const followGlobal = () => {
     setThinkingOverride(null)
     void updateSessionConfig({ useGlobal: true })
+  }
+
+  /** 上下文窗口属于加载参数：改完必须重新加载模型才生效，这里给一个显式重启入口。 */
+  const restartModel = () => {
+    const store = useModelsStore.getState()
+    const model = store.local.find((item) => item.id === store.activeId)
+    if (!model) {
+      toast('info', '当前没有可重启的本地模型')
+      return
+    }
+    void store.switchTo(model, true, numCtx > 0 ? numCtx : null)
   }
 
   const applyToGlobal = () => {
@@ -671,50 +608,101 @@ export function RightPanel() {
         </div>
 
         {parametersEnabled ? (
-          <div className="session-fields">
-            <label className="panel-field">
-              <span className="panel-field__label">温度 <em>{temp.toFixed(2)}</em></span>
-              <input
-                type="range" min={0} max={2} step={0.05}
-                value={temp}
-                onChange={(e) => void updateSessionConfig({ temperature: Number(e.target.value) })}
-              />
-            </label>
-            <label className="panel-field">
-              <span className="panel-field__label">Top P <em>{topP.toFixed(2)}</em></span>
-              <input
-                type="range" min={0} max={1} step={0.01}
-                value={topP}
-                onChange={(e) => void updateSessionConfig({ topP: Number(e.target.value) })}
-              />
-            </label>
-            <label className="panel-field">
-              <span className="panel-field__label">最大输出 tokens</span>
-              <input
-                className="input input--sm" type="number" min={64} max={32768}
-                value={maxTokens}
-                onChange={(e) => void updateSessionConfig({ maxTokens: Number(e.target.value) })}
-              />
-            </label>
-          </div>
+          <>
+            <div className="session-fields session-fields--stack">
+              <label className="panel-field">
+                <span className="panel-field__label">温度 <em>{temp.toFixed(2)}</em></span>
+                <input
+                  type="range" min={0} max={2} step={0.05}
+                  value={temp}
+                  onChange={(e) => void updateSessionConfig({ temperature: Number(e.target.value) })}
+                />
+                <span className="param-hint">越高越发散；问答 0.7，代码 0.2–0.4。</span>
+              </label>
+              <label className="panel-field">
+                <span className="panel-field__label">Top P <em>{topP.toFixed(2)}</em></span>
+                <input
+                  type="range" min={0} max={1} step={0.01}
+                  value={topP}
+                  onChange={(e) => void updateSessionConfig({ topP: Number(e.target.value) })}
+                />
+                <span className="param-hint">候选词累计概率上限；推荐 0.95。</span>
+              </label>
+              <label className="panel-field">
+                <span className="panel-field__label">Top K <em>{topK}</em></span>
+                <input
+                  type="range" min={0} max={100} step={1}
+                  value={topK}
+                  onChange={(e) => void updateSessionConfig({ topK: Number(e.target.value) })}
+                />
+                <span className="param-hint">每步保留前 K 个候选；推荐 40，0 = 关闭。</span>
+              </label>
+              <label className="panel-field">
+                <span className="panel-field__label">重复惩罚 <em>{repeatPenalty.toFixed(2)}</em></span>
+                <input
+                  type="range" min={0.5} max={2} step={0.05}
+                  value={repeatPenalty}
+                  onChange={(e) => void updateSessionConfig({ repeatPenalty: Number(e.target.value) })}
+                />
+                <span className="param-hint">抑制复读；推荐 1.10，过高会语句变形。</span>
+              </label>
+              <label className="panel-field panel-field--wide">
+                <span className="panel-field__label">最大输出 tokens</span>
+                <span className="number-field">
+                  <input
+                    className="input input--sm" type="number" min={64} max={32768}
+                    value={maxTokens}
+                    onChange={(e) => void updateSessionConfig({ maxTokens: Number(e.target.value) })}
+                  />
+                  <span className="number-field__unit">tokens</span>
+                </span>
+                <span className="param-hint">单轮回复上限；推荐 2048，长文可设 4096。</span>
+              </label>
+            </div>
+
+            {/* 加载参数与采样参数分开：窗口长度只有重新加载模型才会变。 */}
+            <div className="param-restart">
+              <div className="param-restart__head">
+                <span className="panel-field__label">上下文窗口 <em>{numCtx > 0 ? `${Math.round(numCtx / 1024)}K` : '模型默认'}</em></span>
+                <button type="button" className="btn btn--outline btn--sm" onClick={restartModel}>
+                  重启当前模型
+                </button>
+              </div>
+              <span className="number-field">
+                <input
+                  className="input input--sm" type="number" min={512} max={1048576} step={1024}
+                  value={numCtx}
+                  onChange={(e) => void updateSessionConfig({ numCtx: Number(e.target.value) })}
+                  aria-label="上下文窗口 tokens"
+                />
+                <span className="number-field__unit">tokens</span>
+              </span>
+              <span className="param-hint">0 = 跟随模型默认；8B 模型推荐 8K–16K。改完点右上角按钮重新加载才生效。</span>
+            </div>
+          </>
         ) : null}
 
         {/* 系统提示词不是采样参数：本会话独立时就该可设，不应被「自定义参数」模式绑架。
             用 div 而非 label —— label 会把点击转发给内部第一个可标签化控件，
             导致点遮罩关闭角色菜单时被重新激活（交互回归测试确认的 bug）。 */}
         {!useGlobal ? (
-          <div className="panel-field">
-            <span className="panel-field__label">系统提示词（本会话）</span>
-            <RoleSelector
-              currentRoleId={currentRoleId}
-              emptyLabel={systemPrompt.trim() ? '自定义提示词' : '选择角色'}
-              onSelect={(prompt) => void updateSessionConfig({ systemPrompt: prompt })}
-            />
+          <div className="prompt-field">
+            <div className="prompt-field__head">
+              <span className="prompt-field__title">系统提示词</span>
+              <RoleSelector
+                inline
+                currentRoleId={currentRoleId}
+                emptyLabel={systemPrompt.trim() ? '自定义' : '选择角色'}
+                onSelect={(prompt) => void updateSessionConfig({ systemPrompt: prompt })}
+              />
+            </div>
+            <span className="param-hint">只作用于本会话；留空则跟随全局系统提示词。</span>
             <textarea
-              className="input input--sm" rows={6}
+              className="input prompt-textarea"
+              rows={6}
               aria-label="本会话系统提示词"
               value={systemPrompt}
-              placeholder="留空则使用全局系统提示词"
+              placeholder="例如：你是一名严谨的中文技术编辑，回答先给结论再给理由。"
               onChange={(e) => void updateSessionConfig({ systemPrompt: e.target.value })}
             />
           </div>
@@ -748,10 +736,144 @@ export function RightPanel() {
         </div>
       </section>
 
-      <PerformanceStats
-        messageCount={messageCount}
-        attachmentChunks={attachments.reduce((sum, item) => sum + item.chunkCount, 0)}
-      />
+      <section className="panel-section panel-section--agent">
+        <div className="panel-title">
+          <span>智能体与工作区</span>
+          {workspace ? <span className="panel-title__hint">{workspace.fileCount} 个文件</span> : null}
+        </div>
+        <div className="panel-field">
+          <span className="panel-field__label">工作区文件夹</span>
+          {workspacePath ? (
+            <div className="session-model-readonly__row">
+              <span className="session-model-readonly__name truncate" title={workspacePath}>
+                {workspace?.name ?? workspacePath.split(/[\\/]/).filter(Boolean).pop() ?? workspacePath}
+              </span>
+              <button type="button" className="panel-link" disabled={workspaceBusy} onClick={() => void pickWorkspace()}>
+                更换
+              </button>
+              <button type="button" className="panel-link" onClick={() => void setWorkspacePath(null)}>
+                移除
+              </button>
+            </div>
+          ) : (
+            <Button size="sm" variant="outline" loading={workspaceBusy} onClick={() => void pickWorkspace()}>
+              <FolderIcon size={13} />
+              选择文件夹
+            </Button>
+          )}
+          <div className="field-hint">
+            {workspacePath
+              ? `${workspace ? `${workspace.fileCount} 个可读文件 · ${formatBytes(workspace.totalBytes)}${workspace.truncated ? '（已截断）' : ''}` : '正在扫描工作区…'}。模型会直接读取真实文件，不需要你粘贴代码。`
+              : '选择一个项目文件夹，模型即可自行浏览、搜索、修改代码，不需要你把代码贴进对话框。'}
+          </div>
+          {workspace && workspace.ruleFiles.length > 0 ? (
+            <div className="field-hint" title={workspace.ruleFiles.join('\n')}>
+              已注入项目规则：{workspace.ruleFiles.join('、')}
+            </div>
+          ) : null}
+          {workspacePath && !(workspace?.ruleFiles ?? []).some((file) => file === 'AGENTS.md') ? (
+            <Button size="sm" variant="outline" loading={rulesBusy} onClick={() => void createRules()}>
+              <FileTextIcon size={13} />
+              生成 AGENTS.md
+            </Button>
+          ) : null}
+        </div>
+
+        {/* 「启用智能体」开关已上移到输入框工具栏（对话/Agent 编码一键切换），
+            这里不再放第二份开关，只保留权限与自动批准两个细节控制。 */}
+
+        <div className="panel-field">
+          <span className="panel-field__label">
+            工作区权限
+            <em>{agentPermission === 'read' ? '只读' : agentPermission === 'edit' ? '可改写文件' : '可改写并执行命令'}</em>
+          </span>
+          <div className="thinking-seg" role="group" aria-label="工作区权限">
+            {([
+              ['read', '只读'],
+              ['edit', '可改写'],
+              ['full', '可执行'],
+            ] as Array<[AgentPermission, string]>).map(([value, label]) => (
+              <button
+                key={value}
+                type="button"
+                aria-pressed={agentPermission === value}
+                className={`thinking-seg__item${agentPermission === value ? ' thinking-seg__item--active' : ''}`}
+                onClick={() => void updateSessionConfig({ agentPermission: value })}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          <div className="field-hint">
+            只读=只能查看；可改写=能新建/修改文件（覆盖前自动备份到本机）；可执行=额外允许运行构建、测试等命令。
+          </div>
+        </div>
+
+        <div className="setting-row">
+          <div className="setting-row__main">
+            <div className="setting-row__label">自动批准工具操作</div>
+            <div className="setting-row__desc">
+              关闭时，写文件或执行命令前会弹出确认；开启后模型可直接执行（仍受工作区权限与危险命令拦截约束）。
+            </div>
+          </div>
+          <Switch
+            label="自动批准工具操作"
+            checked={agentAutoApprove}
+            onCheckedChange={(checked) => void toggleAutoApprove(checked)}
+          />
+        </div>
+
+        {agentMode && !modelSupports(engine.capabilities, 'tools') ? (
+          <div className="panel-empty">
+            当前模型未识别到工具调用能力：智能体只能读取文件清单与关键文件内容，无法真正改代码。建议切换到支持工具调用的模型。
+          </div>
+        ) : null}
+
+        <CheckpointTimeline
+          sessionId={currentId ?? ''}
+          hasWorkspace={Boolean(workspacePath)}
+          canWrite={agentPermission !== 'read'}
+        />
+
+        <ProjectMemoryPanel
+          sessionId={currentId ?? ''}
+          hasWorkspace={Boolean(workspacePath)}
+          canWrite={agentPermission !== 'read'}
+        />
+
+        <WorktreePanel
+          sessionId={currentId ?? ''}
+          hasWorkspace={Boolean(workspacePath)}
+          canWrite={agentPermission !== 'read'}
+          active={sessionConfig?.activeWorktree ?? ''}
+          onActiveChange={(name) => void updateSessionConfig({ activeWorktree: name })}
+        />
+
+        {planSteps.length > 0 ? (
+          <div className="panel-field">
+            <button
+              type="button"
+              className="panel-link"
+              onClick={() => setPlanOpen((value) => !value)}
+            >
+              当前计划 · {planSteps.filter((step) => step.status === 'completed').length}/{planSteps.length} 已完成
+              {planOpen ? '（收起）' : '（展开）'}
+            </button>
+            {planOpen ? (
+              <ol className="agent-plan">
+                {planSteps.map((step, index) => (
+                  <li className={`agent-plan__item agent-plan__item--${step.status}`} key={`${index}-${step.title}`}>
+                    <span className="agent-plan__mark">
+                      {step.status === 'completed' ? '✓' : step.status === 'in_progress' ? '▶' : '○'}
+                    </span>
+                    <span className="agent-plan__title">{step.title}</span>
+                  </li>
+                ))}
+              </ol>
+            ) : null}
+          </div>
+        ) : null}
+      </section>
 
       <section className="panel-section panel-section--attachments">
         <div className="panel-title">
@@ -819,6 +941,28 @@ export function RightPanel() {
         <div className="panel-title">隐私</div>
         <div className="panel-empty">
           推理在独立子进程内完成，界面进程不链接推理库；所有请求只发往本机 127.0.0.1。
+        </div>
+      </section>
+
+      {/* 代码配色与设置页「外观 → 代码块配色」是同一个设置项，改哪里都同步 */}
+      <section className="panel-section panel-section--code">
+        <div className="panel-title">代码配色</div>
+        <div className="code-dots" role="group" aria-label="代码块配色">
+          {CODE_THEMES.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              className={`code-dot${codeTheme === item.id ? ' code-dot--active' : ''}`}
+              data-code-theme={item.id}
+              title={`${item.label} · ${item.desc}`}
+              aria-label={item.label}
+              aria-pressed={codeTheme === item.id}
+              onClick={() => setCodeTheme(item.id)}
+            />
+          ))}
+        </div>
+        <div className="code-dots__hint">
+          当前：{CODE_THEMES.find((item) => item.id === codeTheme)?.label ?? '石墨'}
         </div>
       </section>
       </div>

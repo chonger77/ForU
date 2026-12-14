@@ -139,6 +139,8 @@ export function MenuItem({
   active,
   danger,
   sub,
+  stacked,
+  trailing,
   onClick,
 }: {
   icon?: ReactNode
@@ -149,6 +151,10 @@ export function MenuItem({
   danger?: boolean
   /** 有二级内容：右侧补一个箭头。 */
   sub?: boolean
+  /** hint 是长说明时叠成两行，避免被单行省略号截断。 */
+  stacked?: boolean
+  /** 右侧固定内容（如选中勾选），与左侧 icon 解耦，两者可同时出现。 */
+  trailing?: ReactNode
   onClick: () => void
 }) {
   return (
@@ -159,6 +165,7 @@ export function MenuItem({
         'popover__item',
         active && 'popover__item--active',
         danger && 'popover__item--danger',
+        stacked && 'popover__item--stacked',
       )}
       onClick={onClick}
     >
@@ -166,6 +173,7 @@ export function MenuItem({
       <span className="popover__item-label">{label}</span>
       {hint ? <span className="popover__item-hint">{hint}</span> : null}
       {sub ? <span className="popover__item-sub" aria-hidden>›</span> : null}
+      {trailing ? <span className="popover__item-trailing">{trailing}</span> : null}
     </button>
   )
 }

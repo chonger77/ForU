@@ -13,6 +13,12 @@ pub struct SessionRecord {
     pub created_at: i64,
     pub updated_at: i64,
     pub model_id: Option<String>,
+    /// 派生来源会话 id；NULL 表示这是根会话（非派生）。
+    #[serde(default)]
+    pub parent_session_id: Option<String>,
+    /// 派生分叉点的消息 id（原会话内）；NULL 表示无对应分叉点。
+    #[serde(default)]
+    pub fork_message_id: Option<String>,
 }
 
 /// 会话级模型配置：非空字段覆盖全局设置；use_global 表示整体跟随全局。
@@ -36,6 +42,21 @@ pub struct SessionConfig {
     pub reasoning_effort: String,
     /// 本会话偏好的模型 id（null = 跟随当前引擎模型）。
     pub model_id: Option<String>,
+    /// 本地工作区根目录（空串 = 未选择）。
+    #[serde(default)]
+    pub workspace_path: String,
+    /// 本会话当前使用的 git worktree 任务名（空串 = 使用原工作区）。
+    #[serde(default)]
+    pub active_worktree: String,
+    /// 是否允许模型使用工作区工具（Agent 模式）。
+    #[serde(default)]
+    pub agent_mode: bool,
+    /// 工作区权限：read=只读 / edit=可改写文件 / full=可改写并执行命令。
+    #[serde(default = "default_agent_permission")]
+    pub agent_permission: String,
+    /// 自动批准工具操作：开启后写文件/执行命令不再逐次确认。
+    #[serde(default)]
+    pub agent_auto_approve: bool,
 
     // ---- 可拓展采样参数：None / 空 = 跟随全局；Some = 会话级覆盖 ----
     #[serde(default)]
@@ -67,6 +88,11 @@ impl Default for SessionConfig {
             system_prompt: String::new(),
             reasoning_effort: String::new(),
             model_id: None,
+            workspace_path: String::new(),
+            active_worktree: String::new(),
+            agent_mode: false,
+            agent_permission: default_agent_permission(),
+            agent_auto_approve: false,
             top_k: None,
             presence_penalty: None,
             frequency_penalty: None,
@@ -108,6 +134,9 @@ pub struct MessageRecord {
     /// serde default 兼容旧记录（迁移前无此字段）。
     #[serde(default)]
     pub model: Option<String>,
+    /// 这一轮从提问到回答结束的总耗时（毫秒，含工具调用）；旧消息为 None。
+    #[serde(default)]
+    pub elapsed_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -284,6 +313,57 @@ pub struct AppSettings {
     /// 默认 20（原来硬编码 60）；仅在需要超长上下文时调高。
     #[serde(default = "default_context_messages")]
     pub context_messages: u32,
+    /// Agent 单轮最多工具调用轮次（含读写/搜索/命令）。
+    #[serde(default = "default_agent_max_rounds")]
+    pub agent_max_rounds: u32,
+    /// 单次读取文件的上限（KB）。
+    #[serde(default = "default_agent_max_read_kb")]
+    pub agent_max_read_kb: u32,
+    /// run_command 的单条命令超时（秒）。
+    #[serde(default = "default_agent_shell_timeout_secs")]
+    pub agent_shell_timeout_secs: u32,
+    /// 工作区清单最多收录的文件数（超出截断，可用工具继续浏览）。
+    #[serde(default = "default_agent_max_index_files")]
+    pub agent_max_index_files: u32,
+    /// 等待用户确认写文件/执行命令的超时时间（秒）；超时视为拒绝。
+    #[serde(default = "default_agent_approval_timeout_secs")]
+    pub agent_approval_timeout_secs: u32,
+    /// 追加忽略的目录名（逗号分隔），与内置忽略表合并。
+    #[serde(default)]
+    pub agent_excluded_dirs: String,
+    /// 「提交前检查」默认运行的测试命令，例如 `pnpm test`；留空则让用户手动填写。
+    #[serde(default)]
+    pub agent_test_command: String,
+    /// 写操作后自动运行项目诊断（cargo check / tsc），把新增错误注入下一轮。
+    /// 只有工作区权限允许执行命令时才生效。
+    #[serde(default = "default_agent_auto_diagnose")]
+    pub agent_auto_diagnose: bool,
+    /// 回合首次写操作前自动建立工作区检查点，可在时间线里整体回退。
+    #[serde(default = "default_agent_auto_checkpoint")]
+    pub agent_auto_checkpoint: bool,
+    /// 无原生 tool calling 的本地模型是否启用应用内置文本工具协议。
+    /// 默认开启：用 `<tool_call>` 文本块驱动与原生工具一致的审批/诊断/回灌闭环。
+    #[serde(default = "default_agent_builtin_tools")]
+    pub agent_builtin_tools: bool,
+    /// 自动诊断使用的命令；留空 = 按项目类型自动检测（Cargo.toml / tsconfig.json / go.mod）。
+    #[serde(default)]
+    pub agent_diagnose_command: String,
+    /// 子智能体使用的服务商 id（与 agent_subagent_model 同时非空才生效）。
+    /// 留空 = 子智能体跟随主对话模型，不额外构造适配器。
+    #[serde(default)]
+    pub agent_subagent_provider: String,
+    /// 子智能体的模型名（走上面服务商的 OpenAI 兼容协议 / Ollama 协议）。
+    #[serde(default)]
+    pub agent_subagent_model: String,
+    /// 同时进行的下载任务数（1-8）。
+    #[serde(default = "default_download_concurrency")]
+    pub download_concurrency: u32,
+    /// 下载限速（KB/s，0 = 不限速）；所有任务共享这一份带宽预算。
+    #[serde(default)]
+    pub download_rate_limit_kbps: u32,
+    /// 重启后自动续传上次未完成的下载。
+    #[serde(default = "default_download_auto_resume")]
+    pub download_auto_resume: bool,
     /// 对外 OpenAI 兼容 API 服务开关（仅监听 127.0.0.1）。
     #[serde(default)]
     pub api_enabled: bool,
@@ -366,6 +446,59 @@ fn default_api_port() -> u16 {
     crate::api_server::DEFAULT_API_PORT
 }
 
+/// 工作区默认权限：可改写文件但不执行命令（命令需要用户显式升到 full）。
+fn default_agent_permission() -> String {
+    "edit".to_string()
+}
+
+fn default_agent_max_rounds() -> u32 {
+    // 6 轮常常不够「读 → 搜 → 改 → 测试 → 修复 → 复测」的完整闭环，
+    // 默认给 10 轮；上限 24 由设置页与执行侧共同约束。
+    10
+}
+
+fn default_agent_auto_checkpoint() -> bool {
+    true
+}
+
+fn default_agent_max_read_kb() -> u32 {
+    256
+}
+
+fn default_agent_shell_timeout_secs() -> u32 {
+    60
+}
+
+fn default_agent_max_index_files() -> u32 {
+    400
+}
+
+fn default_agent_approval_timeout_secs() -> u32 {
+    300
+}
+
+/// 写操作后自动诊断默认开启：编码任务最常见的失败是「改完没验证」，
+/// 自动诊断能把「哪一行还错」直接喂给下一轮，比让模型自己想起来跑检查更可靠。
+fn default_agent_auto_diagnose() -> bool {
+    true
+}
+
+/// 内置文本工具协议默认开启：本地模型普遍没有原生 tools 字段，关掉它等于
+/// 让 Agent 模式在多数机器上只能看文件、不能改文件。
+fn default_agent_builtin_tools() -> bool {
+    true
+}
+
+/// 默认同时下载 3 个任务：单文件中大模型通常已能吃满带宽，
+/// 更少会让「批量下载」排队过久，更多反而互相抢带宽。
+fn default_download_concurrency() -> u32 {
+    3
+}
+
+fn default_download_auto_resume() -> bool {
+    true
+}
+
 /// 默认关闭行为：隐藏到 Dock。保持现有体验（点红叉不退出，Dock 图标保留）。
 fn default_close_action() -> String {
     "hide".to_string()
@@ -399,6 +532,22 @@ impl Default for AppSettings {
             search_provider: default_search_provider(),
             search_result_count: default_search_result_count(),
             context_messages: default_context_messages(),
+            agent_max_rounds: default_agent_max_rounds(),
+            agent_max_read_kb: default_agent_max_read_kb(),
+            agent_shell_timeout_secs: default_agent_shell_timeout_secs(),
+            agent_max_index_files: default_agent_max_index_files(),
+            agent_approval_timeout_secs: default_agent_approval_timeout_secs(),
+            agent_excluded_dirs: String::new(),
+            agent_test_command: String::new(),
+            agent_auto_diagnose: default_agent_auto_diagnose(),
+            agent_auto_checkpoint: default_agent_auto_checkpoint(),
+            agent_builtin_tools: default_agent_builtin_tools(),
+            agent_diagnose_command: String::new(),
+            agent_subagent_provider: String::new(),
+            agent_subagent_model: String::new(),
+            download_concurrency: default_download_concurrency(),
+            download_rate_limit_kbps: 0,
+            download_auto_resume: default_download_auto_resume(),
             api_enabled: false,
             api_port: default_api_port(),
             api_key: String::new(),

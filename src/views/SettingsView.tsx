@@ -5,7 +5,7 @@ import type { AppSettings, CliAgentInfo, CliInstallStatus, HwInfo, SearchProvide
 import { formatGb } from '../lib/utils'
 import { useModelsStore } from '../stores/models'
 import { DEFAULT_SYSTEM_PROMPT, useSettingsStore } from '../stores/settings'
-import { useUiStore } from '../stores/ui'
+import { useUiStore, CODE_THEMES } from '../stores/ui'
 import {
   ActivityIcon,
   CheckIcon,
@@ -20,14 +20,18 @@ import {
   SettingsIcon,
   SparklesIcon,
   SunIcon,
+  WrenchIcon,
+  ZapIcon,
 } from '../components/ui/icons'
 import { Badge, Button, Field } from '../components/ui/primitives'
 import { Switch } from '../components/ui/Switch'
 import { QuickPromptManager } from '../components/chat/QuickPromptManager'
 import { RoleSelector } from '../components/chat/RoleSelector'
+import { McpServersPanel } from '../components/settings/McpServersPanel'
+import { LspServersPanel } from '../components/settings/LspServersPanel'
 import { ROLE_PRESETS } from '../lib/roles'
 
-type Category = 'general' | 'appearance' | 'model' | 'service' | 'chat' | 'advanced'
+type Category = 'general' | 'appearance' | 'model' | 'service' | 'chat' | 'agent' | 'advanced'
 type Theme = 'system' | 'dark' | 'light'
 
 const CATEGORIES: Array<{ id: Category; label: string; desc: string; icon: typeof SettingsIcon }> = [
@@ -37,6 +41,7 @@ const CATEGORIES: Array<{ id: Category; label: string; desc: string; icon: typeo
   { id: 'model', label: '模型参数', desc: '行为与生成设置', icon: SparklesIcon },
   { id: 'service', label: '服务连接', desc: '服务与当前模型', icon: ServerIcon },
   { id: 'chat', label: '聊天', desc: '附件与提示词', icon: ActivityIcon },
+  { id: 'agent', label: '智能体', desc: '工作区与工具', icon: WrenchIcon },
   { id: 'advanced', label: '高级', desc: '硬件、API 与数据', icon: CpuIcon },
 ]
 
@@ -88,6 +93,10 @@ export function SettingsView() {
   const toast = useUiStore((s) => s.toast)
   const theme = useUiStore((s) => s.theme)
   const setTheme = useUiStore((s) => s.setTheme)
+  const fxLevel = useUiStore((s) => s.fxLevel)
+  const setFxLevel = useUiStore((s) => s.setFxLevel)
+  const codeTheme = useUiStore((s) => s.codeTheme)
+  const setCodeTheme = useUiStore((s) => s.setCodeTheme)
   const setView = useUiStore((s) => s.setView)
 
   const [category, setCategory] = useState<Category>('general')
@@ -208,17 +217,23 @@ export function SettingsView() {
   return (
     <div className="settings-view">
       <div className="settings-view__head">
-        <div className={`settings-save-state${dirty ? ' settings-save-state--dirty' : ''}`} role="status">
-          <span className="settings-save-state__dot" />
-          {loading ? '正在读取设置' : dirty ? '有未保存的修改' : '所有设置已保存'}
+        <div>
+          <div className="view__title">偏好设置</div>
+          <div className="view__desc">推理参数、界面外观与本地数据，改动即时保存在本机。</div>
         </div>
-        <div className="view__actions">
-          <Button variant="ghost" onClick={openOnboarding}>
-            <SparklesIcon size={14} />重新引导
-          </Button>
-          <Button variant="primary" loading={saving} disabled={loading || !dirty} onClick={() => void persist()}>
-            <CheckIcon size={14} />保存设置
-          </Button>
+        <div className="settings-view__head-actions">
+          <div className={`settings-save-state${dirty ? ' settings-save-state--dirty' : ''}`} role="status">
+            <span className="settings-save-state__dot" />
+            {loading ? '正在读取设置' : dirty ? '有未保存的修改' : '所有设置已保存'}
+          </div>
+          <div className="view__actions">
+            <Button variant="ghost" onClick={openOnboarding}>
+              <SparklesIcon size={14} />重新引导
+            </Button>
+            <Button variant="primary" loading={saving} disabled={loading || !dirty} onClick={() => void persist()}>
+              <CheckIcon size={14} />保存设置
+            </Button>
+          </div>
         </div>
       </div>
 
@@ -335,6 +350,7 @@ export function SettingsView() {
           ) : null}
 
           {category === 'appearance' ? (
+            <>
             <SettingsSection title="界面主题" desc="选择后立即生效，并自动保存在本机。">
               <div className="theme-choices" role="group" aria-label="界面主题">
                 {([
@@ -362,6 +378,61 @@ export function SettingsView() {
               </div>
               <div className="settings-inline-note"><MonitorIcon size={15} />跟随系统时，ForU 会随 macOS 的浅色与深色外观自动切换。</div>
             </SettingsSection>
+
+            <SettingsSection title="代码块配色" desc="只改代码块底色与语法着色，不影响整体界面；选择后立即生效并保存在本机。">
+              <div className="code-themes" role="group" aria-label="代码块配色">
+                {CODE_THEMES.map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    className={`code-theme${codeTheme === item.id ? ' code-theme--active' : ''}`}
+                    aria-pressed={codeTheme === item.id}
+                    data-code-theme={item.id}
+                    onClick={() => setCodeTheme(item.id)}
+                  >
+                    <span className="code-theme__preview">
+                      <span className="code-theme__line">
+                        <span className="ct-kw">const</span> <span className="ct-var">sum</span> <span className="ct-op">=</span> <span className="ct-num">42</span>
+                      </span>
+                      <span className="code-theme__line">
+                        <span className="ct-kw">return</span> <span className="ct-fn">sum</span> <span className="ct-comment">// 平均分</span>
+                      </span>
+                    </span>
+                    <span className="code-theme__meta">
+                      <strong>{item.label}</strong>
+                      {codeTheme === item.id ? <CheckIcon size={12} /> : null}
+                    </span>
+                    <span className="code-theme__desc">{item.desc}</span>
+                  </button>
+                ))}
+              </div>
+            </SettingsSection>
+
+            <SettingsSection title="界面特效" desc="柔和玻璃氛围的动效强度：只影响界面，不占用模型资源，也不影响生成性能。">
+              <div className="fx-choices" role="group" aria-label="界面特效强度">
+                {([
+                  { id: 'full' as const, label: '完整', desc: '氛围光斑缓慢漂移，玻璃质感完整呈现', icon: ZapIcon },
+                  { id: 'lite' as const, label: '精简', desc: '保留静态氛围光斑，关闭漂移动画', icon: SparklesIcon },
+                  { id: 'off' as const, label: '关闭', desc: '纯色背景，去掉全部氛围装饰', icon: MonitorIcon },
+                ]).map((item) => {
+                  const Icon = item.icon
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      className={`fx-choice${fxLevel === item.id ? ' fx-choice--active' : ''}`}
+                      aria-pressed={fxLevel === item.id}
+                      onClick={() => setFxLevel(item.id)}
+                    >
+                      <strong><Icon size={14} />{item.label}</strong>
+                      <small>{item.desc}</small>
+                    </button>
+                  )
+                })}
+              </div>
+              <div className="settings-inline-note"><ZapIcon size={15} />完整模式下仅在启动/切换视图时播放一次扫描动画；对话流式渲染不参与任何额外动画。</div>
+            </SettingsSection>
+            </>
           ) : null}
 
           {category === 'model' ? (
@@ -493,7 +564,7 @@ export function SettingsView() {
                     emptyLabel={settings.systemPrompt.trim() ? '自定义提示词' : '选择角色'}
                     onSelect={(prompt) => update({ systemPrompt: prompt })}
                   />
-                  <textarea className="textarea" aria-label="系统提示词" rows={6} value={settings.systemPrompt}
+                  <textarea className="textarea textarea--prompt" aria-label="系统提示词" rows={8} value={settings.systemPrompt}
                     placeholder="留空则不注入系统提示词"
                     onChange={(event) => update({ systemPrompt: event.target.value })} />
                   <div className="field-actions">
@@ -602,6 +673,206 @@ export function SettingsView() {
                   <div className="settings-service__empty"><SparklesIcon size={20} /><div><strong>暂无快捷提示词</strong><span>添加后可一键填入输入框。</span></div></div>
                 )}
                 <Button variant="outline" onClick={() => setQuickManagerOpen(true)}><SettingsIcon size={14} />管理快捷提示词</Button>
+              </SettingsSection>
+            </>
+          ) : null}
+
+          {category === 'agent' ? (
+            <>
+              <SettingsSection
+                title="智能体运行限制"
+                desc="工作区由每个会话在右栏「智能体与工作区」里单独授权；这里控制工具调用的全局上限。"
+              >
+                <div className="settings-fields-grid">
+                  <Field label="最多工具轮次" hint="2-24；越大越能连续读文件、改代码并验证，但耗时更长">
+                    <input
+                      className="input"
+                      aria-label="最多工具轮次"
+                      type="number"
+                      min={2}
+                      max={24}
+                      value={settings.agentMaxRounds}
+                      onChange={(event) =>
+                        update({ agentMaxRounds: Math.min(24, Math.max(2, Number(event.target.value) || 10)) })
+                      }
+                    />
+                  </Field>
+                  <Field label="单次读取上限" hint="KB；超出时模型会用 offset/limit 分段读取">
+                    <input
+                      className="input"
+                      aria-label="单次读取上限 KB"
+                      type="number"
+                      min={8}
+                      max={2048}
+                      value={settings.agentMaxReadKb}
+                      onChange={(event) =>
+                        update({ agentMaxReadKb: Math.min(2048, Math.max(8, Number(event.target.value) || 256)) })
+                      }
+                    />
+                  </Field>
+                  <Field label="命令超时" hint="秒；执行构建、测试时的硬上限">
+                    <input
+                      className="input"
+                      aria-label="命令超时秒数"
+                      type="number"
+                      min={5}
+                      max={600}
+                      value={settings.agentShellTimeoutSecs}
+                      onChange={(event) =>
+                        update({
+                          agentShellTimeoutSecs: Math.min(600, Math.max(5, Number(event.target.value) || 60)),
+                        })
+                      }
+                    />
+                  </Field>
+                  <Field label="清单文件上限" hint="工作区清单最多列出多少个文件，超出后用工具继续浏览">
+                    <input
+                      className="input"
+                      aria-label="清单文件上限"
+                      type="number"
+                      min={50}
+                      max={5000}
+                      value={settings.agentMaxIndexFiles}
+                      onChange={(event) =>
+                        update({
+                          agentMaxIndexFiles: Math.min(5000, Math.max(50, Number(event.target.value) || 400)),
+                        })
+                      }
+                    />
+                  </Field>
+                  <Field label="审批超时" hint="秒；等待你确认写文件/执行命令的时限，超时按拒绝处理">
+                    <input
+                      className="input"
+                      aria-label="审批超时秒数"
+                      type="number"
+                      min={30}
+                      max={900}
+                      value={settings.agentApprovalTimeoutSecs}
+                      onChange={(event) =>
+                        update({
+                          agentApprovalTimeoutSecs: Math.min(900, Math.max(30, Number(event.target.value) || 300)),
+                        })
+                      }
+                    />
+                  </Field>
+                </div>
+                <Field label="追加忽略目录" hint="逗号分隔；与内置的 node_modules / .git / target / dist 等合并">
+                  <input
+                    className="input"
+                    aria-label="追加忽略目录"
+                    placeholder="例如：fixtures, generated, .output"
+                    value={settings.agentExcludedDirs}
+                    onChange={(event) => update({ agentExcludedDirs: event.target.value })}
+                  />
+                </Field>
+                <Field
+                  label="默认测试命令"
+                  hint="「提交前检查」里预填的命令；失败后可让模型修复并自动复跑，例如 pnpm test / cargo test"
+                >
+                  <input
+                    className="input"
+                    aria-label="默认测试命令"
+                    placeholder="例如：pnpm test"
+                    spellCheck={false}
+                    value={settings.agentTestCommand}
+                    onChange={(event) => update({ agentTestCommand: event.target.value })}
+                  />
+                </Field>
+                <div className="setting-row">
+                  <div className="setting-row__main">
+                    <div className="setting-row__label">内置工具调用</div>
+                    <div className="setting-row__desc">
+                      模型不支持原生 tool calling 时，改用本地文本协议（&lt;tool_call&gt;）调用工具；读写、审批、诊断与回灌链路完全一样，无需任何外部端点。支持原生工具调用的模型不受影响。
+                    </div>
+                  </div>
+                  <Switch
+                    label="内置工具调用"
+                    checked={settings.agentBuiltinTools}
+                    onCheckedChange={(checked) => update({ agentBuiltinTools: checked })}
+                  />
+                </div>
+                <div className="setting-row">
+                  <div className="setting-row__main">
+                    <div className="setting-row__label">写操作前自动检查点</div>
+                    <div className="setting-row__desc">
+                      每个回合第一次改文件前，对整个工作区的文本文件做一次快照；可在右栏「检查点时间线」一键回退到任意回合之前，覆盖 shell / MCP 工具的写入。快照保存在本机，最多保留 12 个。
+                    </div>
+                  </div>
+                  <Switch
+                    label="写操作前自动检查点"
+                    checked={settings.agentAutoCheckpoint}
+                    onCheckedChange={(checked) => update({ agentAutoCheckpoint: checked })}
+                  />
+                </div>
+                <div className="setting-row">
+                  <div className="setting-row__main">
+                    <div className="setting-row__label">写操作后自动诊断</div>
+                    <div className="setting-row__desc">
+                      模型改完文件后自动运行项目检查（cargo check / tsc），把新增错误注入下一轮并展示在诊断面板；需要工作区权限允许执行命令。
+                    </div>
+                  </div>
+                  <Switch
+                    label="写操作后自动诊断"
+                    checked={settings.agentAutoDiagnose}
+                    onCheckedChange={(checked) => update({ agentAutoDiagnose: checked })}
+                  />
+                </div>
+                <Field
+                  label="自动诊断命令"
+                  hint="留空 = 按项目类型自动检测（Cargo.toml / tsconfig.json / go.mod）；也可填更严格的检查，例如 cargo clippy"
+                >
+                  <input
+                    className="input"
+                    aria-label="自动诊断命令"
+                    placeholder="留空自动检测，例如 cargo check"
+                    spellCheck={false}
+                    value={settings.agentDiagnoseCommand}
+                    onChange={(event) => update({ agentDiagnoseCommand: event.target.value })}
+                  />
+                </Field>
+                <Field
+                  label="子智能体服务商"
+                  hint="留空 = 子智能体跟随主对话模型；填写模型库里已配置的服务商 id（例如 ollama），就能让调查任务跑在另一个模型上"
+                >
+                  <input
+                    className="input"
+                    aria-label="子智能体服务商"
+                    placeholder="例如：ollama"
+                    spellCheck={false}
+                    value={settings.agentSubagentProvider}
+                    onChange={(event) => update({ agentSubagentProvider: event.target.value })}
+                  />
+                </Field>
+                <Field
+                  label="子智能体模型"
+                  hint="与服务商同时填写才生效；通过该服务商的 OpenAI 兼容协议或 Ollama 协议调用，主对话模型不受影响"
+                >
+                  <input
+                    className="input"
+                    aria-label="子智能体模型"
+                    placeholder="例如：qwen2.5:7b"
+                    spellCheck={false}
+                    value={settings.agentSubagentModel}
+                    onChange={(event) => update({ agentSubagentModel: event.target.value })}
+                  />
+                </Field>
+                <div className="settings-inline-note">
+                  <CheckIcon size={15} />
+                  智能体的读写都被限制在会话选择的工作区内；覆盖或修改文件前会自动备份到本机数据目录。
+                </div>
+              </SettingsSection>
+
+              <SettingsSection
+                title="MCP 工具"
+                desc="接入本机第三方工具服务；发现的工具会与内置工具一起出现在智能体调用清单里。"
+              >
+                <McpServersPanel />
+              </SettingsSection>
+              <SettingsSection
+                title="LSP 语言服务器"
+                desc="为编码智能体提供语义级定义跳转、引用查找与实时诊断；配置只在本机保存。"
+              >
+                <LspServersPanel />
               </SettingsSection>
             </>
           ) : null}
@@ -818,6 +1089,57 @@ export function SettingsView() {
                 </div>
                 <div className="settings-inline-note">通过 <code>hf download</code> 下载的 Hugging Face 缓存模型（HF_HOME / ~/.cache/huggingface/hub）会在重新扫描时自动加入模型库，无需复制到此目录。</div>
                 <div className="settings-data-row"><span><strong>会话数据库</strong><small>SQLite · WAL 模式</small></span><code>应用数据目录 / local.db</code></div>
+              </SettingsSection>
+
+              <SettingsSection
+                title="下载策略"
+                desc="并发数与限速对所有下载任务生效；未完成的任务会保留在磁盘上，重启后可继续。"
+              >
+                <Field label="同时下载数" hint="1-8；默认 3。调高会更快塞满带宽，但单个任务进度会更慢">
+                  <input
+                    className="input"
+                    aria-label="同时下载数"
+                    type="number"
+                    min={1}
+                    max={8}
+                    value={settings.downloadConcurrency}
+                    onChange={(event) =>
+                      update({
+                        downloadConcurrency: Math.min(8, Math.max(1, Number(event.target.value) || 3)),
+                      })
+                    }
+                  />
+                </Field>
+                <Field label="下载限速" hint="KB/s，0 表示不限速；所有任务共享这一份带宽预算">
+                  <input
+                    className="input"
+                    aria-label="下载限速 KB/s"
+                    type="number"
+                    min={0}
+                    max={1024 * 1024}
+                    step={128}
+                    value={settings.downloadRateLimitKbps}
+                    onChange={(event) =>
+                      update({
+                        downloadRateLimitKbps: Math.max(0, Math.min(1024 * 1024, Number(event.target.value) || 0)),
+                      })
+                    }
+                  />
+                </Field>
+                <div className="setting-row">
+                  <div className="setting-row__main">
+                    <div className="setting-row__label">重启后自动续传</div>
+                    <div className="setting-row__desc">启动时自动继续上次未完成的下载；关闭后需在下载中心手动点继续。</div>
+                  </div>
+                  <Switch
+                    label="重启后自动续传"
+                    checked={settings.downloadAutoResume}
+                    onCheckedChange={(checked) => update({ downloadAutoResume: checked })}
+                  />
+                </div>
+                <div className="settings-inline-note">
+                  未完成的分片（.part / .part.segN）留在磁盘上，续传按字节偏移继续；暂停中的任务不会占用下载并发名额。
+                </div>
               </SettingsSection>
             </>
           ) : null}
