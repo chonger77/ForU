@@ -413,6 +413,7 @@ pub fn run() {
             commands::catalog::embedding_check,
             commands::catalog::catalog_gguf_files,
             commands::catalog::catalog_resolve,
+            commands::catalog::catalog_local_hits,
             commands::catalog::service_status,
             commands::catalog::service_start,
             commands::catalog::service_stop,

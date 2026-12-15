@@ -9,6 +9,7 @@ pub mod downloader;
 pub mod fast_hash;
 pub mod file_guard;
 pub mod fsutil;
+pub mod gguf_meta;
 pub mod hash;
 pub mod lsp;
 pub mod mirrors;

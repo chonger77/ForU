@@ -3,7 +3,7 @@ import { startWindowDrag } from '../../lib/ipc'
 import { previewText } from '../../lib/utils'
 import { useChatStore } from '../../stores/chat'
 import { useUiStore } from '../../stores/ui'
-import { BranchIcon, ChatPlusIcon, CopyIcon, PanelLeftIcon, PanelRightIcon, SearchIcon } from '../ui/icons'
+import { BranchIcon, ChatPlusIcon, CheckIcon, CopyIcon, PanelLeftIcon, PanelRightIcon, PencilIcon, SearchIcon } from '../ui/icons'
 import { IconButton } from '../ui/primitives'
 import { ChatModelPicker } from './ChatModelPicker'
 import { ModelControlBar } from './ModelControlBar'
@@ -11,7 +11,7 @@ import { ModelControlBar } from './ModelControlBar'
 /**
  * 中间对话栏顶部：三段式布局。
  *
- *   - 左：收起态工具 + 会话标题（双击内联重命名）+ 派生 / 分组徽标行；
+ *   - 左：收起态工具 + 会话标题（右侧编辑按钮单击重命名）+ 派生 / 分组徽标行；
  *   - 中：留白即拖拽区（标题区 flex:1 天然承担）；
  *   - 右：模型胶囊 + 搜索/工具分段开关 + 会话查找 / 复制 / 检查器开关。
  *
@@ -40,7 +40,7 @@ export function ChatHeader() {
     : null
   const isFork = !!current?.parentSessionId
 
-  // 双击标题内联重命名：回车 / 失焦提交，Esc 取消。
+  // 标题右侧「编辑」按钮单击进入内联重命名（双击标题同样可用）；回车 / 失焦提交，Esc 取消。
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState('')
   const editRef = useRef<HTMLInputElement>(null)
@@ -93,25 +93,49 @@ export function ChatHeader() {
       ) : null}
       <div className="chat-header__title-group">
         {editing ? (
-          <input
-            ref={editRef}
-            className="chat-header__title-input"
-            value={draft}
-            aria-label="会话标题"
-            onChange={(event) => setDraft(event.target.value)}
-            onBlur={commitEdit}
-            onKeyDown={(event) => {
-              if (event.key === 'Enter') { event.preventDefault(); commitEdit() }
-              if (event.key === 'Escape') { event.preventDefault(); setEditing(false) }
-            }}
-          />
+          <span className="chat-header__title-editbox">
+            <input
+              ref={editRef}
+              className="chat-header__title-input"
+              value={draft}
+              aria-label="会话标题"
+              size={Math.min(40, Math.max(10, draft.length + 2))}
+              onChange={(event) => setDraft(event.target.value)}
+              onBlur={commitEdit}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') { event.preventDefault(); commitEdit() }
+                if (event.key === 'Escape') { event.preventDefault(); setEditing(false) }
+              }}
+            />
+            <button
+              type="button"
+              className="chat-header__title-edit-confirm"
+              title="保存标题"
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={commitEdit}
+            >
+              <CheckIcon size={13} />
+            </button>
+          </span>
         ) : (
-          <div
-            className="chat-header__title"
-            title={current?.lastMessage ? `${title} — ${previewText(current.lastMessage)}（双击重命名）` : `${title}（双击重命名）`}
-            onDoubleClick={startEdit}
-          >
-            {title}
+          <div className="chat-header__title-line">
+            <div
+              className="chat-header__title"
+              title={current?.lastMessage ? `${title} — ${previewText(current.lastMessage)}` : title}
+              onDoubleClick={startEdit}
+            >
+              {title}
+            </div>
+            {currentId ? (
+              <IconButton
+                label="重命名对话"
+                showTitle
+                className="chat-header__title-edit"
+                onClick={startEdit}
+              >
+                <PencilIcon size={13} />
+              </IconButton>
+            ) : null}
           </div>
         )}
         {isFork ? (

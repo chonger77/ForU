@@ -433,13 +433,18 @@ export function Sidebar({
         <div className={`side-recent-head${selectMode ? ' side-recent-head--select' : ''}`}>
           {selectMode ? (
             <>
-              <button type="button" className="selectbar__check" onClick={toggleSelectAll}>
+              <button
+                type="button"
+                className="selectbar__check"
+                title={allSelected ? '取消全选' : '全选'}
+                onClick={toggleSelectAll}
+              >
                 <span className={`checkbox${allSelected ? ' checkbox--checked' : ''}`}>
                   {allSelected ? <CheckIcon size={11} /> : null}
                 </span>
-                {allSelected ? '取消全选' : '全选'}（{visibleIds.length}）
+                全选
               </button>
-              <span className="selectbar__count">已选 {selected.size}</span>
+              {selected.size > 0 ? <span className="selectbar__count">已选 {selected.size}</span> : null}
               {/* 批量移动分组：与单条右键菜单能力对齐。 */}
               <span className="selectbar__move">
                 <button

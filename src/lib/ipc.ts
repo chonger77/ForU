@@ -125,6 +125,9 @@ export const ipc = {
     invoke<string[]>('catalog_gguf_files', { repo, source: source ?? 'hf' }),
   catalogResolve: (url: string) =>
     invoke<ResolvedModel>('catalog_resolve', { url }),
+  /** 仓库文件哪些已存在于本地模型目录（含手动放入的）；返回命中的仓库路径。 */
+  catalogLocalHits: (files: string[]) =>
+    invoke<string[]>('catalog_local_hits', { files }),
   serviceStatus: (kind: 'ollama' | 'lmstudio') =>
     invoke<ServiceStatus>('service_status', { kind }),
   serviceStart: (kind: 'ollama' | 'lmstudio') =>

@@ -79,11 +79,11 @@ type ModelEntry = {
 type ServiceEntry = { id: string; name: string; config?: ProviderConfig }
 
 /**
- * 模型行：单行布局 —— 格式标签 + 名称 + 大小。
+ * 模型行：单行布局 —— 格式徽标 + 名称 + 量化类型 + 体积。
  *
- * 名称过长时的处理：中间的名称区 `min-width:0` + 省略号，完整名称与来源 repo
- * 放进 title 供悬停查看；格式标签与体积是 flex:none，永不被挤压。
- * 这样一行内既保住「MLX / GGUF」这类关键区分信息，也不会让长名字撑破弹层。
+ * 量化（Q4_K_M / Q8_0…）直接排在名称右侧，一眼区分同仓库的不同量化档。
+ * 体积只在 ≥1MB 时显示：旧库的脏 sizeBytes（几 KB 占位值）会渲染成误导性的
+ * 「8K」，宁可不显示也不显示错的。完整名称/仓库仍留在 tooltip。
  */
 function ModelRow({
   record,
@@ -102,10 +102,10 @@ function ModelRow({
   const source = modelSourceName(record)
   const formatKey = (record.format || '').toLowerCase()
   const badge = FORMAT_BADGE[formatKey] ?? (record.format || 'MODEL').toUpperCase().slice(0, 6)
-  const size = record.sizeBytes > 0 ? formatBytes(record.sizeBytes) : null
+  const size = record.sizeBytes >= 1024 * 1024 ? formatBytes(record.sizeBytes) : null
   // 名称可能被省略，把完整名称 / 仓库 / 量化都留在 tooltip 里。
   const fullTitle = [record.name, source && source !== record.name ? source : null,
-    record.quant, size].filter(Boolean).join(' · ')
+    record.quant, size, record.hasProjector ? '含视觉投影' : null].filter(Boolean).join(' · ')
   return (
     <button
       type="button"
@@ -116,6 +116,8 @@ function ModelRow({
     >
       <span className={`cmp-model__badge cmp-model__badge--${formatKey}`}>{badge}</span>
       <span className="cmp-model__name">{busy ? '加载中…' : name}</span>
+      {record.quant ? <span className="cmp-model__quant">{record.quant}</span> : null}
+      {record.hasProjector ? <span className="cmp-model__vision">多模态</span> : null}
       {size ? <span className="cmp-model__size">{size}</span> : null}
       {busy ? <RefreshIcon size={13} className="spin" /> : active ? <CheckIcon size={13} /> : null}
     </button>
@@ -262,11 +264,9 @@ export function ChatModelPicker() {
   const engineReady = engine.state === 'ready'
   const canStopEngine = engineReady || engine.state === 'loading' || engine.state === 'error'
   const canShutdown = canStopEngine || runningServices.length > 0
-  // 胶囊只放极简参数标签（量化 / 窗口 K），体积等完整信息留在弹层详情里。
-  const modelPillMeta = [
-    activeModel?.record.quant ?? null,
-    engine.activeCtx ? `${Math.round(engine.activeCtx / 1024)}K` : null,
-  ].filter(Boolean).join(' ')
+  // 胶囊只放量化标签；窗口 K 值不再挂在名字后面——未加载时它显示的是
+  // 上次的残留值，加载后反而变化/消失，误导严重。窗口信息统一在弹层详情里看。
+  const modelPillMeta = activeModel?.record.quant ?? null
   const modelMetaLine = [
     activeModel?.record.sizeBytes ? formatBytes(activeModel.record.sizeBytes) : null,
     engine.activeCtx ? `窗口 ${engine.activeCtx.toLocaleString()}` : null,

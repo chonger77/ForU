@@ -208,13 +208,21 @@ export function MessageList({
     stickRef.current = false
     if (virtualize) {
       rowVirtualizer.scrollToIndex(index, { align: 'start' })
+      // 远距离跳转按估算高度定位，落点会随真实测量更新而漂移：稍后再校正一次。
+      window.setTimeout(() => rowVirtualizer.scrollToIndex(index, { align: 'start' }), 140)
     } else {
-      const node = listRef.current?.querySelector<HTMLElement>(`[data-message-id="${jumpTarget.id}"]`)
-      node?.scrollIntoView({ block: 'start', behavior: 'smooth' })
-      if (node) {
+      // 延后一帧：确保点击引发的重渲染先提交、布局稳定后再滚。
+      // 用几何偏移直接 scrollTo，不用 scrollIntoView——后者在 WebKit 里
+      // 会和祖先容器的滚动锚定互相干扰，出现「第一下没反应」的抖动。
+      window.requestAnimationFrame(() => {
+        const el = listRef.current
+        const node = el?.querySelector<HTMLElement>(`[data-message-id="${jumpTarget.id}"]`)
+        if (!el || !node) return
+        const delta = node.getBoundingClientRect().top - el.getBoundingClientRect().top
+        el.scrollTo({ top: Math.max(0, el.scrollTop + delta - 16), behavior: 'smooth' })
         node.classList.add('msg--jump')
         window.setTimeout(() => node.classList.remove('msg--jump'), 1600)
-      }
+      })
     }
   }, [jumpTarget, messageIds, virtualize, rowVirtualizer])
 

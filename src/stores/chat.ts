@@ -43,7 +43,7 @@ let throughputMeter: ThroughputMeter | null = null
 let sessionQuery = ''
 /** 会话切换序号：只允许最后一次选择写入消息、草稿与配置。 */
 let sessionEpoch = 0
-/** 正在进行的取消 Promise：切换会话时必须等待它真正完成，而不是被首行守卫直接返回。 */
+/** 正在进行的取消 Promise：调用方（如切换模型）必须等待它真正完成，而不是被首行守卫直接返回。 */
 let stopPendingPromise: Promise<void> | null = null
 /** 会话配置写序号 + 串行链：拖动滑块会高频调用 updateSessionConfig，
  *  串行化避免并发 IPC 乱序落库；序号保证只有最后一次写失败才回滚/提示，
@@ -394,6 +394,8 @@ interface ChatState {
   configError: string | null
   streaming: boolean
   streamId: string | null
+  /** 正在生成的会话：切到别的会话时生成转后台，回来可续看实时输出。 */
+  streamSessionId: string | null
   thinking: string
   toolCalls: ToolCallEntry[]
   /** 等待用户确认的工具操作；null = 当前没有待审批请求。 */
@@ -636,6 +638,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   queuedSends: [],
   streaming: false,
   streamId: null,
+  streamSessionId: null,
   thinking: '',
   toolCalls: [],
   pendingApproval: null,
@@ -675,11 +678,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   selectSession: async (id) => {
     const epoch = ++sessionEpoch
-    if (get().streaming) {
-      await get().stop()
-    }
-    if (epoch !== sessionEpoch) return
-    throughputMeter = null
+    // 切换会话不再中断生成：本轮回复转入后台继续——delta 被 handle 的
+    // 会话守卫丢弃，终态事件做后台收尾并提示；正文由后端照常落库，
+    // 切回该会话即可看到完整回复。
+    if (!get().streamId) throughputMeter = null
     // 把旧会话的未保存草稿先落回它自己的 KV，防止串写到即将切换的会话。
     const prevId = get().currentId
     const prevDraft = get().draft
@@ -738,6 +740,19 @@ export const useChatStore = create<ChatState>((set, get) => ({
       // 历史里可能存着「推理被当正文」的旧消息，加载时统一矫正一次。
       const restored = (detail?.messages ?? []).map(repairThinkLeak)
       set({ messages: restored, draft: savedDraft ?? '', summary })
+      // 切回仍在生成的会话：补回占位气泡（id 与 streamId 一致），
+      // 后续 delta/思考/终态事件恢复实时写入，用户看到接着长的回复。
+      const live = get()
+      if (live.streamId && live.streamSessionId === id
+        && !restored.some((m) => m.id === live.streamId)) {
+        const placeholderId = live.streamId
+        set((state) => ({
+          messages: [...state.messages, {
+            ...localMessage(id, 'assistant', ''),
+            id: placeholderId,
+          }],
+        }))
+      }
       void ipc.setOpenSession(id)
       await Promise.all([get().refreshAttachments(), get().loadSessionConfig()])
     } catch (error) {
@@ -750,15 +765,21 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   createSession: async () => {
+    // 空会话复用：还没发过消息就反复点「新对话」，不再堆新的空会话，直接留在当前。
+    const cur = get().currentId
+    if (cur && !get().streaming && get().messages.length === 0) {
+      const rec = get().sessions.find((s) => s.id === cur)
+      if (!rec || (rec.messageCount ?? 0) === 0) {
+        void ipc.setOpenSession(cur)
+        return cur
+      }
+    }
     const epoch = ++sessionEpoch
     try {
-      // 生成期间新建会话：先真正停止当前生成，否则旧生成会继续占用
-      // streaming 状态，导致新会话里无法发送也无法停止。
-      if (get().streaming) {
-        await get().stop()
-      }
+      // 生成期间新建会话：与切换会话同口径——不再打断，原回复转后台继续；
+      // 新会话里的发送由 Composer 自动排队，本轮结束后按队列补发。
+      if (!get().streamId) throughputMeter = null
       if (epoch !== sessionEpoch) return null
-      throughputMeter = null
       // 旧会话的未保存草稿先落回它自己的 KV，再进入全新会话。
       const prevId = get().currentId
       const prevDraft = get().draft
@@ -1189,6 +1210,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       messages: [...state.messages, userMessage, assistantMessage],
       streaming: true,
       streamId: assistantId,
+      streamSessionId: sessionId,
       thinking: '',
       toolCalls: [],
       // 新一轮开始：清空上一轮的诊断报告，避免面板显示旧会话的错误。
@@ -1288,17 +1310,54 @@ export const useChatStore = create<ChatState>((set, get) => ({
       }),
     })
 
+    /**
+     * 后台收尾：用户切走后本轮到达终态。复位全局流式标记、更新侧栏摘要、
+     * 给一条 toast 让用户知道「刚才那个会话回完了」。正文由后端 save_assistant
+     * 落库，切回时 sessionDetail 自然拉到完整回复。
+     */
+    const finalizeBackground = (preview: string | null, kind: 'done' | 'cancelled' | 'error') => {
+      // 缓冲属于本会话的占位气泡：用户不在看，直接丢弃，避免污染当前会话的
+      // 消息数组与吞吐展示。
+      buffer.dispose()
+      throughputMeter?.stop()
+      throughputMeter = null
+      set((state) => ({
+        streaming: false,
+        streamId: null,
+        streamSessionId: null,
+        sessions: state.sessions.map((s) => s.id === sessionId
+          ? { ...s, lastMessage: preview || s.lastMessage, updatedAt: now() }
+          : s),
+      }))
+      const label = get().sessions.find((s) => s.id === sessionId)?.title ?? '对话'
+      useUiStore.getState().toast(
+        kind === 'error' ? 'error' : 'success',
+        kind === 'error' ? `「${label}」生成失败` : `「${label}」回复已完成`,
+      )
+    }
+
     const handle = (event: ChatEvent) => {
       // 事件 ID 化：切会话或停止后，旧流仍可能推来几个 delta。
       // 只接受本轮（turnId = 本条助手消息 id）的事件，杜绝串写新消息。
       if (event.data.meta?.turnId !== assistantId) return
       if (get().currentId !== sessionId || get().streamId !== assistantId) {
-        // 用户可能在生成途中切到别的会话。UI 更新要跳过，但失败本身必须记录：
+        // 用户可能在生成途中切到别的会话。UI 增量更新要跳过，但失败本身必须记录：
         // edit / regenerate 依赖 send() 的返回值做破坏性回滚，切走会话不能把
         // 失败吞成成功，否则原文已被截断又没回滚，永久丢失。
         if (event.event === 'error') {
           sendError = event.data.message || '生成失败，请检查模型或服务状态'
           pendingTurnErrors.set(sessionId, sendError)
+        }
+        if (get().streamId === assistantId) {
+          if (event.event === 'done') {
+            finalizeBackground(produced.trim() || null, 'done')
+            if (shouldAutoTitle && produced.trim()) void get().maybeGenerateTitle(sessionId, finalTitle)
+            maybeAutoCompress(sessionId, event.data.promptTokens ?? null)
+          } else if (event.event === 'cancelled') {
+            finalizeBackground(produced.trim() || null, 'cancelled')
+          } else if (event.event === 'error') {
+            finalizeBackground(null, 'error')
+          }
         }
         return
       }
@@ -1447,16 +1506,24 @@ export const useChatStore = create<ChatState>((set, get) => ({
             : get().promptTokens
           const finalCompletion = exactCompletion ?? get().completionTokens
           set((state) => ({
-            messages: state.messages.map((m) =>
-              m.id === assistantId
-                ? {
-                    ...event.data.message,
-                    tokenCount: exactCompletion,
-                    thinkingLevel: event.data.message.thinkingLevel ?? m.thinkingLevel ?? null,
-                    thinkingDurationMs: thinkingDurationMs ?? event.data.message.thinkingDurationMs,
-                  }
-                : m,
-            ),
+            messages: state.messages.some((m) => m.id === assistantId)
+              ? state.messages.map((m) =>
+                  m.id === assistantId
+                    ? {
+                        ...event.data.message,
+                        tokenCount: exactCompletion,
+                        thinkingLevel: event.data.message.thinkingLevel ?? m.thinkingLevel ?? null,
+                        thinkingDurationMs: thinkingDurationMs ?? event.data.message.thinkingDurationMs,
+                      }
+                    : m,
+                )
+              // 竞态兜底：生成期间切走又切回时，占位气泡可能没赶上数据库加载，
+              // 直接把最终消息补进列表，避免本轮回复凭空丢失。
+              : [...state.messages, {
+                  ...event.data.message,
+                  tokenCount: exactCompletion,
+                  thinkingDurationMs: thinkingDurationMs ?? event.data.message.thinkingDurationMs,
+                }],
             promptTokens: finalPrompt,
             completionTokens: finalCompletion,
             cachedTokens: event.data.cachedTokens != null
@@ -1469,6 +1536,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
             throughput: finalThroughput,
             streaming: false,
             streamId: null,
+            streamSessionId: null,
             pendingApproval: null,
           }))
           // 首轮对话完成后，用当前已加载模型归纳一个真正概括内容的标题，
@@ -1500,6 +1568,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
           set({
             streaming: false,
             streamId: null,
+            streamSessionId: null,
             throughput: stoppedThroughput,
             pendingApproval: null,
           })
@@ -1525,6 +1594,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
           set({
             streaming: false,
             streamId: null,
+            streamSessionId: null,
             error: sendError,
             throughput: errorThroughput,
             pendingApproval: null,
@@ -1563,6 +1633,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         set({
           streaming: false,
           streamId: null,
+          streamSessionId: null,
           error: sendError,
           throughput: catchThroughput,
         })
@@ -1573,7 +1644,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       buffer.dispose()
       // 旧流结束时可能已经开始新一轮生成，不能用它关闭新轮的 streaming 状态。
       if (get().streamId === assistantId) {
-        set({ streaming: false, streamId: null })
+        set({ streaming: false, streamId: null, streamSessionId: null })
       }
       // 仅新会话需要全量刷新拉进侧栏；已有会话的摘要已在上方增量更新。
       if (wasNewSession) void get().loadSessions()
@@ -1831,7 +1902,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       // 只复位「本轮」生成：streamId 已变说明用户又开了新轮，不能误伤。
       const resetIfSameTurn = () => {
         if (targetId && get().streaming && get().streamId === targetId) {
-          set({ streaming: false, streamId: null, pendingApproval: null })
+          set({ streaming: false, streamId: null, streamSessionId: null, pendingApproval: null })
         }
       }
       // 看门狗：IPC 成功但后端未发 cancelled 事件（引擎半死）时，

@@ -8,7 +8,6 @@ import { useRuntimeStore } from '../stores/runtime'
 import type { DownloadItem } from '../stores/models'
 import { useUiStore } from '../stores/ui'
 import {
-  ActivityIcon,
   AlertIcon,
   ArrowRightIcon,
   BoxIcon,
@@ -19,6 +18,7 @@ import {
   SearchIcon,
   ServerIcon,
   SparklesIcon,
+  GlobeIcon,
   XIcon,
   TrashIcon,
   ChevronDownIcon,
@@ -70,7 +70,7 @@ function RecommendBubble({ model, busy, onDownload }: { model: CatalogModel; bus
 }
 import { ConfirmDialog, Dialog } from '../components/ui/Dialog'
 
-type Tab = 'providers' | 'local' | 'discover' | 'resolve' | 'tasks'
+type Tab = 'providers' | 'local' | 'discover' | 'resolve'
 
 /** 稳定的空引用：zustand v5 选择器必须返回稳定引用，否则 useSyncExternalStore 会无限重渲染。 */
 const EMPTY_MODELS: ModelRecord[] = []
@@ -179,6 +179,11 @@ export function ModelsView() {
   const [modelMaxCtx, setModelMaxCtx] = useState<number | null>(null)
   const linkInputRef = useRef<HTMLInputElement | null>(null)
   const linkCardRef = useRef<HTMLDivElement | null>(null)
+  /** 下载任务区块：点「下载」成功后滚动到这里，让用户立刻看到任务进度。 */
+  const dlSectionRef = useRef<HTMLDivElement | null>(null)
+  const scrollToDownloads = () => {
+    window.setTimeout(() => dlSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 120)
+  }
 
   /** 点「加载」：GGUF 设置真实窗口；MLX 等设置软上限；其它格式直接加载。 */
   const openLoad = (model: ModelRecord) => {
@@ -319,6 +324,37 @@ export function ModelsView() {
   const searchOnline = useModelsStore((s) => s.searchOnline)
   const setOnlineSource = useModelsStore((s) => s.setOnlineSource)
   const [onlineInput, setOnlineInput] = useState('')
+  /** 发现页「网络设置」面板：手动指定 ModelScope 站点地址与目录搜索代理。 */
+  const runtimeConfig = useRuntimeStore((s) => s.config)
+  const saveRuntimeConfig = useRuntimeStore((s) => s.save)
+  const [netOpen, setNetOpen] = useState(false)
+  const [msBaseDraft, setMsBaseDraft] = useState('')
+  const [proxyDraft, setProxyDraft] = useState('')
+  const [savingNet, setSavingNet] = useState(false)
+  const openNetPanel = () => {
+    setMsBaseDraft(runtimeConfig.modelscopeBase ?? '')
+    setProxyDraft(runtimeConfig.catalogProxy ?? '')
+    setNetOpen(true)
+  }
+  const saveNetSettings = async (msBase: string, proxy: string) => {
+    const ms = msBase.trim()
+    const httpProxy = proxy.trim()
+    if (ms && !/^https?:\/\//i.test(ms)) {
+      toast('error', 'ModelScope 地址需以 http:// 或 https:// 开头')
+      return
+    }
+    if (httpProxy && !/^(https?|socks5):\/\//i.test(httpProxy)) {
+      toast('error', '代理地址需以 http://、https:// 或 socks5:// 开头')
+      return
+    }
+    setSavingNet(true)
+    const ok = await saveRuntimeConfig({ modelscopeBase: ms, catalogProxy: httpProxy })
+    setSavingNet(false)
+    if (!ok) return
+    toast('success', ms || httpProxy ? '网络设置已保存' : '已恢复默认网络')
+    setNetOpen(false)
+    if (onlineQuery) void searchOnline(onlineQuery)
+  }
   // 下载中心探索能力：排序、隐藏已下载、模型详情。
   const [onlineSort, setOnlineSort] = useState<'relevance' | 'downloads' | 'likes' | 'updated'>('relevance')
   const [hideDownloadedOnline, setHideDownloadedOnline] = useState(false)
@@ -347,18 +383,33 @@ export function ModelsView() {
   const [resolving, setResolving] = useState(false)
   const [resolveError, setResolveError] = useState<string | null>(null)
   const [selectedFiles, setSelectedFiles] = useState<string[]>([])
+  /** 模型目录里实际已存在的仓库文件（app 下载过 / 手动放入 / 历史遗留）。 */
+  const [localHits, setLocalHits] = useState<Set<string>>(new Set())
+
+  // 切到「本机模型」自动重扫一次：手动往模型目录放文件（如补投 mmproj）
+  // 后不必再点「扫描」按钮，列表状态即时更新。
+  useEffect(() => {
+    if (tab === 'local') void scan()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab])
+
+  // 有下载任务完结时重取「本地已存在文件」集合：解析行的「已下载」状态
+  // 不能只靠任务记录——bundle 里的投影、手动放入的文件都以磁盘实况为准。
+  // 注意：downloadList 声明在后面，这里直接用 downloads，避免 TDZ。
+  const doneTaskCount = Object.values(downloads).filter((item) => item.status === 'done').length
+  useEffect(() => {
+    if (!resolved || doneTaskCount === 0) return
+    void ipc.catalogLocalHits([
+      ...resolved.files,
+      ...(resolved.fileDetails ?? []).map((f) => f.path),
+    ])
+      .then((hits) => setLocalHits(new Set(hits)))
+      .catch(() => undefined)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [doneTaskCount])
   const [preparingResolved, setPreparingResolved] = useState(false)
   /** 链接下载的语义：放入模型库（可运行） / 仅下载原始文件（不在本软件运行）。 */
   const [linkMode, setLinkMode] = useState<'library' | 'files'>('library')
-
-  /** 从顶部「链接下载」入口进入：切到解析页并把焦点直接放到输入框。 */
-  const openLinkDownload = () => {
-    setTab('resolve')
-    window.requestAnimationFrame(() => {
-      linkCardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' })
-      linkInputRef.current?.focus()
-    })
-  }
 
   /** 发现页「获取模型」：带上仓库链接切到解析页并立即解析。 */
   const openLinkResolve = (url: string) => {
@@ -377,6 +428,15 @@ export function ModelsView() {
     try {
       const result = await ipc.catalogResolve(url)
       setResolved(result)
+      // 解析成功后按文件名核对本地模型目录：手动放入的投影、历史下载的文件
+      // 都能立刻标成「已下载」，不再出现重解析后状态不变的问题。
+      setLocalHits(new Set())
+      void ipc.catalogLocalHits([
+        ...result.files,
+        ...(result.fileDetails ?? []).map((f) => f.path),
+      ])
+        .then((hits) => setLocalHits(new Set(hits)))
+        .catch(() => undefined)
       // 不能加载的仓库默认进入「仅下载」语义，并预选全部原始文件；
       // 用户仍可取消勾选，只拿自己需要的权重/配置。
       if (!result.supported && result.files.length > 0) {
@@ -415,8 +475,8 @@ export function ModelsView() {
   }
   const selectedSet = new Set(selectedFiles)
   const toggleFile = (file: string) => {
-    // 已下载的量化禁止再选中：同一仓库重复解析时不允许把同一份权重下两遍。
-    if (downloaded(file)) return
+    // 已下载 / 已在下载队列的量化禁止再选中：不允许把同一份权重下两遍。
+    if (downloaded(file) || isQueued(file)) return
     setSelectedFiles((current) => current.includes(file)
       ? current.filter((item) => item !== file)
       : [...current, file])
@@ -456,8 +516,6 @@ export function ModelsView() {
     return { keep, dupes }
   }
   const mainDedup = dedupeByBasename(mainFiles)
-  const selectedMainFiles = mainFiles.filter((file) => selectedSet.has(file))
-  const selectedProjectorFiles = projectorFiles.filter((file) => selectedSet.has(file))
   /** 后端给出的逐文件用途说明；解析结果里没有时退化为「主模型 / 投影」两分法。 */
   const fileDetails = resolved?.fileDetails ?? []
   const detailByPath = new Map(fileDetails.map((detail) => [detail.path, detail]))
@@ -475,7 +533,6 @@ export function ModelsView() {
     if (index >= 0) return resolved?.fileSizes?.[index] ?? null
     return detailByPath.get(file)?.sizeBytes ?? null
   }
-  const selectedBytes = selectedFiles.reduce((sum, file) => sum + (fileSize(file) ?? 0), 0)
   const projectorBytes = projectorFiles.reduce((sum, file) => sum + (fileSize(file) ?? 0), 0)
 
   /**
@@ -503,17 +560,22 @@ export function ModelsView() {
     const title = quant ?? name
     const subtitle = quant ? name : null
     const { selected, fit, downloaded: isDownloaded, projector, readOnly, note, recommended } = opts
+    // 实时下载状态：解析行随下载队列事件刷新（下载中百分比、暂停、校验中、失败等）。
+    const task = downloadTaskFor(file)
+    const busy = !!task && (task.status === 'starting' || task.status === 'downloading' || task.status === 'verifying')
+    const pausedTask = task?.status === 'paused' ? task : null
     const classes = [
       'link-resolve__row',
-      selected ? 'link-resolve__row--active' : '',
+      selected && !isDownloaded ? 'link-resolve__row--active' : '',
       projector ? 'link-resolve__row--projector' : '',
       readOnly ? 'link-resolve__row--static' : '',
-      isDownloaded ? 'link-resolve__row--disabled' : '',
+      isDownloaded || busy ? 'link-resolve__row--disabled' : '',
+      pausedTask ? 'link-resolve__row--paused' : '',
     ].filter(Boolean).join(' ')
     const content = (
       <>
         <span className="link-resolve__row__check" aria-hidden="true">
-          {selected && !readOnly ? <CheckIcon size={12} /> : null}
+          {selected && !readOnly && !isDownloaded ? <CheckIcon size={12} /> : null}
         </span>
         <span className="link-resolve__row__text">
           <span className="link-resolve__row__line">
@@ -535,14 +597,37 @@ export function ModelsView() {
           ) : null}
           {isDownloaded ? (
             <Badge tone="success">已下载</Badge>
+          ) : task?.status === 'verifying' ? (
+            <Badge tone="accent">校验中</Badge>
+          ) : task && (task.status === 'starting' || task.status === 'downloading') ? (
+            <Badge tone="accent">下载中 {task.percent.toFixed(0)}%</Badge>
+          ) : pausedTask ? (
+            <Badge tone="warning">已暂停</Badge>
+          ) : task?.status === 'error' ? (
+            <Badge tone="danger">下载失败</Badge>
+          ) : task?.status === 'cancelled' ? (
+            <Badge tone="warning">已取消</Badge>
           ) : size != null ? (
             <span className="link-resolve__row__size">{formatBytes(size)}</span>
           ) : null}
         </span>
       </>
     )
-    // 已下载 / 只读行不再响应点击：同地址重复解析时不允许选中同一份权重。
-    if (readOnly || isDownloaded) return <div key={file} className={classes}>{content}</div>
+    // 已下载 / 只读 / 下载中的行禁止勾选；暂停行点击即恢复该下载任务。
+    if (readOnly || isDownloaded || busy) return <div key={file} className={classes}>{content}</div>
+    if (pausedTask) {
+      return (
+        <button
+          key={file}
+          type="button"
+          title="下载已暂停，点击继续该任务"
+          className={classes}
+          onClick={() => void resumeDownload(pausedTask.taskId)}
+        >
+          {content}
+        </button>
+      )
+    }
     return (
       <button
         key={file}
@@ -612,7 +697,10 @@ export function ModelsView() {
       return 0
     }
     for (const main of mains) {
-      const files = [main, ...uniqueProjectors.filter((file) => file !== main)]
+      const extras = uniqueProjectors.filter((file) => file !== main)
+      // 主模型已在本地：只补投影文件，仍落进同一个 bundle 目录。
+      const files = downloaded(main) ? extras : [main, ...extras]
+      if (files.length === 0) continue
       await startDownload({
         repo,
         files,
@@ -637,7 +725,7 @@ export function ModelsView() {
       toast('error', resolved.reason)
       return false
     }
-    if (selectedFiles.length === 0) {
+    if (effectiveSelected.length === 0) {
       toast('error', '请先勾选要下载的文件')
       return false
     }
@@ -651,21 +739,21 @@ export function ModelsView() {
         // 尊重用户对文件的勾选：只下载选中的文件，不擅自把取消勾选的分片也下下来。
         await startDownload({
           repo: resolved.repo,
-          files: selectedFiles,
+          files: effectiveSelected,
           source: resolved.source,
           revision: resolved.revision,
           preferMirror: resolved.source === 'hf' && (resolved.preferMirror || hfPreferMirror),
           downloadOnly: true,
           originUrl: resolved.originUrl,
         })
-        toast('info', `已开始仅下载所选 ${selectedFiles.length} 个文件，不会加入模型库`)
+        toast('info', `已开始仅下载所选 ${effectiveSelected.length} 个文件，不会加入模型库`)
         return true
       }
       // 通用直链（未知平台）：直接把 URL 交给下载器，不依赖 repo/tree API。
       if (resolved.source === 'direct' && resolved.directUrl) {
         await startDownload({
           url: resolved.directUrl,
-          fileName: selectedFiles[0] ?? resolved.file ?? undefined,
+          fileName: effectiveSelected[0] ?? resolved.file ?? undefined,
           downloadOnly,
           originUrl: resolved.originUrl,
         })
@@ -682,12 +770,22 @@ export function ModelsView() {
       } else {
         const preferMirror = resolved.source === 'hf' && (resolved.preferMirror || hfPreferMirror)
         // MTP / LoRA / imatrix 不能单独作为模型运行，但可以跟主模型放在同一个目录里。
-        const specialSelected = selectedFiles.filter(isSpecialFile)
-        const modelFiles = selectedFiles.filter((file) => !isSpecialFile(file))
+        const specialSelected = effectiveSelected.filter(isSpecialFile)
+        const modelFiles = effectiveSelected.filter((file) => !isSpecialFile(file))
         const pending = downloadOnly
           ? modelFiles
           : modelFiles.filter((file) => !downloaded(file) && !activeDownloadFor(file))
-        if (pending.length === 0 && specialSelected.length === 0) {
+        // 「主模型+投影」按钮的承诺：投影必须随主模型一起下，
+        // 不管用户有没有勾选投影行（旧逻辑没勾投影就只下主模型，是误导）。
+        const visionProjectors = withVision
+          ? projectorFiles.filter((file) => !downloaded(file) && !activeDownloadFor(file))
+          : []
+        const visionMains = withVision
+          ? (effectiveMainFiles.length > 0
+              ? effectiveMainFiles
+              : mainFiles.filter((file) => downloaded(file)))
+          : []
+        if (pending.length === 0 && specialSelected.length === 0 && visionProjectors.length === 0) {
           toast('info', '所选文件已在本地或队列中，重新加载模型即可生效')
           return false
         }
@@ -713,16 +811,16 @@ export function ModelsView() {
             : `已开始下载 ${all.length} 个文件到同一个模型目录（含${all.some(isProjectorFile) ? '视觉投影' : '附属权重'}），进度见下载任务`)
           return true
         }
-        if (withVision && selectedMainFiles.length > 0 && selectedProjectorFiles.length > 0) {
+        if (withVision && visionMains.length > 0 && visionProjectors.length > 0) {
           // 一个主模型 = 一个 bundle 任务；投影作为附属文件进入同一子目录，
           // 不再出现「主模型卡片 + mmproj 卡片」或两个独立下载项。
-          // 只用用户勾选的投影，不把取消勾选的文件也下载下来。
+          // 投影取全部未下载的投影文件，不依赖勾选；主模型已下载时只补投影。
           const started = await startVisionBundles(
             resolved.repo,
             resolved.source,
             resolved.revision,
-            selectedMainFiles,
-            selectedProjectorFiles,
+            visionMains,
+            visionProjectors,
             preferMirror,
             downloadOnly,
             undefined,
@@ -794,21 +892,26 @@ export function ModelsView() {
     }
     for (const d of Object.values(downloads)) {
       // 仅下载的文件落在独立目录，不应把模型库里的同名文件误标成「已下载」。
-      if (d.status === 'done' && d.fileName && !d.req.downloadOnly) set.add(d.fileName.toLowerCase())
+      if (d.status !== 'done' || d.req.downloadOnly) continue
+      if (d.fileName) set.add(d.fileName.toLowerCase())
+      // bundle 任务（主模型+投影）的 fileName 只是主模型：req.files 里的
+      // 投影/附属文件也必须全部标已下载，否则投影行永远停在「未下载」。
+      for (const f of d.req.files ?? []) {
+        const base = f.split('/').pop()
+        if (base) set.add(base.toLowerCase())
+      }
     }
     return set
   }, [local, downloads])
   const downloaded = (fileName: string | null | undefined) => {
     if (!fileName) return false
+    if (localHits.has(fileName)) return true
     const base = fileName.split('/').pop()?.toLowerCase()
     if (!base) return false
     return downloadedNameSet.has(base) || downloadedNameSet.has(fileName.toLowerCase())
   }
   // 主模型已下载时可以只补下投影文件；否则必须先选一个主模型。
   const hasDownloadedMain = mainFiles.some((file) => downloaded(file))
-  const canDownloadSelected = selectedFiles.length > 0
-    && (linkMode === 'files' || !resolved?.supported || isBundleFormat(resolved?.format ?? '')
-      || selectedMainFiles.length > 0 || (hasDownloadedMain && selectedProjectorFiles.length > 0))
   const activeDownloadFor = (fileName: string | null | undefined) => {
     if (!fileName) return undefined
     // 后端事件里的 fileName 是去掉路径段的安全文件名，仓库里的 file 可能带子目录。
@@ -825,6 +928,32 @@ export function ModelsView() {
       item.fileName === name && !['done', 'error', 'cancelled'].includes(item.status)
     ))
   }
+  /** 下载任务是否覆盖某个仓库文件：bundle 任务要把 req.files 里的投影/附属也算上。 */
+  const taskCoversFile = (item: DownloadItem, file: string) => {
+    const base = file.split('/').pop() ?? file
+    const stem = base.replace(/\.[^.]+$/, '')
+    const names = [item.fileName, item.req.file, item.req.fileName, item.req.bundleName, ...(item.req.files ?? [])]
+    return names.some((n) => !!n && (n === file || (n.split('/').pop() ?? '') === base || n === stem))
+  }
+  /** 该文件对应的未完结下载任务（含暂停/失败），用于解析行实时显示状态。 */
+  const downloadTaskFor = (file: string) => downloadList.find((item) => item.status !== 'done' && taskCoversFile(item, file))
+  /** 该文件是否已被队列占用（进行中的任务，失败/取消不算）：占用时禁止勾选。 */
+  const isQueued = (file: string) => {
+    const task = downloadTaskFor(file)
+    return !!task && task.status !== 'error' && task.status !== 'cancelled'
+  }
+  /**
+   * 有效选中集：把已下载 / 已在队列 / 已完成的文件从「已选 N 项」计数与下载按钮中剔除。
+   * 用户先下了 BF16、再选 Q2_K 时，计数应只反映这次真正要下载的文件，避免误导。
+   */
+  const effectiveSelected = selectedFiles.filter((file) => !downloaded(file) && !isQueued(file))
+  const effectiveSet = new Set(effectiveSelected)
+  const effectiveBytes = effectiveSelected.reduce((sum, file) => sum + (fileSize(file) ?? 0), 0)
+  const effectiveMainFiles = mainFiles.filter((file) => effectiveSet.has(file))
+  const effectiveProjectorFiles = projectorFiles.filter((file) => effectiveSet.has(file))
+  const canDownloadSelected = effectiveSelected.length > 0
+    && (linkMode === 'files' || !resolved?.supported || isBundleFormat(resolved?.format ?? '')
+      || effectiveMainFiles.length > 0 || (hasDownloadedMain && effectiveProjectorFiles.length > 0))
   // ---- 下载中心聚合信息 ----
   const runningDownloads = downloadList.filter((item) => item.status === 'downloading' || item.status === 'starting')
   const pausedDownloads = downloadList.filter((item) => item.status === 'paused')
@@ -910,7 +1039,8 @@ export function ModelsView() {
             canonicalRepoUrl(model.repo, 'hf'),
           )
           toast('info', '已开始下载主模型 + 视觉投影（同一模型目录），完成后重新加载即可传图')
-          setTab('tasks')
+          setTab('resolve')
+          scrollToDownloads()
           return
         }
       } catch {
@@ -923,7 +1053,8 @@ export function ModelsView() {
         preferMirror: hfPreferMirror,
         originUrl: canonicalRepoUrl(model.repo, 'hf'),
       })
-      setTab('tasks')
+      setTab('resolve')
+      scrollToDownloads()
     })()
   }
 
@@ -954,14 +1085,16 @@ export function ModelsView() {
             canonicalRepoUrl(model.repo, model.source),
           )
           toast('info', '已开始下载主模型 + 视觉投影（同一模型目录），完成后重新加载即可传图')
-          setTab('tasks')
+          setTab('resolve')
+          scrollToDownloads()
           return
         }
         if (!downloaded(main) && !activeDownloadFor(main)) {
           await startRepoFiles(model.repo, model.source, [main], model.source === 'hf' && hfPreferMirror, false, canonicalRepoUrl(model.repo, model.source))
         }
         toast('info', '已开始下载，进度见下载任务')
-        setTab('tasks')
+        setTab('resolve')
+        scrollToDownloads()
       } catch (error) {
         const file = model.file
         if (!file) {
@@ -970,7 +1103,8 @@ export function ModelsView() {
         }
         await startRepoFiles(model.repo, model.source, [file], model.source === 'hf' && hfPreferMirror, false, canonicalRepoUrl(model.repo, model.source))
         toast('info', '已开始下载，进度见下载任务')
-        setTab('tasks')
+        setTab('resolve')
+        scrollToDownloads()
       }
     })()
   }
@@ -993,11 +1127,8 @@ export function ModelsView() {
               <PlusIcon size={14} />
               添加服务
             </Button>
-            {/* 低频动作收进同底色的图标组，避免右上角堆三个大按钮。 */}
+            {/* 只留导入入口：链接下载已由「解析下载」页签承担，不再重复放图标。 */}
             <div className="models-add__group">
-              <button type="button" className="models-add__icon" title="链接下载：粘贴 HF / ModelScope 链接，借内置解析与并行加速下载文件" aria-label="链接下载" onClick={openLinkDownload}>
-                <DownloadIcon size={15} />
-              </button>
               <button type="button" className="models-add__icon" aria-label="导入本地模型" aria-expanded={importMenuOpen} onClick={() => setImportMenuOpen((open) => !open)}>
                 <BoxIcon size={15} />
               </button>
@@ -1039,166 +1170,8 @@ export function ModelsView() {
             <DownloadIcon size={15} />
             <span>解析下载</span>
           </button>
-          <button type="button" role="tab" aria-selected={tab === 'tasks'} className={`models-nav__tab${tab === 'tasks' ? ' models-nav__tab--active' : ''}`} onClick={() => setTab('tasks')}>
-            <ActivityIcon size={15} />
-            <span>下载任务</span>
-            {downloadList.some((d) => d.status === 'downloading' || d.status === 'paused' || d.status === 'starting' || d.status === 'verifying')
-              ? <small>{downloadList.filter((d) => d.status === 'downloading' || d.status === 'paused' || d.status === 'starting' || d.status === 'verifying').length}</small>
-              : null}
-          </button>
         </div>
 
-        {tab === 'tasks' ? (
-          <div className="view__section">
-            {downloadList.length === 0 ? (
-              <EmptyState
-                icon={<DownloadIcon size={20} />}
-                title="暂无下载任务"
-                description="从「发现」搜索模型，或在「解析下载」粘贴仓库链接开始下载；完成的任务会自动移出这里。"
-                action={<Button variant="primary" onClick={() => setTab('discover')}><SearchIcon size={14} />去发现模型</Button>}
-              />
-            ) : null}
-            <div className="view__section-title">
-              <span>下载任务</span>
-              {downloadList.some((d) => d.status === 'done' || d.status === 'error' || d.status === 'cancelled') ? (
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  className="download-clear"
-                  onClick={() => {
-                    downloadList
-                      .filter((d) => d.status === 'done' || d.status === 'error' || d.status === 'cancelled')
-                      .forEach((d) => void removeDownload(d.taskId))
-                  }}
-                >
-                  <TrashIcon size={12} />清空已结束
-                </Button>
-              ) : null}
-            </div>
-            <div className="download-overview">
-              <div className="download-overview__main">
-                <div className="download-overview__title">
-                  <strong>{runningDownloads.length}</strong> 个进行中
-                  {pausedDownloads.length > 0 ? <span> · {pausedDownloads.length} 个已暂停</span> : null}
-                </div>
-                <div className="download-overview__meta">
-                  {aggregateSpeed > 0 ? <span>总速度 {speedText(aggregateSpeed)}</span> : <span>等待任务开始…</span>}
-                  {remainingBytes > 0 ? <span>剩余 {formatBytes(remainingBytes)} · {etaText(remainingSecs)}</span> : null}
-                  {diskSpace?.modelsFreeBytes != null ? (
-                    <span title={diskSpace.modelsDir}>可用空间 {formatBytes(diskSpace.modelsFreeBytes)}</span>
-                  ) : null}
-                </div>
-              </div>
-              <div className="download-overview__actions">
-                {runningDownloads.length > 0 ? (
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    onClick={() => runningDownloads.forEach((item) => void pauseDownload(item.taskId))}
-                  >
-                    <PauseIcon size={12} />全部暂停
-                  </Button>
-                ) : null}
-                {pausedDownloads.length > 0 ? (
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    onClick={() => pausedDownloads.forEach((item) => void resumeDownload(item.taskId))}
-                  >
-                    <PlayIcon size={12} />全部继续
-                  </Button>
-                ) : null}
-              </div>
-            </div>
-            <div className="choice-list">
-              {downloadList.map((item) => {
-                const running = item.status === 'downloading' || item.status === 'starting' || item.status === 'verifying'
-                const stoppable = running || item.status === 'paused'
-                // 校验中不能暂停（哈希要重算），只给取消。
-                const pausable = item.status === 'downloading' || item.status === 'starting'
-                const retryable = item.status === 'cancelled' || item.status === 'error' || item.status === 'done'
-                return (
-                  <div key={item.taskId} className={`download-row${item.status === 'paused' ? ' download-row--paused' : ''}`}>
-                    <div className="download-row__head">
-                      <span className="truncate" title={item.req.repo || item.fileName}>
-                        {item.req.repo || item.fileName}
-                      </span>
-                      {item.req.downloadOnly ? <Badge tone="neutral">仅下载</Badge> : null}
-                      {item.status === 'done' ? <Badge tone="success">已下载</Badge>
-                        : item.status === 'error' ? <Badge tone="danger">失败</Badge>
-                        : item.status === 'cancelled' ? <Badge tone="warning">已取消</Badge>
-                        : item.status === 'paused' ? <Badge tone="warning">已暂停</Badge>
-                        : item.status === 'verifying' ? <Badge tone="accent">校验中</Badge>
-                        : <Badge tone="accent">{item.percent.toFixed(0)}%</Badge>}
-                    </div>
-                    <ProgressBar
-                      value={item.percent}
-                      tone={item.status === 'error' ? 'danger' : item.status === 'done' ? 'success' : item.status === 'paused' ? 'warning' : 'accent'}
-                    />
-                    <div className="download-row__head">
-                      <div className="download-row__meta">
-                        {item.req.repo ? <span title={item.fileName}>{item.fileName}</span> : null}
-                        <span>{formatBytes(item.received)}{item.total ? ` / ${formatBytes(item.total)}` : ''}</span>
-                        {item.status === 'downloading' ? (
-                          <><span>{speedText(item.speedBps)}</span><span>剩余 {etaText(item.etaSecs)}</span></>
-                        ) : null}
-                        {item.message ? <span>{item.message}</span> : null}
-                      </div>
-                      <div className="download-row__actions">
-                        {pausable ? (
-                          <Button size="sm" variant="ghost" onClick={() => void pauseDownload(item.taskId)}>
-                            <PauseIcon size={12} />暂停
-                          </Button>
-                        ) : null}
-                        {item.status === 'paused' ? (
-                          <Button size="sm" variant="outline" onClick={() => void resumeDownload(item.taskId)}>
-                            <PlayIcon size={12} />继续
-                          </Button>
-                        ) : null}
-                        {stoppable ? (
-                          <Button size="sm" variant="ghost" onClick={() => void cancelDownload(item.taskId)}>取消</Button>
-                        ) : null}
-                        {downloadOriginUrl(item.req) ? (
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            title={`复制来源链接：${downloadOriginUrl(item.req)}`}
-                            onClick={() => copyLink(downloadOriginUrl(item.req), '来源链接')}
-                          >
-                            <CopyIcon size={12} />复制链接
-                          </Button>
-                        ) : null}
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          title="打开该任务的下载文件夹"
-                          onClick={() => void ipc.openDownloadDir(item.fileName, item.req.downloadOnly).catch((e) => {
-                            toast('error', `打开文件夹失败：${errorMessage(e)}`)
-                          })}
-                        >
-                          <FolderIcon size={12} />文件夹
-                        </Button>
-                        {retryable ? (
-                          <Button size="sm" variant="ghost" onClick={() => retryDownload(item)}>
-                            <RefreshIcon size={12} />{item.status === 'done' ? '重新下载' : '继续下载'}
-                          </Button>
-                        ) : null}
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          title="删除该任务，并清理它留下的未完成文件"
-                          onClick={() => void removeDownload(item.taskId)}
-                        >
-                          <TrashIcon size={12} />
-                        </Button>
-                      </div>
-                    </div>
-                  </div>
-                )
-              })}
-            </div>
-          </div>
-        ) : null}
 
         {tab === 'providers' ? (
           <section className="models-section" aria-labelledby="provider-section-title">
@@ -1417,7 +1390,45 @@ export function ModelsView() {
                 <Button variant="primary" loading={onlineLoading} onClick={() => void searchOnline(onlineInput)}>
                   <SearchIcon size={14} />搜索
                 </Button>
+                <Button
+                  variant="ghost"
+                  className={netOpen ? 'online-net__trigger--open' : undefined}
+                  title="配置代理或 ModelScope 镜像站点地址"
+                  onClick={() => (netOpen ? setNetOpen(false) : openNetPanel())}
+                >
+                  <GlobeIcon size={14} />网络设置
+                </Button>
               </div>
+              {netOpen ? (
+                <div className="online-net">
+                  <label className="online-net__field">
+                    <span>ModelScope 站点</span>
+                    <input
+                      value={msBaseDraft}
+                      placeholder="默认 www.modelscope.cn，可填镜像 / 反代地址"
+                      onChange={(event) => setMsBaseDraft(event.target.value)}
+                      onKeyDown={(event) => { if (event.key === 'Enter') void saveNetSettings(msBaseDraft, proxyDraft) }}
+                    />
+                  </label>
+                  <label className="online-net__field">
+                    <span>HTTP 代理</span>
+                    <input
+                      value={proxyDraft}
+                      placeholder="如 http://127.0.0.1:7890，留空直连"
+                      onChange={(event) => setProxyDraft(event.target.value)}
+                      onKeyDown={(event) => { if (event.key === 'Enter') void saveNetSettings(msBaseDraft, proxyDraft) }}
+                    />
+                  </label>
+                  <div className="online-net__actions">
+                    <Button size="sm" variant="primary" loading={savingNet} onClick={() => void saveNetSettings(msBaseDraft, proxyDraft)}>保存并重试</Button>
+                    {(runtimeConfig.modelscopeBase || runtimeConfig.catalogProxy) ? (
+                      <Button size="sm" variant="ghost" onClick={() => { setMsBaseDraft(''); setProxyDraft(''); void saveNetSettings('', '') }}>
+                        恢复默认
+                      </Button>
+                    ) : null}
+                  </div>
+                </div>
+              ) : null}
             </div>
 
             {online.length === 0 && !onlineLoading ? (
@@ -1601,10 +1612,10 @@ export function ModelsView() {
                         仓库原始文件 · 仅下载 <span>可多选，点击切换勾选；不加入模型库</span>
                       </div>
                       <div className="link-resolve__variants">
-                        {resolved.files.map((file) => variantRow(file, { selected: selectedSet.has(file) }))}
+                        {resolved.files.map((file) => variantRow(file, { selected: selectedSet.has(file), downloaded: downloaded(file) }))}
                       </div>
                       <div className="link-resolve__summary">
-                        已选 {selectedFiles.length} 项 · {formatBytes(selectedBytes)} · 文件将保存到 ~/.foru/downloads
+                        已选 {effectiveSelected.length} 项 · {formatBytes(effectiveBytes)} · 文件将保存到 ~/.foru/downloads
                       </div>
                     </div>
                   ) : resolved.files.length > 1 ? (
@@ -1668,6 +1679,7 @@ export function ModelsView() {
                             <div className="link-resolve__variants">
                               {specialFiles.map((detail) => variantRow(detail.path, {
                                 selected: selectedSet.has(detail.path),
+                                downloaded: downloaded(detail.path),
                                 note: `${detail.label}：${detail.detail}`,
                                 recommended: detail.recommended,
                               }))}
@@ -1680,7 +1692,7 @@ export function ModelsView() {
                             {formatBytes(
                               resolved.fileSizes.reduce((sum, size) => sum + (size ?? 0), 0),
                             )}
-                            {selectedFiles.length > 0 ? ` · 已选 ${selectedFiles.length} 项 ${formatBytes(selectedBytes)}` : ''}
+                            {effectiveSelected.length > 0 ? ` · 已选 ${effectiveSelected.length} 项 ${formatBytes(effectiveBytes)}` : ''}
                           </div>
                         ) : null}
                       </>
@@ -1722,36 +1734,183 @@ export function ModelsView() {
               ) : null}
             </div>
 
-            {/* 悬浮底部下载栏：选中文件后才出现，点击下载后自动跳转「下载任务」。 */}
-            {resolved && !resolving && (selectedFiles.length > 0 || isBundleFormat(resolved.format)) ? (
+            {tab === 'resolve' && downloadList.length > 0 ? (
+              <div ref={dlSectionRef} className="view__section">
+                <div className="view__section-title">
+                  <span>下载任务</span>
+                  {downloadList.some((d) => d.status === 'done' || d.status === 'error' || d.status === 'cancelled') ? (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="download-clear"
+                      onClick={() => {
+                        downloadList
+                          .filter((d) => d.status === 'done' || d.status === 'error' || d.status === 'cancelled')
+                          .forEach((d) => void removeDownload(d.taskId))
+                      }}
+                    >
+                      <TrashIcon size={12} />清空已结束
+                    </Button>
+                  ) : null}
+                </div>
+                <div className="download-overview">
+                  <div className="download-overview__main">
+                    <div className="download-overview__title">
+                      <strong>{runningDownloads.length}</strong> 个进行中
+                      {pausedDownloads.length > 0 ? <span> · {pausedDownloads.length} 个已暂停</span> : null}
+                    </div>
+                    <div className="download-overview__meta">
+                      {aggregateSpeed > 0 ? <span>总速度 {speedText(aggregateSpeed)}</span> : <span>等待任务开始…</span>}
+                      {remainingBytes > 0 ? <span>剩余 {formatBytes(remainingBytes)} · {etaText(remainingSecs)}</span> : null}
+                      {diskSpace?.modelsFreeBytes != null ? (
+                        <span title={diskSpace.modelsDir}>可用空间 {formatBytes(diskSpace.modelsFreeBytes)}</span>
+                      ) : null}
+                    </div>
+                  </div>
+                  <div className="download-overview__actions">
+                    {runningDownloads.length > 0 ? (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => runningDownloads.forEach((item) => void pauseDownload(item.taskId))}
+                      >
+                        <PauseIcon size={12} />全部暂停
+                      </Button>
+                    ) : null}
+                    {pausedDownloads.length > 0 ? (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => pausedDownloads.forEach((item) => void resumeDownload(item.taskId))}
+                      >
+                        <PlayIcon size={12} />全部继续
+                      </Button>
+                    ) : null}
+                  </div>
+                </div>
+                <div className="choice-list">
+                  {downloadList.map((item) => {
+                    const running = item.status === 'downloading' || item.status === 'starting' || item.status === 'verifying'
+                    const stoppable = running || item.status === 'paused'
+                    // 校验中不能暂停（哈希要重算），只给取消。
+                    const pausable = item.status === 'downloading' || item.status === 'starting'
+                    const retryable = item.status === 'cancelled' || item.status === 'error' || item.status === 'done'
+                    return (
+                      <div key={item.taskId} className={`download-row${item.status === 'paused' ? ' download-row--paused' : ''}`}>
+                        <div className="download-row__head">
+                          <span className="truncate" title={item.req.repo || item.fileName}>
+                            {item.req.repo || item.fileName}
+                          </span>
+                          {item.req.downloadOnly ? <Badge tone="neutral">仅下载</Badge> : null}
+                          {item.status === 'done' ? <Badge tone="success">已下载</Badge>
+                            : item.status === 'error' ? <Badge tone="danger">失败</Badge>
+                            : item.status === 'cancelled' ? <Badge tone="warning">已取消</Badge>
+                            : item.status === 'paused' ? <Badge tone="warning">已暂停</Badge>
+                            : item.status === 'verifying' ? <Badge tone="accent">校验中</Badge>
+                            : <Badge tone="accent">{item.percent.toFixed(0)}%</Badge>}
+                        </div>
+                        <ProgressBar
+                          value={item.percent}
+                          tone={item.status === 'error' ? 'danger' : item.status === 'done' ? 'success' : item.status === 'paused' ? 'warning' : 'accent'}
+                        />
+                        <div className="download-row__head">
+                          <div className="download-row__meta">
+                            {item.req.repo ? <span title={item.fileName}>{item.fileName}</span> : null}
+                            <span>{formatBytes(item.received)}{item.total ? ` / ${formatBytes(item.total)}` : ''}</span>
+                            {item.status === 'downloading' ? (
+                              <><span>{speedText(item.speedBps)}</span><span>剩余 {etaText(item.etaSecs)}</span></>
+                            ) : null}
+                            {item.message ? <span>{item.message}</span> : null}
+                          </div>
+                          <div className="download-row__actions">
+                            {pausable ? (
+                              <Button size="sm" variant="ghost" onClick={() => void pauseDownload(item.taskId)}>
+                                <PauseIcon size={12} />暂停
+                              </Button>
+                            ) : null}
+                            {item.status === 'paused' ? (
+                              <Button size="sm" variant="outline" onClick={() => void resumeDownload(item.taskId)}>
+                                <PlayIcon size={12} />继续
+                              </Button>
+                            ) : null}
+                            {stoppable ? (
+                              <Button size="sm" variant="ghost" onClick={() => void cancelDownload(item.taskId)}>取消</Button>
+                            ) : null}
+                            {downloadOriginUrl(item.req) ? (
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                title={`复制来源链接：${downloadOriginUrl(item.req)}`}
+                                onClick={() => copyLink(downloadOriginUrl(item.req), '来源链接')}
+                              >
+                                <CopyIcon size={12} />复制链接
+                              </Button>
+                            ) : null}
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              title="打开该任务的下载文件夹"
+                              onClick={() => void ipc.openDownloadDir(item.fileName, item.req.downloadOnly).catch((e) => {
+                                toast('error', `打开文件夹失败：${errorMessage(e)}`)
+                              })}
+                            >
+                              <FolderIcon size={12} />文件夹
+                            </Button>
+                            {retryable ? (
+                              <Button size="sm" variant="ghost" onClick={() => retryDownload(item)}>
+                                <RefreshIcon size={12} />{item.status === 'done' ? '重新下载' : '继续下载'}
+                              </Button>
+                            ) : null}
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              title="删除该任务，并清理它留下的未完成文件"
+                              onClick={() => void removeDownload(item.taskId)}
+                            >
+                              <TrashIcon size={12} />
+                            </Button>
+                          </div>
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              </div>
+            ) : null}
+
+            {/* 悬浮底部下载栏：有可下载的新选中文件才出现；计数只算未下载/未排队的新选中项。 */}
+            {resolved && !resolving && (effectiveSelected.length > 0 || isBundleFormat(resolved.format)) ? (
               <div className="dl-floatbar" role="toolbar" aria-label="下载操作">
                 <div className="dl-floatbar__info">
                   {isBundleFormat(resolved.format)
                     ? <strong>完整模型目录 · {resolved.files.length} 个文件</strong>
-                    : <strong>已选 {selectedFiles.length} 项{selectedBytes > 0 ? ` · ${formatBytes(selectedBytes)}` : ''}</strong>}
+                    : <strong>已选 {effectiveSelected.length} 项{effectiveBytes > 0 ? ` · ${formatBytes(effectiveBytes)}` : ''}</strong>}
                   <span className="muted">{!resolved.supported || linkMode === 'files' ? '仅下载文件，不加入模型库' : '下载后加入模型库'}</span>
                 </div>
                 <div className="dl-floatbar__actions">
-                  {!isBundleFormat(resolved.format) && selectedFiles.length > 0 ? (
+                  {!isBundleFormat(resolved.format) && effectiveSelected.length > 0 ? (
                     <Button size="sm" variant="ghost" onClick={() => setSelectedFiles([])}>清空</Button>
                   ) : null}
                   {resolved.supported && !isBundleFormat(resolved.format) ? (
                     <Button size="sm" variant="ghost" loading={linkMode === 'files' && preparingResolved}
-                      onClick={() => void (async () => { if (await downloadResolved(false, true)) setTab('tasks') })()}>
+                      onClick={() => void (async () => { if (await downloadResolved(false, true)) { setTab('resolve'); scrollToDownloads() } })()}>
                       仅下载，不入库
                     </Button>
                   ) : null}
                   {resolved.supported && !isBundleFormat(resolved.format) && projectorFiles.length > 0 ? (
-                    <Button size="sm" variant="outline" disabled={selectedMainFiles.length === 0} loading={preparingResolved}
-                      onClick={() => void (async () => { if (await downloadResolved(true)) setTab('tasks') })()}>
-                      主模型+投影{projectorBytes > 0 ? ` +${formatBytes(projectorBytes)}` : ''}
+                    <Button size="sm" variant="outline" loading={preparingResolved}
+                      disabled={effectiveMainFiles.length === 0
+                        && !(hasDownloadedMain && projectorFiles.some((file) => !downloaded(file) && !isQueued(file)))}
+                      onClick={() => void (async () => { if (await downloadResolved(true)) { setTab('resolve'); scrollToDownloads() } })()}>
+                      {effectiveMainFiles.length > 0 ? '主模型+投影' : '补下投影'}
+                      {projectorBytes > 0 ? ` +${formatBytes(projectorBytes)}` : ''}
                     </Button>
                   ) : null}
                   <Button size="sm" variant="primary" loading={preparingResolved}
                     disabled={isBundleFormat(resolved.format) ? !resolved.supported : !canDownloadSelected}
-                    onClick={() => void (async () => { if (await downloadResolved(false)) setTab('tasks') })()}>
+                    onClick={() => void (async () => { if (await downloadResolved(false)) { setTab('resolve'); scrollToDownloads() } })()}>
                     <DownloadIcon size={13} />
-                    {isBundleFormat(resolved.format) ? '下载完整模型目录' : `下载所选（${selectedFiles.length}）`}
+                    {isBundleFormat(resolved.format) ? '下载完整模型目录' : `下载所选（${effectiveSelected.length}）`}
                   </Button>
                 </div>
               </div>
@@ -1767,6 +1926,7 @@ export function ModelsView() {
                 <AlertIcon size={15} />
                 <span>{onlineError}</span>
                 {onlineQuery ? <Button size="sm" variant="ghost" onClick={() => void searchOnline(onlineQuery)}><RefreshIcon size={13} />重试</Button> : null}
+                <Button size="sm" variant="ghost" onClick={openNetPanel}><GlobeIcon size={13} />网络设置</Button>
               </div>
             ) : visibleOnline.length === 0 ? (
               <EmptyState

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { errorMessage, ipc } from '../lib/ipc'
 import { phaseLabel } from '../lib/servicePhase'
+import { formatBytes } from '../lib/utils'
 import type { CheckItem, DiagnosticsExport, RequestTrace, SelfCheck, ServiceStatus } from '../lib/types'
 import { useModelsStore } from '../stores/models'
 import { useUiStore } from '../stores/ui'
@@ -282,8 +283,29 @@ export function DiagnosticsView() {
                 <CpuIcon size={15} className="diag-engine__icon" />
                 <span className="diag-engine__label">当前模型</span>
                 <strong className="diag-engine__name" title={engineModel ?? undefined}>{engineModel ?? '尚未加载模型'}</strong>
-                <span className="diag-engine__meta">{report.engine.backend ?? '未选择引擎'} · {engineLabel}</span>
+                <span className="diag-engine__meta">
+                  {report.engine.backend ?? '未选择引擎'} · {engineLabel}
+                  {report.engine.activeCtx ? ` · 窗口 ${Math.round(report.engine.activeCtx / 1024)}K` : ''}
+                </span>
                 <span className={`status-dot status-dot--${report.engine.state === 'ready' ? 'ready' : report.engine.state === 'error' ? 'error' : 'idle'}`} />
+              </div>
+              {/* 本机硬件概览：自检本来就采集了这些数据，此前没有展示。 */}
+              <div className="diag-hw">
+                <div className="diag-hw__row">
+                  <span>芯片</span>
+                  <strong title={report.hw.cpuBrand || undefined}>{report.hw.cpuBrand || report.arch}</strong>
+                  <em>{report.hw.cpuCores} 核</em>
+                </div>
+                <div className="diag-hw__row">
+                  <span>内存</span>
+                  <strong>{formatBytes(report.hw.totalMemoryBytes)}</strong>
+                  <em>可用 {formatBytes(report.hw.availableMemoryBytes)}</em>
+                </div>
+                <div className="diag-hw__row">
+                  <span>可分配给模型</span>
+                  <strong>{formatBytes(report.hw.usableMemoryBytes)}</strong>
+                  <em>推荐 {report.hw.recommendedTierGb}GB 档</em>
+                </div>
               </div>
               <div className="diag-services">
                 {([
@@ -300,7 +322,8 @@ export function DiagnosticsView() {
               </div>
               <div className="diag-environment__foot">
                 <span><CheckIcon size={12} />数据库{report.dbOk ? '可写' : '异常'}</span>
-                <span><CpuIcon size={12} />{report.arch}</span>
+                <span><CpuIcon size={12} />{report.hw.appleSilicon ? 'Apple Silicon' : report.arch}</span>
+                <span><InfoIcon size={12} />{report.hw.osName} {report.hw.osVersion}</span>
               </div>
             </section>
           </div>

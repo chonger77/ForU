@@ -1069,6 +1069,10 @@ export interface RuntimeConfig {
   githubProxy: string
   /** HF 下载是否优先走 hf-mirror.com（关闭时直连优先，镜像仍作兜底） */
   hfPreferMirror: boolean
+  /** ModelScope 站点地址（官方或私有镜像/反代），留空走 www.modelscope.cn */
+  modelscopeBase: string
+  /** 在线目录搜索/解析的 HTTP/SOCKS 代理（如 http://127.0.0.1:7890），留空直连 */
+  catalogProxy: string
   mistralrsVersion: string
   mlxVersion: string
   /** mlx-vlm 版本锁定：留空跟随内置下限（0.8.4+）；可填 GitHub 分支地址 */

@@ -16,7 +16,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use crate::constants::{
     DOWNLOAD_CHUNK_BYTES, DOWNLOAD_CONCURRENCY, DOWNLOAD_LARGE_FILE_BYTES, DOWNLOAD_PROBE_TIMEOUT_SECS,
     DOWNLOAD_PROGRESS_MS, DOWNLOAD_SEGMENTS, DOWNLOAD_SEGMENTS_LARGE, DOWNLOAD_SEGMENTS_MAX,
-    DOWNLOAD_SEGMENT_MIN_BYTES, HF_ENDPOINT, HF_MIRROR_ENDPOINT, MODELSCOPE_WEB, USER_AGENT,
+    DOWNLOAD_SEGMENT_MIN_BYTES, HF_ENDPOINT, HF_MIRROR_ENDPOINT, USER_AGENT,
 };
 use crate::error::{AppError, AppResult};
 use crate::infra::db::{self, Db};
@@ -652,8 +652,10 @@ fn build_endpoints(req: &DownloadRequest) -> Vec<String> {
             .map(|seg| urlencoding::encode(seg).into_owned())
             .collect::<Vec<_>>()
             .join("/");
+        // 用户在网络设置里改过 ModelScope 站点地址时，下载直链一并跟随。
         out.push(format!(
-            "{MODELSCOPE_WEB}/{encoded_repo}/resolve/{}/{}",
+            "{}/{encoded_repo}/resolve/{}/{}",
+            crate::engine::catalog::ms_web_root(),
             urlencoding::encode(revision),
             encoded_file
         ));
@@ -1760,7 +1762,7 @@ fn source_url_of(req: &DownloadRequest) -> Option<String> {
     }
     let source = req.source.as_deref().unwrap_or("hf").to_ascii_lowercase();
     Some(if source == "modelscope" {
-        format!("https://www.modelscope.cn/models/{repo}")
+        format!("{}/{repo}", crate::engine::catalog::ms_web_root())
     } else {
         format!("https://huggingface.co/{repo}")
     })

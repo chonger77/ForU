@@ -172,6 +172,32 @@ pub fn downgrade_ctx(ctx: u64) -> u64 {
     (ctx / 2).max(4096)
 }
 
+/// 按真实 KV 形状把请求窗口压回内存预算内：
+/// 预算 = 可用内存 − 权重×1.3，窗口向下取 2 的幂、下限 512。
+/// 用户手填超大窗口（如 12B 模型填 262K）时，KV 会吃掉十几 GB 统一内存，
+/// 加载期换页风暴能把几十秒的加载拖成几分钟——这里提前封顶。
+pub fn cap_ctx_by_kv_budget(
+    requested: u64,
+    kv_bytes_per_token: u64,
+    weight_bytes: u64,
+    usable_bytes: u64,
+) -> u64 {
+    if kv_bytes_per_token == 0 || requested == 0 {
+        return requested;
+    }
+    let weight_req = (weight_bytes as f64 * WEIGHT_OVERHEAD).ceil() as u64;
+    let budget = usable_bytes.saturating_sub(weight_req);
+    let max_ctx = budget / kv_bytes_per_token;
+    if max_ctx >= requested {
+        return requested;
+    }
+    let mut cap = 512u64;
+    while cap.saturating_mul(2) <= max_ctx {
+        cap *= 2;
+    }
+    cap.min(requested).max(512)
+}
+
 /// 模型权重所需内存 = 权重 × 1.3 + KV 缓存。
 pub fn required_bytes(weight_bytes: u64, kv_bytes: u64) -> u64 {
     (weight_bytes as f64 * WEIGHT_OVERHEAD).ceil() as u64 + kv_bytes
@@ -437,6 +463,22 @@ mod tests {
         // 未知大小/未知可用内存时保守回退，不 panic。
         assert_eq!(choose_ctx_tier(0, 0), DEFAULT_CTX);
         assert_eq!(choose_ctx_tier((2.0 * GIB as f64) as u64, 0), DEFAULT_CTX);
+    }
+
+    #[test]
+    fn cap_ctx_by_kv_budget_clamps_oversized_windows() {
+        // 复现用户场景：12GB 权重、KV 96KB/token（48层×8头×128维×2），可用 18GB。
+        // 预算 = 18G − 15.6G = 2.4G → 最多 ~26K token → 2 的幂封顶 16384。
+        let kv_per_token = 48 * 8 * 128 * 2;
+        let weight = (12.0 * GIB as f64) as u64;
+        let usable = (18.0 * GIB as f64) as u64;
+        assert_eq!(cap_ctx_by_kv_budget(262144, kv_per_token, weight, usable), 16384);
+        // 预算充裕时不动用户窗口。
+        assert_eq!(cap_ctx_by_kv_budget(32768, kv_per_token, weight, (40.0 * GIB as f64) as u64), 32768);
+        // 权重本身就超预算：压到下限 512，而不是 0。
+        assert_eq!(cap_ctx_by_kv_budget(262144, kv_per_token, weight, (14.0 * GIB as f64) as u64), 512);
+        // 未知 KV 形状（0）原样放行，交给旧估算。
+        assert_eq!(cap_ctx_by_kv_budget(262144, 0, weight, usable), 262144);
     }
 
     #[test]

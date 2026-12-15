@@ -20,6 +20,14 @@ export function LoadingProgress() {
   const stage = useModelsStore((s) => s.engine.loadingStage)
   const total = useModelsStore((s) => s.engine.loadingTotal)
   const loadingSinceMs = useModelsStore((s) => s.engine.loadingSinceMs)
+  const stopEngine = useModelsStore((s) => s.stopEngine)
+  const [aborting, setAborting] = useState(false)
+
+  /** 兜底中断：加载再慢用户也不该只能干等，点一下即停引擎并释放。 */
+  const abort = () => {
+    setAborting(true)
+    void stopEngine().finally(() => setAborting(false))
+  }
 
   const [elapsed, setElapsed] = useState(0)
   useEffect(() => {
@@ -71,6 +79,16 @@ export function LoadingProgress() {
       <span className="loading-progress__elapsed">
         {shownElapsed > 0 ? `${shownElapsed}s` : ''}
       </span>
+
+      <button
+        type="button"
+        className="loading-progress__abort"
+        title="中断加载：停止推理引擎并释放内存"
+        disabled={aborting}
+        onClick={abort}
+      >
+        {aborting ? '中断中…' : '中断加载'}
+      </button>
     </div>
   )
 }

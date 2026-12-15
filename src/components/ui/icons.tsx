@@ -58,9 +58,11 @@ export const PanelRightIcon = (p: IconProps) => (
   </svg>
 )
 
+/** 标准发送纸飞机（斜向右上），符合主流聊天产品的发送语义。 */
 export const SendIcon = (p: IconProps) => (
   <svg {...base(p)}>
-    <path d="M12 19V5M5 12l7-7 7 7" />
+    <path d="M21.5 2.5 11 13" strokeLinejoin="round" />
+    <path d="M21.5 2.5 15 21.5 11 13 2.5 9z" strokeLinejoin="round" />
   </svg>
 )
 

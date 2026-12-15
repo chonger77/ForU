@@ -58,6 +58,10 @@ export const ComposerQueue = memo(function ComposerQueue() {
         >
           <span className="cqueue__count">{queued.length}</span>
           <span className="cqueue__label">条排队中</span>
+          {/* 收起态直接预览队首内容：多条排队时不用展开也知道下一条发的是哪句。 */}
+          {!open ? (
+            <span className="cqueue__preview">{queued[0]?.content || '（仅图片/附件）'}</span>
+          ) : null}
           <ChevronDownIcon size={13} className="cqueue__chevron" />
         </button>
         <span className="cqueue__head-actions">

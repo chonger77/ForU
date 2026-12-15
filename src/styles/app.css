@@ -64,6 +64,23 @@ button {
 
 button:disabled { cursor: default; }
 
+/* 光标卫生：可点击元素不分标签一律小手。WebKit 下「可选中文字」默认显示 I 型
+   光标、普通 div 默认箭头，非 button 标签的点击目标必须显式纠正，否则用户
+   无法从光标判断哪里能点。disabled 语义（aria-disabled）回落到箭头。 */
+[role='button']:not([aria-disabled='true']),
+[role='tab']:not([aria-disabled='true']),
+[role='menuitem'],
+[role='radio'],
+[role='switch'],
+summary {
+  cursor: pointer;
+}
+
+[role='button'][aria-disabled='true'],
+[role='tab'][aria-disabled='true'] {
+  cursor: default;
+}
+
 a {
   color: var(--color-accent-strong);
   text-decoration: none;
@@ -149,11 +166,14 @@ img { display: block; max-width: 100%; }
 
 .sb-dock--flyout { overflow: visible; }
 
+/* 浮层侧栏从窗口左缘 (left:0) 起覆盖窄轨：窄轨本身透明、露出的是
+   更深的窗口底色，若浮层让开这块，悬浮时会先看到一条深色带再看到
+   侧栏，像两层面板。覆盖后与停靠态视觉一致。 */
 .sb-dock--flyout .sidebar {
   position: absolute;
   top: 0;
   bottom: 0;
-  left: var(--rail-width);
+  left: 0;
   width: var(--sidebar-width);
   z-index: 80;
   box-shadow: var(--shadow-float);
@@ -411,6 +431,33 @@ img { display: block; max-width: 100%; }
   opacity: 1;
 }
 
+/* 多选态：整行强制单行、紧凑排布，控件不再折行叠字。
+   「全选」文案固定（勾选态由 checkbox 表达），配合 min-width 让
+   268px 侧栏里全选 + 计数 + 移入分组 + 三个工具图标一行放得下。 */
+.side-recent-head--select {
+  gap: 4px;
+  padding: 0 2px 0 4px;
+  min-width: 0;
+}
+
+.side-recent-head--select > * {
+  min-width: 0;
+}
+
+.side-recent-head--select .selectbar__check {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  padding: 3px 4px;
+  border-radius: var(--radius-xs);
+}
+
+.side-recent-head--select .selectbar__check:hover { background: var(--color-bg-hover); }
+.side-recent-head--select .selectbar__count { flex: 0 0 auto; white-space: nowrap; font-size: 10.5px; }
+.side-recent-head--select .selectbar__move { flex: 0 0 auto; }
+.side-recent-head--select .selectbar__move-btn { white-space: nowrap; }
+.side-recent-head--select .side-recent-head__tools { flex: 0 0 auto; gap: 0; }
+.side-recent-head--select .side-recent-head__tools .btn--icon { width: 24px; }
+
 .sidebar__empty {
   padding: 22px 12px;
   text-align: center;
@@ -419,7 +466,25 @@ img { display: block; max-width: 100%; }
   line-height: 1.7;
 }
 
-.sidebar__list { display: flex; flex-direction: column; gap: 1px; }
+/* 「最近」的子会话列表：与分组子列表同一套父子语言——
+   左侧引导线 + 缩进，让标题文字与「最近」标题对齐成层级。 */
+.sidebar__list {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding-left: 14px;
+}
+
+.sidebar__list::before {
+  content: '';
+  position: absolute;
+  left: 7px;
+  top: 2px;
+  bottom: 6px;
+  width: 1px;
+  background: var(--color-border-subtle);
+}
 
 .side-more {
   width: 100%;
@@ -462,16 +527,39 @@ img { display: block; max-width: 100%; }
   color: var(--color-text-primary);
 }
 
+/* 选中态：柔和蓝底 + 贴左缘的胶囊指示条。指示条随高度动画渐显，
+   与 hover（中性灰底）、多选（描边）三种状态层次分明互不混淆。 */
 .session-item--active,
 .side-session--active {
   background: var(--color-accent-soft);
   color: var(--color-text-primary);
-  box-shadow: inset 0 0 0 1px var(--color-accent-border);
 }
 
+.session-item--active .session-item__title,
+.side-session--active .side-session__title {
+  font-weight: 600;
+}
+
+.session-item--active::before,
+.side-session--active::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 3px;
+  height: 60%;
+  border-radius: var(--radius-pill);
+  background: var(--color-accent);
+  transition: height var(--duration-base) var(--ease-out);
+}
+
+/* 多选勾选态：中性底 + 细描边，刻意区别于「正在查看」的蓝底，
+   避免批量操作时分不清哪条是当前会话。 */
 .session-item--selected,
 .side-session--selected {
-  background: var(--color-accent-soft);
+  background: var(--color-surface-2);
+  box-shadow: inset 0 0 0 1px var(--color-border-default);
 }
 
 .session-item__main,
@@ -522,7 +610,7 @@ img { display: block; max-width: 100%; }
   transition: opacity var(--duration-fast) var(--ease-out);
 }
 
-.side-session--active .side-session__time { opacity: 1; }
+.side-session--active .side-session__time { opacity: 0.6; }
 
 .side-session:hover .side-session__time,
 .side-session--active:hover .side-session__time { opacity: 0; }
@@ -685,23 +773,35 @@ img { display: block; max-width: 100%; }
 .side-group-menu button:hover { background: var(--color-bg-hover); color: var(--color-text-primary); }
 .side-group-menu__danger:hover { background: var(--color-danger-soft); color: var(--color-danger); }
 
-/* 子会话：缩进 + 一条贯穿的引导线，父子关系一眼可读 */
+/* 子会话：缩进加深，竖向引导线与折叠箭头同轴；每行再接一段横向
+   连接线指到行首，父子层级按树形结构一眼可读 */
 .side-group-folder__children {
   position: relative;
   display: flex;
   flex-direction: column;
   gap: 1px;
-  padding-left: 18px;
-  margin-top: 1px;
+  padding-left: 26px;
+  margin-top: 2px;
+  padding-bottom: 2px;
 }
 
 .side-group-folder__children::before {
   content: '';
   position: absolute;
-  left: 7px;
-  top: 1px;
-  bottom: 5px;
+  left: 13px;
+  top: 2px;
+  bottom: 6px;
   width: 1px;
+  background: var(--color-border-default);
+}
+
+.side-group-folder__children .side-session--nested::after {
+  content: '';
+  position: absolute;
+  left: -13px;
+  top: 50%;
+  width: 12px;
+  height: 1px;
   background: var(--color-border-default);
 }
 
@@ -846,8 +946,24 @@ img { display: block; max-width: 100%; }
   gap: 10px;
   height: var(--topbar-height);
   padding: 0 18px 0 22px;
-  /* 主区与检查器顶栏共用同一条极细分割线，拉齐跨栏顶线。 */
+}
+
+/* 内容页顶栏保留分割线；对话页头部不再画底线，与消息流自然衔接。 */
+.view-header {
   border-bottom: 1px solid var(--color-border-subtle);
+}
+
+/* 对话头部下方的渐隐蒙版：消息滚动到头部边界时逐渐淡出而非被硬生生截断，
+   用光影（而非线条）区分头部与消息流两个区域。 */
+.chat-header::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 100%;
+  height: 28px;
+  pointer-events: none;
+  background: linear-gradient(180deg, var(--color-bg-base) 0%, transparent 100%);
 }
 
 .chat-header__title-group {
@@ -863,14 +979,43 @@ img { display: block; max-width: 100%; }
 .fu-shell--no-sessions .chat-header,
 .fu-shell--no-sessions .view-header { padding-left: 32px; }
 
+.chat-header__title-line {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
 .chat-header__title {
-  font-size: var(--text-sm);
+  min-width: 0;
+  font-size: var(--text-lg);
   font-weight: 600;
   letter-spacing: var(--tracking-tight);
   color: var(--color-text-primary);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  /* 双击即重命名：可点击目标必须小手，且不允许出现选字 I 型光标。 */
+  cursor: pointer;
+  user-select: none;
+}
+
+/* 标题右侧编辑入口：常显但低饱和，悬停提亮；单击即进入重命名。 */
+.chat-header__title-edit {
+  flex: 0 0 auto;
+  width: 22px;
+  height: 22px;
+  display: grid;
+  place-items: center;
+  border-radius: var(--radius-sm);
+  color: var(--color-text-muted);
+  opacity: 0.65;
+}
+
+.chat-header__title-edit:hover {
+  opacity: 1;
+  color: var(--color-text-primary);
+  background: var(--color-bg-hover);
 }
 
 .chat-header__lineage {
@@ -889,19 +1034,50 @@ img { display: block; max-width: 100%; }
 .chat-header__lineage:hover { color: var(--color-accent-strong); }
 .chat-header__lineage span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-/* 双击标题进入内联重命名：与标题同字号，仅留一条基线。 */
+/* 内联重命名编辑态：带背景框 + 保存按钮，与顶栏高度贴合。
+   宽度跟随输入内容（input 的 size 由 draft 长度驱动），不再整幅撑开。 */
+.chat-header__title-editbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  align-self: flex-start;
+  max-width: 360px;
+  padding: 3px 5px 3px 10px;
+  background: var(--color-surface-2);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-sm);
+}
+
+.chat-header__title-editbox:focus-within {
+  border-color: var(--color-accent-border);
+}
+
 .chat-header__title-input {
-  width: 100%;
-  max-width: 320px;
-  font-size: var(--text-sm);
+  flex: 1;
+  min-width: 0;
+  font-size: var(--text-lg);
   font-weight: 600;
   color: var(--color-text-primary);
   background: transparent;
   border: none;
-  border-bottom: 1px solid var(--color-accent);
   outline: none;
-  padding: 0 0 1px;
+  padding: 0;
 }
+
+.chat-header__title-edit-confirm {
+  flex: 0 0 auto;
+  width: 22px;
+  height: 22px;
+  display: grid;
+  place-items: center;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-success);
+  cursor: pointer;
+}
+
+.chat-header__title-edit-confirm:hover { background: var(--color-bg-hover); }
 
 .chat-header__tools { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }
 

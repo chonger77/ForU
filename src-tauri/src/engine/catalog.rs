@@ -6,11 +6,79 @@
 use serde_json::Value;
 
 use crate::constants::{
-    HF_ENDPOINT, HF_MIRROR_ENDPOINT, MODELSCOPE_API, ONLINE_CATALOG_LIMIT,
-    ONLINE_CATALOG_TIMEOUT_SECS,
+    HF_ENDPOINT, HF_MIRROR_ENDPOINT, ONLINE_CATALOG_LIMIT, ONLINE_CATALOG_TIMEOUT_SECS,
 };
 use crate::error::{AppError, AppResult};
 use crate::types::OnlineModel;
+
+/// ModelScope 站点 origin：用户在「运行时中心 / 发现页网络设置」里手填的地址优先
+/// （支持私有镜像或反代站点），留空或非法时回退官方 www.modelscope.cn。
+/// 接受三种写法：站点 origin、带 /models 的 web 根、完整 API 根——统一归一成站点 origin。
+pub fn ms_site_base() -> String {
+    let configured = crate::engine::registry::runtime_config()
+        .read()
+        .map(|cfg| cfg.modelscope_base.trim().trim_end_matches('/').to_string())
+        .unwrap_or_default();
+    if configured.is_empty() {
+        return "https://www.modelscope.cn".into();
+    }
+    // 只接受 http/https，其余视为无效回退官方，避免拼出畸形 URL。
+    if !configured.starts_with("http://") && !configured.starts_with("https://") {
+        return "https://www.modelscope.cn".into();
+    }
+    let site = configured
+        .trim_end_matches("/api/v1/models")
+        .trim_end_matches("/models")
+        .trim_end_matches('/');
+    site.parse::<reqwest::Url>().map(|_| site.to_string()).unwrap_or_else(|_| "https://www.modelscope.cn".into())
+}
+
+/// ModelScope API 根（搜索 / 仓库文件列举）。
+pub fn ms_api_root() -> String {
+    format!("{}/api/v1/models", ms_site_base())
+}
+
+/// ModelScope 权重 resolve 根（下载直链与源页面）。
+pub fn ms_web_root() -> String {
+    format!("{}/models", ms_site_base())
+}
+
+/// 目录请求客户端：配置了代理时按代理重建（同地址缓存复用），否则原样返回。
+pub fn http_with_proxy(default: &reqwest::Client) -> reqwest::Client {
+    let proxy = crate::engine::registry::runtime_config()
+        .read()
+        .map(|cfg| cfg.catalog_proxy.trim().to_string())
+        .unwrap_or_default();
+    if proxy.is_empty() {
+        return default.clone();
+    }
+    static CACHE: std::sync::Mutex<Option<(String, reqwest::Client)>> = std::sync::Mutex::new(None);
+    if let Ok(guard) = CACHE.lock() {
+        if let Some((cached, client)) = guard.as_ref() {
+            if cached == &proxy {
+                return client.clone();
+            }
+        }
+    }
+    let built = reqwest::Proxy::all(&proxy)
+        .and_then(|proxy| {
+            reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(15))
+                .user_agent(crate::constants::USER_AGENT)
+                .proxy(proxy)
+                .build()
+        })
+        .map(|client| {
+            if let Ok(mut guard) = CACHE.lock() {
+                *guard = Some((proxy.clone(), client.clone()));
+            }
+            client
+        });
+    built.unwrap_or_else(|error| {
+        log::warn!("目录代理 {proxy} 无效，回退直连：{error}");
+        default.clone()
+    })
+}
 
 /// HF API 的 repo id 必须保留 `/` 作为路径分隔符：
 /// `urlencoding::encode("owner/name")` 会得到 `owner%2Fname`，
@@ -141,7 +209,8 @@ pub async fn search_modelscope(http: &reqwest::Client, query: &str, page: u32) -
     let q = urlencoding::encode(query.trim());
     let page = page.max(1);
     let url = format!(
-        "{MODELSCOPE_API}?Query={q}&PageSize={ONLINE_CATALOG_LIMIT}&PageNumber={page}&SortBy=Downloads&SortOrder=desc"
+        "{}?Query={q}&PageSize={ONLINE_CATALOG_LIMIT}&PageNumber={page}&SortBy=Downloads&SortOrder=desc",
+        ms_api_root()
     );
     let value = fetch_json(http, &url).await?;
     let items = value
@@ -231,7 +300,8 @@ pub async fn hf_gguf_files(http: &reqwest::Client, repo: &str) -> AppResult<Vec<
 pub async fn modelscope_gguf_files(http: &reqwest::Client, repo: &str) -> AppResult<Vec<String>> {
     let encoded = urlencoding::encode(repo);
     let url = format!(
-        "{MODELSCOPE_API}/{encoded}/repo/files?Revision=master&Recursive=true"
+        "{}/{encoded}/repo/files?Revision=master&Recursive=true",
+        ms_api_root()
     );
     let value = fetch_json(http, &url).await?;
     let items = value
@@ -307,7 +377,8 @@ pub async fn repo_files(
     if source == "modelscope" {
         let encoded = urlencoding::encode(repo);
         let url = format!(
-            "{MODELSCOPE_API}/{encoded}/repo/files?Revision={}&Recursive=true",
+            "{}/{encoded}/repo/files?Revision={}&Recursive=true",
+            ms_api_root(),
             urlencoding::encode(rev)
         );
         let value = fetch_json(http, &url).await?;
@@ -385,7 +456,8 @@ pub async fn fetch_model_config(
     let value = if source == "modelscope" {
         let encoded = urlencoding::encode(repo);
         let url = format!(
-            "https://www.modelscope.cn/models/{encoded}/resolve/{}/config.json",
+            "{}/{encoded}/resolve/{}/config.json",
+            ms_web_root(),
             urlencoding::encode(rev)
         );
         fetch_json(http, &url).await.ok()
@@ -428,24 +500,43 @@ pub async fn search(
             }
         }
     );
-    // 先记录是否失败，再消费结果（避免部分移动）。
-    let hf_failed = hf_res.is_err();
-    let ms_failed = ms_res.is_err();
+    // 一次性消费两个结果：成功侧并入列表，失败侧留下方字符串用于错误提示。
     let mut out = Vec::new();
-    if let Ok(mut v) = hf_res {
-        out.append(&mut v);
-    }
-    if let Ok(mut v) = ms_res {
-        out.append(&mut v);
-    }
-    // 已启用来源全部失败且无任何结果时返回明确错误。
+    let hf_error = match hf_res {
+        Ok(mut v) => {
+            out.append(&mut v);
+            None
+        }
+        Err(error) => Some(error.to_string()),
+    };
+    let ms_error = match ms_res {
+        Ok(mut v) => {
+            out.append(&mut v);
+            None
+        }
+        Err(error) => Some(error.to_string()),
+    };
+    // 已启用来源全部失败且无任何结果时返回明确错误，并带上各来源的失败原因，
+    // 让用户能区分「网络不通」与「ModelScope 单独挂了」，并知道可以配代理。
     let hf_enabled = source == "hf" || source == "both";
     let ms_enabled = source == "modelscope" || source == "both";
-    let all_failed = (!hf_enabled || hf_failed) && (!ms_enabled || ms_failed);
+    let all_failed = (!hf_enabled || hf_error.is_some()) && (!ms_enabled || ms_error.is_some());
     if out.is_empty() && all_failed {
-        return Err(AppError::Http(
-            "在线目录查询失败，请检查网络或稍后重试".into(),
-        ));
+        let mut reasons: Vec<String> = Vec::new();
+        if hf_enabled {
+            if let Some(reason) = hf_error {
+                reasons.push(format!("Hugging Face：{reason}"));
+            }
+        }
+        if ms_enabled {
+            if let Some(reason) = ms_error {
+                reasons.push(format!("ModelScope：{reason}"));
+            }
+        }
+        return Err(AppError::Http(format!(
+            "在线目录查询失败（{}）。可在搜索栏右侧「网络设置」填写代理地址或 ModelScope 站点地址后重试",
+            reasons.join("；")
+        )));
     }
     Ok(out)
 }

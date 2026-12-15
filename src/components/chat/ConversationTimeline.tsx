@@ -91,13 +91,14 @@ export function ConversationTimeline() {
           ))}
         </button>
         <div className="ctimeline__list" key={currentId ?? 'none'}>
-          {turns.map((turn) => (
+          {turns.map((turn, i) => (
             <button
               key={turn.id}
               type="button"
+              style={{ '--i': i } as CSSProperties}
               className={`ctimeline__item${activeId === turn.id ? ' ctimeline__item--active' : ''}`}
               onMouseEnter={() => setActiveId(turn.id)}
-              onClick={() => { requestJump(turn.id); setOpen(false) }}
+              onClick={() => requestJump(turn.id)}
               aria-label={`跳转到：${turn.label}`}
             >
               <span className="ctimeline__item-label">{turn.label}</span>

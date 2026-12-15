@@ -9,6 +9,8 @@ export const DEFAULT_RUNTIME_CONFIG: RuntimeConfig = {
   pipCustom: '',
   githubProxy: '',
   hfPreferMirror: false,
+  modelscopeBase: '',
+  catalogProxy: '',
   mistralrsVersion: 'v0.9.5',
   mlxVersion: '',
   mlxVlmVersion: '0.8.4',

@@ -1070,10 +1070,42 @@ impl EngineManager {
         }
         // 用户在加载时显式指定的窗口优先于自动档位。只有内置 llama.cpp 接受
         // --ctx-size；MLX / ONNX 的窗口由模型自身决定，忽略该值。
+        // 真实 KV 每 token 字节数（来自 GGUF 元数据）；读不到时保持 None 走旧估算。
+        let mut kv_per_token: Option<u64> = None;
         if format == "gguf" {
             if let Some(override_ctx) = target.ctx_override.filter(|value| *value > 0) {
                 // 下限 512、上限 1M：挡住误输入，同时保留用户自由度。
                 chosen_ctx = override_ctx.clamp(512, 1_048_576);
+            }
+            // 旧估算漏乘 kv_heads，手填大窗口（如 12B 模型 262K）时 KV 被低估
+            // 一个数量级：真实十几 GB 的 KV 分配会把加载拖成几分钟甚至换页卡死。
+            // 这里读 GGUF 头部元数据（仅几 KB IO）按真实形状封顶。
+            let meta_path = path.clone();
+            let shape = tokio::task::spawn_blocking(move || crate::infra::gguf_meta::kv_shape(&meta_path))
+                .await
+                .unwrap_or(None);
+            if let Some(shape) = shape {
+                kv_per_token = Some(shape.kv_bytes_per_token);
+                let before = chosen_ctx;
+                if let Some(weight) = size.filter(|s| *s > 0) {
+                    chosen_ctx = crate::platform::cap_ctx_by_kv_budget(
+                        chosen_ctx,
+                        shape.kv_bytes_per_token,
+                        weight,
+                        fresh_hw.usable_memory_bytes,
+                    );
+                }
+                // 超过模型训练窗口没有意义，llama.cpp 也会拒绝。
+                if shape.train_ctx > 0 {
+                    chosen_ctx = chosen_ctx.min(shape.train_ctx);
+                }
+                if chosen_ctx < before {
+                    log::warn!(
+                        "上下文窗口 {before} 超出内存/训练预算，自动降为 {}（KV {} B/token）",
+                        chosen_ctx,
+                        shape.kv_bytes_per_token
+                    );
+                }
             }
         } else if matches!(format.as_str(), "mlx" | "safetensors" | "onnx") {
             // 这些运行时不接受上下文参数：自动档位只能当作「内存安全上限」，
@@ -1097,12 +1129,12 @@ impl EngineManager {
         // 内存闸门使用最终窗口：手动加大窗口导致放不下时明确拒绝，
         // 而不是让 llama-server 在加载中途被系统杀掉。
         if let Some(size) = size.filter(|s| *s > 0) {
+            // 有真实 KV 形状时按实际字节数评估，否则退回保守估算。
+            let kv_bytes = kv_per_token
+                .map(|per| per.saturating_mul(chosen_ctx))
+                .unwrap_or_else(|| crate::platform::estimate_kv_bytes_at(chosen_ctx));
             if let crate::platform::LoadDecision::Reject { reason, .. } =
-                crate::platform::evaluate_load(
-                    &fresh_hw,
-                    size,
-                    crate::platform::estimate_kv_bytes_at(chosen_ctx),
-                )
+                crate::platform::evaluate_load(&fresh_hw, size, kv_bytes)
             {
                 let hint = target
                     .ctx_override

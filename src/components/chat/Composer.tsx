@@ -63,6 +63,7 @@ export const Composer = memo(function Composer({ onSend }: { onSend: (text: stri
   const draft = useChatStore((s) => s.draft)
   const setDraft = useChatStore((s) => s.setDraft)
   const streaming = useChatStore((s) => s.streaming)
+  const streamSessionId = useChatStore((s) => s.streamSessionId)
   const currentId = useChatStore((s) => s.currentId)
   const stagedIds = useChatStore((s) => s.stagedAttachmentIds)
   const pendingImages = useChatStore((s) => s.pendingImages)
@@ -89,7 +90,9 @@ export const Composer = memo(function Composer({ onSend }: { onSend: (text: stri
   const [dragging, setDragging] = useState(false)
   const [quickOpen, setQuickOpen] = useState(false)
   const dragDepth = useRef(0)
-  const compactGeneration = streaming && !draft && pendingImages.length === 0 && stagedIds.length === 0
+  // 只有本会话在生成才压缩输入栏；别的会话后台生成时，这里保持正常输入态。
+  const streamHere = streaming && streamSessionId === currentId
+  const compactGeneration = streamHere && !draft && pendingImages.length === 0 && stagedIds.length === 0
   const workspacePath = useChatStore((s) => s.sessionConfig?.workspacePath ?? '')
   const agentMode = useChatStore((s) => s.sessionConfig?.agentMode ?? false)
   // @ 文件引用：候选列表按会话缓存，避免每次按键都扫一遍工作区。
@@ -446,9 +449,11 @@ export const Composer = memo(function Composer({ onSend }: { onSend: (text: stri
           value={draft}
           rows={1}
           placeholder={
-            streaming
+            streamHere
               ? (compactGeneration ? '正在生成…' : '输入后按 Enter 加入队列，本轮结束后自动发送…')
-              : pendingImages.length > 0
+              : streaming
+                ? '另一会话正在后台生成，输入后按 Enter 排队发送…'
+                : pendingImages.length > 0
                 ? '补充说明这张图片（可直接发送）…'
                 : agentMode
                   ? '给 ForU 发消息，@ 引用文件或拖入附件…'
@@ -571,36 +576,38 @@ export const Composer = memo(function Composer({ onSend }: { onSend: (text: stri
             {pendingImages.length > 0 ? (
               <span className="composer__hint">{pendingImages.length} 张图片待发送</span>
             ) : null}
+            {/* 其它会话在后台生成：给一条安静提示，此时发送会排进该会话队列。 */}
+            {streaming && !streamHere ? (
+              <span className="composer__hint">另一会话正在后台生成回复…</span>
+            ) : null}
           </div>
           <div className="composer__actions">
             {/* 上下文占用移到发送按钮左侧：只留进度条 + 百分比，点开仍是完整记忆面板。 */}
             <ContextMeter />
             {draft.length > 2000 ? <span className="composer__hint">{draft.length} 字</span> : null}
-            {streaming ? (
-              <>
-                {/* 生成中发送 = 排队：进队列面板，本轮结束后自动补发。 */}
-                <button
-                  type="button"
-                  className="composer__send composer__send--queue"
-                  aria-label="加入队列"
-                  title="加入队列：本轮回答结束后自动发送（Enter 同效）"
-                  disabled={!canQueue}
-                  onClick={submit}
-                >
-                  <SendIcon size={15} />
-                </button>
-                <button type="button" className="composer__stop" aria-label="停止生成" title="停止生成（Esc）" onClick={() => void stop()}>
-                  <StopIcon size={14} />
-                  <span>停止</span>
-                </button>
-              </>
+            {/* 单按钮状态机（无文字，只有图标）：
+                - 空闲：纸飞机发送（空草稿禁用）；
+                - 生成中且没输入内容：停止方块；
+                - 生成中又输入了内容：切回纸飞机（点击=排队），清空输入再回到停止。 */}
+            {streamHere && !canSend ? (
+              <button
+                type="button"
+                className="composer__send composer__send--stop"
+                aria-label="停止生成"
+                title="停止生成（Esc）"
+                onClick={() => void stop()}
+              >
+                <StopIcon size={14} />
+              </button>
             ) : (
               <button
                 type="button"
-                className="composer__send"
-                aria-label="发送"
-                title="发送（Enter）· 换行用 Shift + Enter"
-                disabled={!canSend}
+                className={`composer__send${streaming ? ' composer__send--queue' : ''}${(streaming ? canQueue : canSend) ? ' composer__send--armed' : ''}`}
+                aria-label={streaming ? '加入队列' : '发送'}
+                title={streaming
+                  ? '加入队列：本轮回答结束后自动发送（Enter 同效）'
+                  : '发送（Enter）· 换行用 Shift + Enter'}
+                disabled={streaming ? !canQueue : !canSend}
                 onClick={submit}
               >
                 <SendIcon size={15} />

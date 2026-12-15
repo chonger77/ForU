@@ -15,6 +15,7 @@ import { useModelsStore } from '../../stores/models'
 import { useSettingsStore } from '../../stores/settings'
 import { useUiStore, CODE_THEMES } from '../../stores/ui'
 import {
+  CopyIcon,
   FileTextIcon,
   FolderIcon,
   PanelRightIcon,
@@ -38,6 +39,30 @@ const STATE_DOT: Record<string, 'ready' | 'loading' | 'error' | 'idle'> = {
 }
 
 type Tab = 'agent' | 'gen' | 'files'
+
+/** 最近挂载过的工作区目录（本机记忆，最多 4 条）：空工作区时一键重新挂载。 */
+const RECENT_WS_KEY = 'foru.recentWorkspaces.v1'
+
+function loadRecentWorkspaces(): string[] {
+  try {
+    const raw = localStorage.getItem(RECENT_WS_KEY)
+    if (!raw) return []
+    const parsed = JSON.parse(raw) as unknown
+    return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === 'string').slice(0, 4) : []
+  } catch {
+    return []
+  }
+}
+
+function pushRecentWorkspace(path: string) {
+  try {
+    const next = [path, ...loadRecentWorkspaces().filter((item) => item !== path)].slice(0, 4)
+    localStorage.setItem(RECENT_WS_KEY, JSON.stringify(next))
+    return next
+  } catch {
+    return loadRecentWorkspaces()
+  }
+}
 
 /**
  * 右侧检查器：三 Tab 分栏替代近 1000 行的单页堆叠。
@@ -91,7 +116,17 @@ export function RightPanel() {
   const [planSteps, setPlanSteps] = useState<PlanStep[]>([])
   const [planOpen, setPlanOpen] = useState(false)
   const [advancedOpen, setAdvancedOpen] = useState(false)
+
+  const [diskSpace, setDiskSpace] = useState<{
+    modelsDir: string
+    modelsFreeBytes: number | null
+    downloadsDir: string
+    downloadsFreeBytes: number | null
+  } | null>(null)
+  const messageCount = useChatStore((s) => s.messages.length)
   const workspacePath = sessionConfig?.workspacePath ?? ''
+  // 最近目录直接读 localStorage：量小且低频，渲染时读取即可拿到 effect 刚写入的最新值。
+  const recentWs = loadRecentWorkspaces()
   const agentMode = sessionConfig?.agentMode ?? false
   const agentPermission = sessionConfig?.agentPermission ?? 'edit'
   const agentAutoApprove = sessionConfig?.agentAutoApprove ?? false
@@ -111,6 +146,7 @@ export function RightPanel() {
       useChatStore.getState().setWorkspaceSummary(null)
       return
     }
+    pushRecentWorkspace(workspacePath)
     let alive = true
     void ipc.workspaceScan(workspacePath)
       .then((summary) => {
@@ -151,6 +187,13 @@ export function RightPanel() {
       setWorkspaceBusy(false)
     }
   }
+
+  // 磁盘容量属于低频数据：只在「文件与状态」页签激活时拉一次。
+  useEffect(() => {
+    if (tab !== 'files' || diskSpace) return
+    void ipc.downloadDiskSpace().then(setDiskSpace).catch(() => undefined)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab])
 
   /**
    * 自动批准：语义上依附于智能体。未选工作区时直接点开也走引导流程；
@@ -358,30 +401,37 @@ export function RightPanel() {
     }
   }
 
-  // 引擎紧凑摘要：状态点 + 模型/后端 + 操作，能力细节在顶栏模型胶囊里。
+  // 引擎摘要卡片：上行「状态点 + 状态 + 模型名」，下行「计数 + 操作链」。
+  // 单行挤四个元素在窄面板里必然溢出截断，拆成两行后各区都有完整呼吸空间。
   const engineSummary = (
     <div className="rp-engine-bar">
-      <StatusDot state={serviceRunningWithoutModel ? 'ready' : (STATE_DOT[engine.state] ?? 'idle')} />
-      <span className="rp-engine-bar__label">{engineLabel}</span>
-      <span className="rp-engine-bar__model truncate" title={engine.modelName ?? engine.modelId ?? undefined}>
-        {engine.modelName ? shortModelName(engine.modelName) : (engine.backend ?? '未连接')}
-      </span>
-      <span className="rp-engine-bar__count muted">{allModels.length} 个模型</span>
-      <button
-        type="button"
-        className="panel-link"
-        disabled={probing || !engineReady}
-        title="重新探测当前模型能力"
-        onClick={() => void reprobe()}
-      >
-        {probing ? '探测中…' : '重新探测'}
-      </button>
-      <button type="button" className="panel-link" onClick={() => void diagnosePhase()}>诊断</button>
-      {engineReady || engine.state === 'loading' ? (
-        <button type="button" className="panel-link" onClick={() => void stopEngine()}>
-          <StopIcon size={11} /> 停止
-        </button>
-      ) : null}
+      <div className="rp-engine-bar__top">
+        <StatusDot state={serviceRunningWithoutModel ? 'ready' : (STATE_DOT[engine.state] ?? 'idle')} />
+        <span className="rp-engine-bar__label">{engineLabel}</span>
+        <span className="rp-engine-bar__model truncate" title={engine.modelName ?? engine.modelId ?? undefined}>
+          {engine.modelName ? shortModelName(engine.modelName) : (engine.backend ?? '未连接')}
+        </span>
+      </div>
+      <div className="rp-engine-bar__bottom">
+        <span className="rp-engine-bar__count muted">{allModels.length} 个模型</span>
+        <span className="rp-engine-bar__actions">
+          <button
+            type="button"
+            className="panel-link"
+            disabled={probing || !engineReady}
+            title="重新探测当前模型能力"
+            onClick={() => void reprobe()}
+          >
+            {probing ? '探测中…' : '重新探测'}
+          </button>
+          <button type="button" className="panel-link" onClick={() => void diagnosePhase()}>诊断</button>
+          {engineReady || engine.state === 'loading' ? (
+            <button type="button" className="panel-link" onClick={() => void stopEngine()}>
+              <StopIcon size={11} /> 停止
+            </button>
+          ) : null}
+        </span>
+      </div>
     </div>
   )
 
@@ -445,6 +495,58 @@ export function RightPanel() {
                 选择文件夹
               </Button>
             )}
+            {/* 扫描出的实时概览：文件量、体积、识别到的入口/配置文件。 */}
+            {workspace ? (
+              <div className="rp-ws-facts">
+                <span>{workspace.fileCount} 个文件</span>
+                <span>{formatBytes(workspace.totalBytes)}</span>
+                {workspace.truncated ? <span>已截断统计</span> : null}
+              </div>
+            ) : null}
+            {workspace && workspace.keyFiles.length > 0 ? (
+              <div className="rp-ws-keys">
+                {workspace.keyFiles.slice(0, 6).map((file) => (
+                  <code key={file} className="rp-ws-keys__chip" title={file}>{file}</code>
+                ))}
+              </div>
+            ) : null}
+            {workspacePath ? (
+              <div className="rp-ws-actions">
+                <button
+                  type="button"
+                  className="panel-link"
+                  onClick={() => void ipc.openLocalFile(workspacePath).catch((error) => toast('error', `打开失败：${errorMessage(error)}`))}
+                >
+                  <FolderIcon size={12} />在 Finder 打开
+                </button>
+                <button
+                  type="button"
+                  className="panel-link"
+                  onClick={() => void navigator.clipboard.writeText(workspacePath)
+                    .then(() => toast('success', '已复制目录路径'))
+                    .catch(() => toast('error', '复制失败'))}
+                >
+                  <CopyIcon size={12} />复制路径
+                </button>
+              </div>
+            ) : recentWs.length > 0 ? (
+              /* 未挂载目录时给出最近用过的目录，一键重新挂载。 */
+              <div className="rp-ws-recent">
+                <span className="rp-ws-recent__title">最近使用</span>
+                {recentWs.map((path) => (
+                  <button
+                    key={path}
+                    type="button"
+                    className="rp-ws-recent__item truncate"
+                    title={path}
+                    onClick={() => void setWorkspacePath(path)}
+                  >
+                    <FolderIcon size={12} />
+                    {path.split(/[\\/]/).filter(Boolean).pop() ?? path}
+                  </button>
+                ))}
+              </div>
+            ) : null}
             {workspace && workspace.ruleFiles.length > 0 ? (
               <div className="field-hint" title={workspace.ruleFiles.join('\n')}>
                 已注入规则：{workspace.ruleFiles.join('、')}
@@ -628,6 +730,29 @@ export function RightPanel() {
             </div>
           </div>
 
+          {/* 跟随全局时把实际生效值摊开：此前该状态下只剩两个选择器，页面大片留白。 */}
+          {useGlobal ? (
+            <div className="panel-field">
+              <span className="panel-field__label">当前生效参数<em>来自全局设置</em></span>
+              <div className="rp-eff-params">
+                <span><em>温度</em>{globalSettings.temperature.toFixed(2)}</span>
+                <span><em>Top P</em>{globalSettings.topP.toFixed(2)}</span>
+                <span><em>最大输出</em>{globalSettings.maxTokens} tokens</span>
+                <span><em>上下文窗口</em>{globalSettings.numCtx > 0 ? `${Math.round(globalSettings.numCtx / 1024)}K` : '模型默认'}</span>
+              </div>
+              <button type="button" className="panel-link" onClick={() => void updateSessionConfig({ useGlobal: false })}>
+                在本会话单独调整 →
+              </button>
+            </div>
+          ) : null}
+
+          {useGlobal && globalSettings.systemPrompt.trim() ? (
+            <div className="panel-field">
+              <span className="panel-field__label">系统提示词<em>全局</em></span>
+              <div className="rp-prompt-preview">{globalSettings.systemPrompt}</div>
+            </div>
+          ) : null}
+
           {parametersEnabled ? (
             <>
               <div className="session-fields session-fields--stack">
@@ -761,7 +886,29 @@ export function RightPanel() {
           <section className="panel-section panel-section--engine">
             <div className="panel-title"><span>引擎状态</span></div>
             {engineSummary}
+            {/* 加载细节：窗口与软上限只有引擎知道，这里补齐顶栏胶囊不放的信息。 */}
+            {engineReady ? (
+              <div className="rp-engine-facts">
+                {engine.activeCtx && engine.activeCtx > 0 ? (
+                  <span><em>运行窗口</em>{Math.round(engine.activeCtx / 1024)}K</span>
+                ) : null}
+                {engine.ctxLimit && engine.ctxLimit > 0 ? (
+                  <span><em>对话软上限</em>{Math.round(engine.ctxLimit / 1024)}K</span>
+                ) : null}
+                {engine.backend ? <span><em>后端</em>{engine.backend}</span> : null}
+              </div>
+            ) : null}
             {engine.message ? <div className="inspector-message">{engine.message}</div> : null}
+          </section>
+
+          {/* 本会话体量：数字来自聊天/工具/附件三处已有状态，不再另开数据源。 */}
+          <section className="panel-section panel-section--session">
+            <div className="panel-title"><span>本会话</span></div>
+            <div className="rp-session-facts">
+              <span><em>消息</em>{messageCount} 条</span>
+              <span><em>工具调用</em>{toolCount} 次</span>
+              <span><em>附件</em>{attachments.length} 个</span>
+            </div>
           </section>
 
           <section className="panel-section panel-section--attachments">
@@ -824,6 +971,37 @@ export function RightPanel() {
                 </>
               ) : null}
             </div>
+          </section>
+
+          {/* 本地存储概览：模型目录与下载目录的可用空间，从下载中心迁移而来。 */}
+          <section className="panel-section panel-section--storage">
+            <div className="panel-title"><span>本地存储</span></div>
+            {diskSpace ? (
+              <>
+                <div className="rp-storage-row">
+                  <div className="rp-storage-row__main">
+                    <strong>模型目录</strong>
+                    <span className="truncate" title={diskSpace.modelsDir}>{diskSpace.modelsDir}</span>
+                  </div>
+                  {diskSpace.modelsFreeBytes != null ? <span className="rp-storage-row__free">{formatBytes(diskSpace.modelsFreeBytes)} 可用</span> : null}
+                  <button type="button" className="panel-link" onClick={() => void ipc.openModelsDir().catch((error) => toast('error', `打开失败：${errorMessage(error)}`))}>
+                    打开
+                  </button>
+                </div>
+                <div className="rp-storage-row">
+                  <div className="rp-storage-row__main">
+                    <strong>下载目录</strong>
+                    <span className="truncate" title={diskSpace.downloadsDir}>{diskSpace.downloadsDir}</span>
+                  </div>
+                  {diskSpace.downloadsFreeBytes != null ? <span className="rp-storage-row__free">{formatBytes(diskSpace.downloadsFreeBytes)} 可用</span> : null}
+                  <button type="button" className="panel-link" onClick={() => void ipc.openLocalFile(diskSpace.downloadsDir).catch((error) => toast('error', `打开失败：${errorMessage(error)}`))}>
+                    打开
+                  </button>
+                </div>
+              </>
+            ) : (
+              <div className="panel-empty">正在读取磁盘信息…</div>
+            )}
           </section>
 
           {/* 代码配色与设置页「外观 → 代码块配色」是同一个设置项，改哪里都同步 */}

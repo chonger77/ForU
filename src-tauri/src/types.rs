@@ -741,6 +741,14 @@ pub struct RuntimeConfig {
     pub github_proxy: String,
     #[serde(default)]
     pub hf_prefer_mirror: bool,
+    /// ModelScope 站点地址（如 https://www.modelscope.cn 或私有镜像/代理站）。
+    /// 留空走官方；在线搜索、仓库列举与 ModelScope 下载直链都会跟随该地址。
+    #[serde(default)]
+    pub modelscope_base: String,
+    /// 在线目录搜索/解析用的 HTTP/SOCKS 代理（如 http://127.0.0.1:7890）。
+    /// 留空直连；填写后目录请求经该代理发出。
+    #[serde(default)]
+    pub catalog_proxy: String,
     #[serde(default = "default_mistralrs_version")]
     pub mistralrs_version: String,
     #[serde(default)]
@@ -796,6 +804,8 @@ impl Default for RuntimeConfig {
             pip_custom: String::new(),
             github_proxy: String::new(),
             hf_prefer_mirror: false,
+            modelscope_base: String::new(),
+            catalog_proxy: String::new(),
             mistralrs_version: default_mistralrs_version(),
             mlx_version: String::new(),
             mlx_vlm_version: default_mlx_vlm_version(),

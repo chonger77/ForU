@@ -325,7 +325,9 @@ export default function App() {
         const inOverlay = (target instanceof Element && target.closest(
           '[role="dialog"], .composer__model-popover, .message-edit, [data-popover-open]',
         )) || document.querySelector('.composer__model-popover')
-        if (!inOverlay) void stop()
+        // 只停「当前会话」的生成：别的会话在后台续写时，Esc 不应误杀它。
+        const chat = useChatStore.getState()
+        if (!inOverlay && chat.streamSessionId === chat.currentId) void stop()
       }
     }
     window.addEventListener('keydown', onKeyDown)

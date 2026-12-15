@@ -17,7 +17,9 @@ pub async fn catalog_search(
     page: Option<u32>,
 ) -> AppResult<Vec<OnlineModel>> {
     let source = source.unwrap_or_else(|| "both".into());
-    catalog::search(&state.http, &query, &source, page.unwrap_or(1).max(1)).await
+    // 用户在网络设置里配了代理时，目录请求改走代理客户端。
+    let http = catalog::http_with_proxy(&state.http);
+    catalog::search(&http, &query, &source, page.unwrap_or(1).max(1)).await
 }
 
 #[tauri::command]
@@ -26,7 +28,8 @@ pub async fn catalog_gguf_files(
     repo: String,
     source: Option<String>,
 ) -> AppResult<Vec<String>> {
-    catalog::gguf_files(&state.http, &repo, &source.unwrap_or_else(|| "hf".into())).await
+    let http = catalog::http_with_proxy(&state.http);
+    catalog::gguf_files(&http, &repo, &source.unwrap_or_else(|| "hf".into())).await
 }
 
 /// 解析结果里的可下载文件：引擎认识的格式只列权重变体；
@@ -51,6 +54,8 @@ pub async fn catalog_resolve(
     url: String,
 ) -> AppResult<ResolvedModel> {
     let parsed = url_parse::parse(&url)?;
+    let http = catalog::http_with_proxy(&state.http);
+    let http = &http;
 
     // 文件列表与 config.json 并行拉取：架构预检只多一个几 KB 的请求，
     // 不把「解析」按钮的等待时间翻倍。config 拉取失败会被忽略，不阻断下载。
@@ -67,7 +72,7 @@ pub async fn catalog_resolve(
                 }
             } else {
                 match catalog::repo_files(
-                    &state.http,
+                    http,
                     &parsed.repo,
                     &parsed.source,
                     &parsed.revision,
@@ -91,7 +96,7 @@ pub async fn catalog_resolve(
                 None
             } else {
                 catalog::fetch_model_config(
-                    &state.http,
+                    http,
                     &parsed.repo,
                     &parsed.source,
                     &parsed.revision,
@@ -414,9 +419,51 @@ fn build_recommendation(
     }
 }
 
+/// 检查仓库文件是否已存在于本地模型目录（按文件名匹配，扫描两层子目录）。
+/// 重新解析同一地址时，前端据此把「已下载 / 手动放入」的文件都标成已下载，
+/// 不再依赖下载任务记录或数据库里的模型名。
 #[tauri::command]
-pub async fn service_status(
+pub async fn catalog_local_hits(
     state: State<'_, AppState>,
+    files: Vec<String>,
+) -> AppResult<Vec<String>> {
+    let models_dir = state.models_dir();
+    let hits = tokio::task::spawn_blocking(move || {
+        let mut names: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut dirs = vec![models_dir];
+        // 布局约定：models/<bundle 目录>/<文件>。扫根目录 + 一层子目录即可覆盖。
+        for _ in 0..2 {
+            let mut next = Vec::new();
+            for dir in dirs {
+                let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        next.push(path);
+                    } else if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                        names.insert(name.to_ascii_lowercase());
+                    }
+                }
+            }
+            dirs = next;
+        }
+        files
+            .into_iter()
+            .filter(|file| {
+                file.rsplit('/')
+                    .next()
+                    .map(|base| names.contains(&base.to_ascii_lowercase()))
+                    .unwrap_or(false)
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .map_err(|e| crate::error::AppError::Download(format!("本地文件检查失败：{e}")))?;
+    Ok(hits)
+}
+
+#[tauri::command]
+pub async fn service_status(    state: State<'_, AppState>,
     kind: String,
 ) -> AppResult<ServiceStatus> {
     Ok(services::status(&kind, &state.http, &state.services).await)
