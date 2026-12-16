@@ -2043,6 +2043,9 @@ fn approval_payload(id: &str, tool: &str, category: &str, args: &Value) -> Value
         "command": command,
         "preview": preview,
         "args": args,
+        // 审批卡展示元数据：内置工具取统一注册表，MCP / 未知工具返回 null。
+        // 只补充展示信息，不参与审批授权 / 会话放行 / auto_approve 的既有判断。
+        "meta": crate::infra::tool_metadata::tool_metadata_json(tool),
     })
 }
 
@@ -7631,7 +7634,7 @@ async fn save_assistant(
 
 #[cfg(test)]
 mod tests {
-    use super::{add_usage, agent_tool_defs, calls_mutate_workspace, allowed_tool_names, approval_category, builtin_allowed_names, builtin_results_payload, builtin_tool_prompt, build_rag_block, build_system_prompt, build_workspace_refs_block, clean_generated_title, count_round_failures, detect_tool_stall, eval_arithmetic, exec_tool, execute_tools, failure_streak_hint, format_number, has_tool_calls, history_images_for_message, is_fs_tool, is_read_only_tool, merge_workspace_refs, needs_tool_intent_nudge, normalize_json_for_signature, normalize_tool_name, parse_builtin_tool_calls, parse_ref_range, parse_tool_arguments, plan_block, repair_json_loose, response_is_corrupted, restore_tool_context, restore_tool_rounds, sanitize_history_text, select_history_images, subagent_tool_defs, tool_defs, tool_args_example, tool_results_for_storage, tool_round_signature, trim_history_to_soft_limit, validate_tool_args, vision_input_error, web_search_tool_def, AgentPermission, ChatEvent, ChatEventMeta, FAILURE_STREAK_HARD_LIMIT, FAILURE_STREAK_LIMIT, HistoryImageBudget, Workspace, HISTORY_IMAGE_MAX_BYTES};
+    use super::{add_usage, agent_tool_defs, calls_mutate_workspace, allowed_tool_names, approval_category, approval_payload, builtin_allowed_names, builtin_results_payload, builtin_tool_prompt, build_rag_block, build_system_prompt, build_workspace_refs_block, clean_generated_title, count_round_failures, detect_tool_stall, eval_arithmetic, exec_tool, execute_tools, failure_streak_hint, format_number, has_tool_calls, history_images_for_message, is_fs_tool, is_read_only_tool, merge_workspace_refs, needs_tool_intent_nudge, normalize_json_for_signature, normalize_tool_name, parse_builtin_tool_calls, parse_ref_range, parse_tool_arguments, plan_block, repair_json_loose, response_is_corrupted, restore_tool_context, restore_tool_rounds, sanitize_history_text, select_history_images, subagent_tool_defs, tool_defs, tool_args_example, tool_results_for_storage, tool_round_signature, trim_history_to_soft_limit, validate_tool_args, vision_input_error, web_search_tool_def, AgentPermission, ChatEvent, ChatEventMeta, FAILURE_STREAK_HARD_LIMIT, FAILURE_STREAK_LIMIT, HistoryImageBudget, Workspace, HISTORY_IMAGE_MAX_BYTES};
     use crate::engine::adapter::{CancelToken, ChatDone, ChatMessage, ChatReq, EngineAdapter};
     use crate::types::{ChatSummaryRecord, MessageRecord};
     use serde_json::json;
@@ -8757,6 +8760,46 @@ mod tests {
         ] {
             assert!(full.iter().any(|item| item == name), "完整权限应暴露 {name}");
         }
+    }
+
+    #[test]
+    fn approval_payload_embeds_tool_metadata_without_changing_legacy_fields() {
+        let args = serde_json::json!({ "path": "src/a.ts", "content": "x" });
+        let payload = approval_payload("req-1", "write_file", "write", &args);
+
+        // 旧字段保持原样，审批按钮/授权逻辑依赖的 category/tool/path/args 不变。
+        assert_eq!(payload["id"], serde_json::json!("req-1"));
+        assert_eq!(payload["category"], serde_json::json!("write"));
+        assert_eq!(payload["tool"], serde_json::json!("write_file"));
+        assert_eq!(payload["path"], serde_json::json!("src/a.ts"));
+        assert_eq!(payload["args"], args);
+        assert!(payload["preview"].as_str().is_some());
+
+        let meta = &payload["meta"];
+        assert_eq!(meta["name"], serde_json::json!("write_file"));
+        assert_eq!(meta["displayName"], serde_json::json!("写入文件"));
+        assert_eq!(meta["category"], serde_json::json!("write"));
+        assert_eq!(meta["mutates"], serde_json::json!(true));
+        assert_eq!(meta["requiresApproval"], serde_json::json!(true));
+        assert_eq!(meta["inActivity"], serde_json::json!(true));
+
+        // 动态 MCP 工具与未知工具：注册表未登记，明确返回 null，不得被当成安全工具。
+        for tool in ["mcp__server__tool", "future_tool"] {
+            let dynamic = approval_payload("req-2", tool, "write", &args);
+            assert!(dynamic["meta"].is_null(), "{tool} 的 meta 应为 null");
+            assert_eq!(dynamic["tool"], serde_json::json!(tool));
+            assert_eq!(dynamic["category"], serde_json::json!("write"));
+        }
+
+        // 旧数据兼容：历史载荷没有 meta 字段时，旧字段仍完整可读，
+        // 前端 parseToolMeta(undefined) 的回退路径因此仍然成立。
+        let legacy: serde_json::Value = serde_json::from_str(
+            r#"{"id":"req-old","category":"write","tool":"write_file","path":"a.ts","command":"","preview":"","args":{}}"#,
+        )
+        .unwrap();
+        assert!(legacy.get("meta").is_none());
+        assert_eq!(legacy["tool"], serde_json::json!("write_file"));
+        assert_eq!(legacy["category"], serde_json::json!("write"));
     }
 
     // ---------- 工具链实测脚手架 ----------
