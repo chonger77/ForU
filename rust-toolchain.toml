@@ -1,0 +1,6 @@
+# 锁定 Rust 工具链，与 CI（.github/workflows/ci.yml 的 toolchain: "1.90"）和
+# src-tauri/Cargo.toml 的 rust-version = "1.90" 保持一致，避免本地/CI 版本漂移。
+# 只声明 channel、不声明 components：避免 rustup 在开发者机器上自动联网
+# 安装额外组件（副作用）。升级工具链时三处同步修改。
+[toolchain]
+channel = "1.90"

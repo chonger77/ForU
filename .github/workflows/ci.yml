@@ -50,3 +50,28 @@ jobs:
           toolchain: "1.90"
       - run: cargo check --manifest-path src-tauri/Cargo.toml
       - run: cargo test --manifest-path src-tauri/Cargo.toml
+
+  # 产品主平台是 macOS（Metal/MLX/Keychain 路径），但此前 CI 只在 ubuntu 验证，
+  # macOS 特定代码与打包链路零自动化覆盖。本 job 在 macOS 上验证 Rust 测试 +
+  # 完整打包 + 产物结构（不签名不公证——runner 无 Developer ID 证书）。
+  macos-build:
+    name: macOS (test, package, verify)
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.90"
+      - run: pnpm install --frozen-lockfile
+      - run: cargo test --manifest-path src-tauri/Cargo.toml
+      - name: Package app (adhoc, no signing)
+        run: bash scripts/package.sh --no-dmg
+      - name: Verify artifact structure
+        run: bash scripts/verify-artifact.sh

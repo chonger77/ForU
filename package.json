@@ -11,7 +11,12 @@
     "check:config-schema": "node scripts/check-config-schema.mjs",
     "gen:schema": "cargo build --manifest-path src-tauri/Cargo.toml && node scripts/check-config-schema.mjs",
     "preview": "vite preview",
-    "build:app": "bash scripts/package.sh"
+    "build:app": "bash scripts/package.sh",
+    "verify:app": "bash scripts/verify-artifact.sh",
+    "sign:app": "bash scripts/notarize.sh"
+  },
+  "engines": {
+    "node": ">=22.12.0"
   },
   "dependencies": {
     "@radix-ui/react-dialog": "^1.3.1",

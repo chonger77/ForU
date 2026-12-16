@@ -21,8 +21,18 @@ case "$OS:$ARCH" in
   Darwin:arm64)  PKG="llama-${LLAMA_TAG}-bin-macos-arm64.tar.gz" ;;
   Darwin:x86_64) PKG="llama-${LLAMA_TAG}-bin-macos-x64.tar.gz" ;;
   *)
-    echo "跳过：当前平台 $OS/$ARCH 暂无内置引擎包（可设 LOCAL_LLM_LLAMA_SERVER 手动指定）" >&2
-    exit 0
+    # 非 macOS 平台没有内置引擎包。打包场景下静默跳过会产出"无引擎的包"却
+    # 报告成功（P2.1 审计问题 #12），因此：显式 ALLOW_MISSING_ENGINE=1 才允许
+    # 跳过（用于 CI 编译验证等不需要引擎的场景），否则报错退出。
+    if [[ "${ALLOW_MISSING_ENGINE:-0}" == "1" ]]; then
+      echo "警告：当前平台 $OS/$ARCH 无内置引擎包，ALLOW_MISSING_ENGINE=1 已允许跳过。" >&2
+      echo "      此平台打包出的应用将无法本地推理 GGUF 模型。" >&2
+      exit 0
+    fi
+    echo "错误：当前平台 $OS/$ARCH 暂无内置引擎包。" >&2
+    echo "      打包需要引擎资源时请设 ALLOW_MISSING_ENGINE=1 明确接受无引擎产物，" >&2
+    echo "      或设 LOCAL_LLM_LLAMA_SERVER 手动指定 llama-server 路径。" >&2
+    exit 1
     ;;
 esac
 
