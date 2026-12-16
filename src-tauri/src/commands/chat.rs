@@ -13,7 +13,8 @@ use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter, State};
 
 use crate::constants::{
-    HISTORY_MESSAGES_LIMIT, IPC_THROTTLE_MS, MAX_MESSAGE_CHARS, MLX_DEFAULT_MAX_TOKENS, RAG_TOP_K,
+    ENGINE_READY_POLL_MS, HISTORY_MESSAGES_LIMIT, IPC_THROTTLE_MS, MAX_MESSAGE_CHARS,
+    MLX_DEFAULT_MAX_TOKENS, RAG_TOP_K,
 };
 use crate::engine::adapter::{
     cancellable, stream_is_corrupted, CancelToken, ChatDone, ChatMessage, ChatReq, Delta,
@@ -250,22 +251,107 @@ fn estimate_text_tokens(text: &str) -> u64 {
     wide + other.div_ceil(4)
 }
 
-/// 按软上限从最旧的消息开始裁剪，给输出预留空间。
+/// 稳定前缀固定保留的条数：两轮对话（4 条：user/assistant × 2）。
+/// 太少则锚点不稳定（首轮结束后立刻被替换），太多则挤占滚动窗口。
+const PREFIX_PIN_MESSAGES: usize = 4;
+
+/// 只保留摘要截断点之后的消息（`created_at > cutoff_at`）。
 ///
-/// 软上限是「prompt + 输出」的总预算：先按最大输出扣掉预留，再把剩余预算
-/// 从新到旧分配给历史消息，超出部分直接丢弃（数据库记录不受影响）。
+/// 摘要覆盖区间里的原始消息不再发给模型：摘要已经替代它们，继续发送会让上下文
+/// 再次膨胀。稳定前缀同样要遵守这条——前缀取的是最早的若干条，会话一旦被压缩过，
+/// 它们几乎都落在摘要覆盖区间里，原样钉回 prompt 等于把已摘要的内容又发一遍。
+fn filter_after_cutoff(messages: Vec<MessageRecord>, cutoff_at: i64) -> Vec<MessageRecord> {
+    messages
+        .into_iter()
+        .filter(|message| message.created_at > cutoff_at)
+        .collect()
+}
+
+/// 按摘要截断点过滤滚动窗口与稳定前缀。
+///
+/// 摘要覆盖区间里的原始消息不再发给模型：摘要已经替代它们，继续发送会让上下文
+/// 再次膨胀。稳定前缀同样要遵守这条——前缀取的是最早的若干条，会话一旦被压缩过，
+/// 它们几乎都落在摘要覆盖区间里，原样钉回 prompt 等于把已摘要的内容又发一遍，
+/// 既浪费 token，又会让模型同时看到同一段对话的「摘要版」和「原文版」。
+///
+/// 抽出成独立函数是为了让「接线」本身可测：光测过滤器，测不到调用点有没有漏接。
+fn apply_summary_cutoff(
+    pinned_head: Vec<MessageRecord>,
+    history: Vec<MessageRecord>,
+    summary: Option<&ChatSummaryRecord>,
+) -> (Vec<MessageRecord>, Vec<MessageRecord>) {
+    match summary {
+        Some(summary) if summary.cutoff_at > 0 => (
+            filter_after_cutoff(pinned_head, summary.cutoff_at),
+            filter_after_cutoff(history, summary.cutoff_at),
+        ),
+        _ => (pinned_head, history),
+    }
+}
+
+/// 稳定前缀裁剪：滑动窗口每轮丢掉最旧的一条，导致整段历史前缀逐条左移，
+/// llama.cpp 的 KV 缓存（--cache-reuse / prompt cache）几乎每轮都 miss，需要
+/// 全量重算 prefill——这就是「热路径首字仍要 5 秒」的根因。
+///
+/// 做法：把会话**最早**的若干条单独取出来（`list_messages_head`），固定钉在
+/// prompt 开头；中间省略，最近的窗口跟着对话前进。前缀一旦稳定，连续多轮的
+/// 公共前缀就完全命中缓存，只需为新增尾部做增量 prefill。
+///
+/// 返回 (钉住的前缀, 滑动窗口)。短会话时前缀本来就落在窗口内 → 前缀为空，
+/// 行为与从前完全一致。
+fn split_pinned_prefix(
+    head: Vec<MessageRecord>,
+    tail: Vec<MessageRecord>,
+) -> (Vec<MessageRecord>, Vec<MessageRecord>) {
+    if head.is_empty() || tail.is_empty() {
+        return (Vec::new(), tail);
+    }
+    let tail_ids: HashSet<&str> = tail.iter().map(|m| m.id.as_str()).collect();
+    // 只保留不在窗口里的那些（会话还没超出窗口时重叠部分为 0）。
+    let prefix: Vec<MessageRecord> = head
+        .into_iter()
+        .filter(|m| !tail_ids.contains(m.id.as_str()))
+        .collect();
+    (prefix, tail)
+}
+
+/// 按软上限从最旧的消息开始裁剪，给输出预留空间（不预留稳定前缀的预算）。
+///
+/// 仅供测试使用：生产路径统一走 [`trim_history_to_soft_limit_with_reserve`]
+/// （稳定前缀必须占预算）。标成 `cfg(test)` 免得在 lib 构建里留下死代码告警。
+#[cfg(test)]
 fn trim_history_to_soft_limit(
     history: Vec<MessageRecord>,
     limit: u64,
     max_output: u32,
     current_content: &str,
 ) -> Vec<MessageRecord> {
+    trim_history_to_soft_limit_with_reserve(history, limit, max_output, current_content, 0)
+}
+
+/// 按软上限从最旧的消息开始裁剪，给输出预留空间。
+///
+/// 软上限是「prompt + 输出」的总预算：先按最大输出扣掉预留，再把剩余预算
+/// 从新到旧分配给历史消息，超出部分直接丢弃（数据库记录不受影响）。
+///
+/// `reserved` 是给「稳定前缀」预留的 token：前缀不参与裁剪（它必须逐轮固定），
+/// 但仍要占预算，所以先从总额里扣掉，否则拼起来会超出窗口。
+fn trim_history_to_soft_limit_with_reserve(
+    history: Vec<MessageRecord>,
+    limit: u64,
+    max_output: u32,
+    current_content: &str,
+    reserved: u64,
+) -> Vec<MessageRecord> {
     if limit == 0 {
         return history;
     }
     // 输出预留：至少 256，最多一半窗口，避免历史把预算全吃掉。
     let reserve = (max_output as u64).clamp(256, (limit / 2).max(256));
-    let budget = limit.saturating_sub(reserve).max(256);
+    let budget = limit
+        .saturating_sub(reserve)
+        .saturating_sub(reserved)
+        .max(256);
     // 当前消息与 5% 安全余量先占用预算。
     let mut used = estimate_text_tokens(current_content) + budget / 20;
     let mut keep_from = history.len();
@@ -286,6 +372,7 @@ fn trim_history_to_soft_limit(
 /// 把 settings 里的可拓展采样参数装配为 ChatReq 的 Option 字段——供 custom 模式使用。
 struct ExtraSampling {
     top_k: Option<u32>,
+    min_p: Option<f32>,
     presence_penalty: Option<f32>,
     frequency_penalty: Option<f32>,
     repeat_penalty: Option<f32>,
@@ -298,6 +385,7 @@ impl ExtraSampling {
     fn from_settings(settings: &crate::types::AppSettings) -> Self {
         Self {
             top_k: (settings.top_k > 0).then_some(settings.top_k),
+            min_p: settings.min_p,
             presence_penalty: settings.presence_penalty,
             frequency_penalty: settings.frequency_penalty,
             repeat_penalty: settings.repeat_penalty,
@@ -335,6 +423,15 @@ pub enum ChatEvent {
     /// 轻量提示：不改变气泡内容，只在消息下方展示一行说明（如思考截断后自动重试）。
     Notice {
         meta: ChatEventMeta,
+        message: String,
+    },
+    /// 等待阶段变化：模型加载中 / 首 token 等待中。前端据此在占位气泡里展示
+    /// 「正在加载模型… / 等待模型响应…」与耗时，而不是从发送到首字之间只显示
+    /// 一个没有解释的「已等待 N 秒」。
+    Waiting {
+        meta: ChatEventMeta,
+        /// loading | waiting
+        stage: String,
         message: String,
     },
     /// 工具轮次已用完：前端据此在消息下展示「继续执行」入口，
@@ -439,8 +536,15 @@ impl SinkState {
     }
 
     /// 到窗口就取走待发送内容，由调用方在锁外发送。
+    ///
+    /// 首个非空增量直接放行（last_emit 为 None）：TTFT 不计任何节流窗口。
+    /// 之后若增量间隔大于 IPC_THROTTLE_MS，同样即时放行；只有高速输出
+    /// （单 token 间隔 < 16ms）才会被合并成批。
     fn take_due(&mut self) -> (String, String) {
-        let now = Instant::now();
+        self.take_due_at(Instant::now())
+    }
+
+    fn take_due_at(&mut self, now: Instant) -> (String, String) {
         let due = match self.last_emit {
             None => true,
             Some(last) => now.duration_since(last) >= Duration::from_millis(IPC_THROTTLE_MS),
@@ -450,6 +554,27 @@ impl SinkState {
         }
         self.last_emit = Some(now);
         (std::mem::take(&mut self.pending_text), std::mem::take(&mut self.pending_thinking))
+    }
+
+    /// 距离下次可以放行还需等待多久；没有待发送内容或已到期时返回 None。
+    /// 流式期间由看门狗据此定时刷出「尾帧」：模型输出到段落末尾停顿后，
+    /// 不会再有下一个 delta 来触发 take_due，内容会卡在 pending 里直到流结束。
+    fn next_flush_in(&self) -> Option<Duration> {
+        if self.pending_text.is_empty() && self.pending_thinking.is_empty() {
+            return None;
+        }
+        let window = Duration::from_millis(IPC_THROTTLE_MS);
+        match self.last_emit {
+            None => None,
+            Some(last) => {
+                let elapsed = last.elapsed();
+                if elapsed >= window {
+                    None
+                } else {
+                    Some(window - elapsed)
+                }
+            }
+        }
     }
 
     fn take_all(&mut self) -> (String, String) {
@@ -4960,11 +5085,33 @@ pub async fn chat_send(
     // 有界等待 ready/error，期间响应 chat_cancel 早到登记；前端通常已在
     // load→ready 窗口把输入排队，这里是给绕过 UI 守卫的入口（编辑/重发/
     // 外部 API / CLI）兜底，避免「发消息必失败」。
+    // 事件元信息与诊断记录共用同一个 requestId，便于把 UI 现象和后端 trace 对齐。
+    // 必须在加载等待之前构造：等待窗口也要推 Waiting 事件，否则「加载 → 首字」
+    // 之间界面上没有任何反馈，用户只看到一个无解释的计时。
+    let event_meta = ChatEventMeta {
+        request_id: uuid::Uuid::new_v4().to_string(),
+        session_id: session_id.clone(),
+        turn_id: turn_id.clone(),
+    };
     const LOAD_WAIT: Duration = Duration::from_secs(180);
     let load_deadline = Instant::now() + LOAD_WAIT;
+    // 绝对上限：引擎真的卡死时的最后一道保险。冷加载（下载权重 + 装 runtime）
+    // 合法地可以超过 180s，所以这里给得宽裕得多。
+    const LOAD_HARD_WAIT: Duration = Duration::from_secs(600);
+    let load_hard_deadline = Instant::now() + LOAD_HARD_WAIT;
+    let mut waiting_marker = String::new();
+    // 订阅引擎状态变化：模型一就绪就立刻继续发请求。
+    // 此前这里固定 sleep 60ms 轮询，模型就绪后最多还要白等 60ms 才发请求，
+    // 这段空转直接算进首字延迟。改成订阅状态版本号后，状态一变就立刻继续；
+    // 下面的超时只是「通知万一没来」的保险，正常路径不参与时延。
+    let mut engine_state_rx = state.engine.state_watch();
+    // 空闲/停止态的按需恢复：ensure_ready() 内部要等整次冷加载（几十秒），
+    // 直接 await 会让「发消息 → 首字」中间没有任何反馈；这里把它放进后台
+    // 任务，由等待循环统一轮询状态并推送加载阶段，同时保留早到取消。
+    let mut restore_task: Option<tokio::task::JoinHandle<AppResult<()>>> = None;
     loop {
         let status = state.engine.status();
-        if status.state == "ready" {
+        if status.state == "ready" && state.engine.adapter().await.is_some() {
             break;
         }
         if status.state == "error" {
@@ -4974,9 +5121,27 @@ pub async fn chat_send(
                     .unwrap_or_else(|| "模型加载失败，请重新选择模型".into()),
             ));
         }
-        if status.state != "loading" {
-            // idle/stopped：交给下面的 ensure_ready 按需恢复。
-            break;
+        // 空闲/停止：发起一次后台恢复，之后按 loading 分支轮询其进度。
+        if status.state != "loading" && restore_task.is_none() {
+            let engine = state.engine.clone();
+            restore_task = Some(tokio::spawn(async move { engine.ensure_ready().await }));
+            // 给后台任务一个调度机会，立即进入 loading 状态再检查取消/进度。
+            tokio::task::yield_now().await;
+        }
+        // 后台恢复任务已失败（如没有保存过模型）：直报它的错误。
+        if let Some(task) = restore_task.as_ref() {
+            if task.is_finished() {
+                let task = restore_task.take().expect("just checked is_finished");
+                task.await
+                    .map_err(|e| AppError::Engine(format!("恢复引擎任务失败：{e}")))??;
+                // 恢复成功：回到循环顶部复核 ready 状态。
+                continue;
+            }
+        }
+        if status.state == "ready" {
+            // adapter 还没就位（可能 ready 写入与 inner 有极小窗口），等后台/下轮。
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            continue;
         }
         // 早到取消：turn 级写入集合、全局停止递增代次，60ms 轮询即可响应。
         // 之前全局停止在冷加载窗口完全无效（全局令牌此时没有任何消费者）。
@@ -4987,15 +5152,56 @@ pub async fn chat_send(
                 .map(|mut turns| turns.remove(&turn_id))
                 .unwrap_or(false)
         {
+            // 注意：不要 abort 后台 restore_task。switch() 内部可能已经 spawn 了
+            // sidecar，丢弃它的 future 会让已启动的进程脱离 inner 管理而泄漏。
+            // 让它自然完成即可：本轮已返回 Cancelled，模型加载完成也不会被误用。
             return Err(AppError::Cancelled);
         }
-        if Instant::now() >= load_deadline {
+        // 加载超时只在引擎**不再推进**时才算数。
+        // 此前用固定的 180s 绝对上限：MLX 视觉模型的权重加载本身就要 180s
+        // （MLX_VLM_LOAD_TIMEOUT_SECS），首次安装 runtime 还要几分钟，冷加载
+        // 完全可能超过 180s——于是用户收到「模型加载超时」，而后台的加载
+        // 其实还在跑、马上就要就绪，这条消息白白丢掉。
+        //
+        // 改成：引擎仍在 loading 就继续等（引擎对自己的加载有独立超时，
+        // 失败会切到 error 状态被上面的分支接住）；只有引擎已经不在
+        // loading（卡死或恢复任务没起来）才用短上限判定超时。
+        let load_timed_out = Instant::now() >= load_deadline && status.state != "loading";
+        let load_hard_timed_out = Instant::now() >= load_hard_deadline;
+        if load_timed_out || load_hard_timed_out {
             return Err(AppError::Engine(
-                "模型加载超时（3 分钟），请检查模型文件与推理日志".into(),
+                "模型加载超时，请检查模型文件与推理日志".into(),
             ));
         }
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        // 阶段/文案变化时才推事件：每 60ms 轮询一次，不能让前端平白收一堆重复帧。
+        let loading_message = status
+            .message
+            .clone()
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| "模型加载中…".to_string());
+        if loading_message != waiting_marker {
+            waiting_marker = loading_message.clone();
+            let _ = on_event.send(ChatEvent::Waiting {
+                meta: event_meta.clone(),
+                stage: "loading".into(),
+                message: loading_message,
+            });
+        }
+        // 等引擎状态变化：状态一变就立刻回到循环顶部复查（模型就绪 → 立刻发请求）。
+        // watch 的 changed() 不会漏通知：若状态在「复查」与「等待」之间变化，
+        // 版本号已变，changed() 会立即返回而不是挂住。
+        let _ = tokio::time::timeout(
+            Duration::from_millis(ENGINE_READY_POLL_MS),
+            engine_state_rx.changed(),
+        )
+        .await;
     }
+    // 引擎已就绪：首字前还要做历史组装与 prefill，给用户一个明确的等待阶段。
+    let _ = on_event.send(ChatEvent::Waiting {
+        meta: event_meta.clone(),
+        stage: "waiting".into(),
+        message: "模型已就绪，正在生成回复…".into(),
+    });
     if state.engine.adapter().await.is_none() {
         state.engine.ensure_ready().await?;
     }
@@ -5048,6 +5254,9 @@ pub async fn chat_send(
         // 可拓展采样参数：会话里的 Some/非空值才覆盖全局。
         if session_cfg.top_k.is_some() {
             settings.top_k = session_cfg.top_k.unwrap();
+        }
+        if session_cfg.min_p.is_some() {
+            settings.min_p = session_cfg.min_p;
         }
         if session_cfg.presence_penalty.is_some() {
             settings.presence_penalty = session_cfg.presence_penalty;
@@ -5105,12 +5314,28 @@ pub async fn chat_send(
     let user_content = stored_content.clone();
     let user_images_json = images_json.clone();
     let user_attachment_ids_json = attachment_ids_json.clone();
-    let (history, stored_summary) = db::call(&db, move |conn| {
+    // 稳定前缀（KV 缓存锚点）需要窗口里有富余：前缀固定占 PREFIX_PIN_MESSAGES 条，
+    // 剩下的留给滚动窗口。窗口本来就装不下这么多时不钉前缀，否则会把历史挤没。
+    let pin_prefix = history_limit > PREFIX_PIN_MESSAGES;
+    let tail_limit = if pin_prefix {
+        history_limit - PREFIX_PIN_MESSAGES
+    } else {
+        history_limit
+    };
+    let (history, pinned_head, stored_summary) = db::call(&db, move |conn| {
         let session = store::get_session(conn, &sid)?
             .ok_or_else(|| AppError::Config("会话不存在".into()))?;
         // 只取最近 N 条上下文：裁剪在 SQL 层完成，避免把整个会话（含 base64 图片）
         // 读进内存再丢掉前面的部分。
-        let history = store::list_messages_tail(conn, &sid, history_limit)?;
+        let history = store::list_messages_tail(conn, &sid, tail_limit)?;
+        // 稳定前缀（KV 缓存锚点）：最早的 PREFIX_PIN_MESSAGES 条单独取出来。
+        // 滑窗每轮丢掉最旧的一条，整段 prompt 前缀就逐条左移，引擎的 KV 缓存
+        // 几乎每轮都 miss → 每轮全量 prefill → 「热路径首字仍要 5 秒」。
+        let pinned_head = if pin_prefix {
+            store::list_messages_head(conn, &sid, PREFIX_PIN_MESSAGES)?
+        } else {
+            Vec::new()
+        };
         // 上下文压缩摘要：旧消息仍然完整保留在数据库，只是不再发给模型。
         let summary = store::get_chat_summary(conn, &sid)?;
         let message = MessageRecord {
@@ -5136,23 +5361,62 @@ pub async fn chat_send(
             };
             store::rename_session(conn, &sid, &title)?;
         }
-        Ok((history, summary))
+        Ok((history, pinned_head, summary))
     })
     .await?;
     // 已压缩区间内的消息不再回传：摘要已经替代它们，继续发送会让上下文再次膨胀。
-    let history = match stored_summary.as_ref() {
-        Some(summary) if summary.cutoff_at > 0 => history
-            .into_iter()
-            .filter(|message| message.created_at > summary.cutoff_at)
-            .collect::<Vec<_>>(),
-        _ => history,
-    };
+    // 稳定前缀同样要遵守这条：前缀取的是最早的若干条，会话一旦被压缩过，它们几乎
+    // 都落在摘要覆盖区间里——原样钉回 prompt 开头等于把已摘要的内容又发一遍，
+    // 既浪费 token，又会让模型同时看到同一段对话的「摘要版」和「原文版」。
+    let (pinned_head, history) = apply_summary_cutoff(pinned_head, history, stored_summary.as_ref());
+    // 稳定前缀：从最早的若干条里挑出**不在**滑动窗口里的那些，固定钉在
+    // prompt 开头。连续多轮它们的字节完全一致 → 引擎的 KV 缓存整段命中，
+    // 只需为新增尾部做增量 prefill。
+    let (mut pinned_prefix, tail) = split_pinned_prefix(pinned_head, history);
+    // 前缀同样占 token 预算：软上限裁剪时必须把它算进去，否则拼起来会超窗。
+    let mut pinned_cost: u64 = pinned_prefix
+        .iter()
+        .map(|message| {
+            // 计量口径必须和裁剪函数一致（那边也算 tool_calls_json），
+            // 否则预留的预算会偏小，拼装后仍可能超窗。
+            let mut cost = estimate_text_tokens(&message.content) as u64 + 8;
+            if let Some(calls) = message.tool_calls_json.as_deref() {
+                cost += estimate_text_tokens(calls) as u64;
+            }
+            cost
+        })
+        .sum();
+    // 前缀是「钉住」的，不参与裁剪——但钉住的是 4 条消息，不是无限大。
+    // 它们本身就占了窗口的大头时，继续钉着只会让拼装后的 prompt 直接超窗
+    // （裁剪预算有 256 的下限兜底，兜不住这种情况）。这时放弃钉前缀，退回纯滑窗。
+    if soft_ctx_limit > 0 && pinned_cost > soft_ctx_limit / 4 {
+        tracing::info!(
+            stage = "pinned_prefix_dropped",
+            pinned_cost,
+            soft_ctx_limit,
+            "稳定前缀过大，放弃钉住以免超出上下文窗口"
+        );
+        pinned_prefix.clear();
+        pinned_cost = 0;
+    }
     // MLX 软上限：从最旧的消息开始裁剪，确保 prompt 不超出用户设定的预算。
-    let history = if soft_ctx_limit > 0 {
-        trim_history_to_soft_limit(history, soft_ctx_limit, settings.max_tokens, &content)
+    let mut history = if soft_ctx_limit > 0 {
+        trim_history_to_soft_limit_with_reserve(
+            tail,
+            soft_ctx_limit,
+            settings.max_tokens,
+            &content,
+            pinned_cost,
+        )
     } else {
-        history
+        tail
     };
+    // 前缀放回最前面：prompt 的公共前缀必须逐轮一致，顺序不能变。
+    if !pinned_prefix.is_empty() {
+        let mut merged = pinned_prefix;
+        merged.append(&mut history);
+        history = merged;
+    }
 
     let rag = if settings.rag_enabled {
         let db = state.db.clone();
@@ -5593,7 +5857,7 @@ pub async fn chat_send(
         )
     };
     let trace_base = RequestTrace {
-        id: uuid::Uuid::new_v4().to_string(),
+        id: event_meta.request_id.clone(),
         session_id: session_id.clone(),
         model_id: model_id.clone(),
         backend,
@@ -5604,19 +5868,13 @@ pub async fn chat_send(
         message_count: messages.len(),
         started_at_ms: now_ms(),
         ttft_ms: None,
+        ttft_total_ms: None,
         duration_ms: 0,
         prompt_tokens: None,
         completion_tokens: None,
         thinking_chars: 0,
         finished: "done".to_string(),
         error: None,
-    };
-
-    // 事件元信息与诊断记录共用同一个 requestId，便于把 UI 现象和后端 trace 对齐。
-    let event_meta = ChatEventMeta {
-        request_id: trace_base.id.clone(),
-        session_id: session_id.clone(),
-        turn_id,
     };
     // 审批上下文：本轮写文件/执行命令都会先在这里等待用户确认。
     // 子智能体模型：设置里指定了服务商 + 模型就单独构造适配器，
@@ -5711,58 +5969,121 @@ pub async fn chat_send(
         s.created_at = Some(Instant::now());
         s
     }));
-    let sink_handle = sink.clone();
-    let channel_handle = on_event.clone();
-    let sink_cancel = cancel_token.clone();
-    let sink_meta = event_meta.clone();
     // 首个 thinking 增量到达就即时回填思考能力，让 UI 标签在「当前轮」就纠正，
     // 而不是等到整轮结束才翻成支持（用户截图里正是边思考边显示「不支持」的矛盾态）。
-    let sink_engine = state.engine.clone();
-    let sink_model_id = model_id.clone();
     let reasoning_confirmed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let sink_reasoning_confirmed = reasoning_confirmed.clone();
+    let flush_pending: Arc<dyn Fn(bool) -> AppResult<()> + Send + Sync> = {
+        let sink = sink.clone();
+        let channel = on_event.clone();
+        let meta = event_meta.clone();
+        let cancel = cancel_token.clone();
+        let engine = state.engine.clone();
+        let model_id = model_id.clone();
+        let confirmed = reasoning_confirmed.clone();
+        Arc::new(move |take_due: bool| -> AppResult<()> {
+            if cancel.is_cancelled() {
+                return Err(AppError::Cancelled);
+            }
+            // 取内容与发送必须在同一把锁内完成。
+            // 看门狗任务与适配器的 delta 回调是两个并发生产者：先取后发会让
+            // 「先取到内容的一方」后发出去，前端看到的正文顺序就乱了。
+            // Tauri 通道的序号在 send 时才分配，事后无法纠正，所以必须在这里
+            // 串行化。channel.send 只是把消息排进 webview 事件队列，不会阻塞。
+            let mut state = sink
+                .lock()
+                .map_err(|_| AppError::Engine("流式状态锁异常".into()))?;
+            let (text, thinking) = if take_due { state.take_due() } else { state.take_all() };
+            if text.is_empty() && thinking.is_empty() {
+                return Ok(());
+            }
+            let has_thinking = !thinking.is_empty();
+            if !text.is_empty() {
+                channel
+                    .send(ChatEvent::Delta { meta: meta.clone(), text })
+                    .map_err(|_| AppError::Cancelled)?;
+            }
+            if has_thinking {
+                channel
+                    .send(ChatEvent::Thinking { meta: meta.clone(), text: thinking })
+                    .map_err(|_| AppError::Cancelled)?;
+            }
+            drop(state);
+            // 实测到思考输出 → 即时把该模型的 reasoning 能力翻正（一次性）。
+            // 放在锁外：confirm_reasoning_runtime 要读引擎状态，锁内调用会把
+            // 流式关键路径上的临界区拉长到一次完整的 IPC 派发之后。
+            if has_thinking && !confirmed.load(std::sync::atomic::Ordering::Relaxed) {
+                confirmed.store(true, std::sync::atomic::Ordering::Relaxed);
+                let (generation, current_model) = engine.probe_token();
+                if current_model.as_deref() == Some(model_id.as_str()) {
+                    engine.confirm_reasoning_runtime(&model_id, generation);
+                }
+            }
+            Ok(())
+        })
+    };
+    // 流式期间的尾部刷出门铃：高速输出被 16ms 窗口挡下的增量，若后面没有
+    // 新的 delta 来触发 take_due（模型到段落末尾停顿），会一直卡在 pending 里
+    // 直到整段流结束——界面表现为「一大段文字突然整块出现」而不是逐段流出。
+    // 这里按窗口到期时间唤醒一次再刷；只在有 pending 且未到期时等，零忙等。
+    let flush_wake = Arc::new(tokio::sync::Notify::new());
+    let flush_done = Arc::new(tokio::sync::Notify::new());
+    let flush_task = {
+        let wake = flush_wake.clone();
+        let done = flush_done.clone();
+        let flush = flush_pending.clone();
+        let sink = sink.clone();
+        tokio::spawn(async move {
+            loop {
+                // 计算下一次唤醒时间：没有 pending 就挂起等下一条 delta 通知。
+                let wait = match sink.lock() {
+                    Ok(state) => state.next_flush_in(),
+                    Err(_) => break,
+                };
+                let sleep_for = match wait {
+                    Some(d) => d,
+                    None => {
+                        // 没有 pending：等写路径发来的唤醒信号或本轮结束。
+                        tokio::select! {
+                            _ = done.notified() => break,
+                            _ = wake.notified() => continue,
+                        }
+                    }
+                };
+                tokio::select! {
+                    // 多等 1ms：避免定时器提前唤醒时 elapsed 仍差几微秒，
+                    // take_due 判定未到期、内容再空转一轮才发出。
+                    _ = tokio::time::sleep(sleep_for + Duration::from_millis(1)) => {
+                        if flush(true).is_err() {
+                            break;
+                        }
+                    }
+                    _ = wake.notified() => {}
+                    _ = done.notified() => break,
+                }
+            }
+        })
+    };
+    let sink_cancel_for_delta = cancel_token.clone();
+    let sink_engine_for_delta = state.engine.clone();
+    let sink_for_delta = sink.clone();
     let mut delta_sink = move |delta: Delta| -> AppResult<()> {
-        if sink_cancel.is_cancelled() {
+        if sink_cancel_for_delta.is_cancelled() {
             return Err(AppError::Cancelled);
         }
         // 长生成期间持续刷新活跃时间：空闲卸载不能把正在推理的引擎当成闲置。
-        sink_engine.touch();
+        sink_engine_for_delta.touch();
         {
-            let mut state = sink_handle
+            let mut state = sink_for_delta
                 .lock()
                 .map_err(|_| AppError::Engine("流式状态锁异常".into()))?;
             state.push(delta);
-            let (text, thinking) = state.take_due();
-            if !text.is_empty() || !thinking.is_empty() {
-                drop(state);
-                if !text.is_empty() {
-                    channel_handle
-                        .send(ChatEvent::Delta {
-                            meta: sink_meta.clone(),
-                            text,
-                        })
-                        .map_err(|_| AppError::Cancelled)?;
-                }
-                if !thinking.is_empty() {
-                    // 实测到思考输出 → 即时把该模型的 reasoning 能力翻正（一次性）。
-                    if !sink_reasoning_confirmed.load(std::sync::atomic::Ordering::Relaxed) {
-                        sink_reasoning_confirmed.store(true, std::sync::atomic::Ordering::Relaxed);
-                        let (generation, current_model) = sink_engine.probe_token();
-                        if current_model.as_deref() == Some(sink_model_id.as_str()) {
-                            sink_engine.confirm_reasoning_runtime(&sink_model_id, generation);
-                        }
-                    }
-                    channel_handle
-                        .send(ChatEvent::Thinking {
-                            meta: sink_meta.clone(),
-                            text: thinking,
-                        })
-                        .map_err(|_| AppError::Cancelled)?;
-                }
-            }
         }
-        Ok(())
+        // 释放锁后再发送；到期就发出，否则交给刷出任务等窗口。
+        let result = flush_pending(true);
+        flush_wake.notify_one();
+        result
     };
+
 
     let mut tool_calls_record: Option<Value> = None;
     // 多轮工具调用时每一轮都要落库；UI 会把卡片拼接展示，数据库不能只留最后一轮。
@@ -5785,7 +6106,15 @@ pub async fn chat_send(
             .filter(|r| !r.eq_ignore_ascii_case("diag"))
             .cloned()
             .collect();
-        if let Some(block) = build_workspace_refs_block(ws, &file_refs) {
+        // @ 引用会把被点名文件读进内存（单文件 48KB、总量 120KB），必须丢进
+        // 阻塞线程池；在 async 运行时内同步读盘会占住 worker，拖慢同时到达的
+        // 其它命令（包括本轮的流式事件与取消响应）。
+        let ws_clone = ws.clone();
+        if let Ok(Some(block)) = tokio::task::spawn_blocking(move || {
+            build_workspace_refs_block(&ws_clone, &file_refs)
+        })
+        .await
+        {
             ref_blocks.push(block);
         }
     }
@@ -5959,6 +6288,7 @@ pub async fn chat_send(
                     enable_thinking,
                     tools: active_tools,
                     top_k: extra_sampling.top_k,
+                    min_p: extra_sampling.min_p,
                     presence_penalty: extra_sampling.presence_penalty,
                     frequency_penalty: extra_sampling.frequency_penalty,
                     repeat_penalty: extra_sampling.repeat_penalty,
@@ -5969,6 +6299,19 @@ pub async fn chat_send(
                 }
             };
             let streamed = {
+                // 全流程反馈补全：引擎已就绪但唯一推理槽被占用（另一会话生成、
+                // 后台标题归纳等）时，acquire_chat() 会在此挂起等待。此前界面仍
+                // 停留在「模型已就绪，正在生成回复…」，与真实状态不符。检测到
+                // 占用就先推一条排队提示；拿到槽位后首个 delta/thinking 到达会
+                // 清空等待态，提示自然切换为正文。chat_busy() 只是提示用途，
+                // 真正的串行化仍由下面的 semaphore 保证，不改变并发语义。
+                if state.engine.chat_busy() {
+                    let _ = on_event.send(ChatEvent::Waiting {
+                        meta: event_meta.clone(),
+                        stage: "queued".into(),
+                        message: "前面的回复仍在生成，正在排队…".into(),
+                    });
+                }
                 let _infer_guard = state.engine.acquire_chat().await;
                 adapter
                     .chat_stream(&request, &mut delta_sink, &cancel_token)
@@ -6068,6 +6411,7 @@ pub async fn chat_send(
                     enable_thinking: Some(false),
                     tools: None,
                     top_k: extra_sampling.top_k,
+                    min_p: extra_sampling.min_p,
                     presence_penalty: extra_sampling.presence_penalty,
                     frequency_penalty: extra_sampling.frequency_penalty,
                     repeat_penalty: extra_sampling.repeat_penalty,
@@ -6129,15 +6473,20 @@ pub async fn chat_send(
             } else {
                 done
             };
-            // 输出协议层体检：清掉模板控制标记、把异常（循环、只有思考等）提示给用户。
-            // 放在重试之后、落库与工具循环之前，流式/非流式/重试三条路径都能覆盖。
-            let mut done = protocol_sanitize(done, &on_event, &event_meta);
+            // 先把缓冲区里未提交的尾部增量刷出去，再做协议层体检。
+            // 顺序不能反：protocol_sanitize 在需要清理控制标记时会发一条
+            // Replace（内容是完整正文，已包含这段尾部），若此时尾部还留在
+            // pending 里，随后的 send_pending 会再发一遍 Delta，前端把
+            // 同一段尾巴追加到已完整替换的正文后面 → 尾巴重复。
             {
                 let mut state = sink
                     .lock()
                     .map_err(|_| AppError::Engine("流式状态锁异常".into()))?;
                 send_pending(&on_event, &mut state, &event_meta)?;
             }
+            // 输出协议层体检：清掉模板控制标记、把异常（循环、只有思考等）提示给用户。
+            // 放在重试之后、落库与工具循环之前，流式/非流式/重试三条路径都能覆盖。
+            let mut done = protocol_sanitize(done, &on_event, &event_meta);
             // 内置协议解析：把正文里的 <tool_call> 块转成与原生 tool_calls 完全相同的结构。
             // 解析后正文必须清掉这些块，否则用户会看到裸 JSON，下一轮回灌也会重复触发。
             if builtin_tools && !has_tool_calls(&done.tool_calls) {
@@ -6278,6 +6627,7 @@ pub async fn chat_send(
                         enable_thinking: Some(false),
                         tools: None,
                         top_k: extra_sampling.top_k,
+                        min_p: extra_sampling.min_p,
                         presence_penalty: extra_sampling.presence_penalty,
                         frequency_penalty: extra_sampling.frequency_penalty,
                         repeat_penalty: extra_sampling.repeat_penalty,
@@ -6648,15 +6998,26 @@ pub async fn chat_send(
         Ok::<ChatDone, AppError>(final_done)
     }
     .await;
+    // 本轮生成已结束：停掉尾部刷出任务，再排空剩余 pending。顺序很重要——
+    // 若让任务继续跑，它可能与我们下面的 take_all 争抢 pending，导致最后几个
+    // token 被拆成两条事件或在 Done 之后才发出。先停任务，再一次性取走全部。
+    flush_done.notify_one();
+    let _ = flush_task.await;
 
-    let (produced, produced_thinking, pending_text, pending_thinking, ttft_ms, duration_ms) = {
+    let (produced, produced_thinking, pending_text, pending_thinking, ttft_ms, ttft_total_ms, duration_ms) = {
         let mut state = sink
             .lock()
             .map_err(|_| AppError::Engine("流式状态锁异常".into()))?;
         let (pending_text, pending_thinking) = state.take_all();
+        // 引擎侧首字：锚点在「引擎就绪 + 提示词组装完毕」之后，只含 prefill 与首字。
         let ttft = state.first_delta_at.and_then(|first| {
             state.created_at.map(|created| first.duration_since(created).as_millis() as i64)
         });
+        // 端到端首字：从「用户按下发送」算起，含模型冷加载与提示词组装。
+        // 这才是用户实际等的那段时间，也是与终端基准可比的口径。
+        let ttft_total = state
+            .first_delta_at
+            .map(|first| first.duration_since(turn_started).as_millis() as i64);
         let duration = state
             .created_at
             .map(|created| created.elapsed().as_millis() as i64)
@@ -6667,6 +7028,7 @@ pub async fn chat_send(
             pending_text,
             pending_thinking,
             ttft,
+            ttft_total,
             duration,
         )
     };
@@ -6702,6 +7064,7 @@ pub async fn chat_send(
                         finished: &str,
                         error: Option<String>| {
         t.ttft_ms = ttft_ms;
+        t.ttft_total_ms = ttft_total_ms;
         t.duration_ms = duration_ms;
         t.prompt_tokens = prompt_tokens;
         t.completion_tokens = completion_tokens;
@@ -6789,7 +7152,9 @@ pub async fn chat_send(
             let record = if produced.trim().is_empty() && !has_tool_trail {
                 None
             } else {
-                save_assistant(
+                // 落库失败不能静默吞掉：这段回答只在当前气泡里可见，刷新会话后
+                // 整段消失，用户会以为白跑了。至少要写进日志供排查。
+                match save_assistant(
                     &state,
                     &session_id,
                     produced,
@@ -6801,7 +7166,13 @@ pub async fn chat_send(
                     Some(turn_started.elapsed().as_millis() as i64),
                 )
                 .await
-                .ok()
+                {
+                    Ok(record) => Some(record),
+                    Err(save_err) => {
+                        log::warn!("取消轮次的助手消息落库失败: {}", save_err.message());
+                        None
+                    }
+                }
             };
             let _ = on_event.send(ChatEvent::Cancelled {
                 meta: event_meta.clone(),
@@ -6823,8 +7194,11 @@ pub async fn chat_send(
                 .as_ref()
                 .and_then(|v| v.as_array())
                 .is_some_and(|items| !items.is_empty());
+            // 落库失败必须让用户看到：Error 事件带着 partial，界面上这段回答
+            // 还在，但刷新会话后整段消失。没有提示的话用户会以为模型白答了。
+            let mut save_failed: Option<String> = None;
             if !produced.trim().is_empty() || has_tool_trail {
-                let _ = save_assistant(
+                if let Err(save_err) = save_assistant(
                     &state,
                     &session_id,
                     produced.clone(),
@@ -6835,7 +7209,11 @@ pub async fn chat_send(
                     reply_model.clone(),
                     Some(turn_started.elapsed().as_millis() as i64),
                 )
-                .await;
+                .await
+                {
+                    log::warn!("错误轮次的助手消息落库失败: {}", save_err.message());
+                    save_failed = Some(save_err.message());
+                }
             }
             let error_message = err.message();
             // Metal 粘性计算错误会被改写为可读提示并触发引擎自愈；
@@ -6850,6 +7228,10 @@ pub async fn chat_send(
                     .unwrap_or(display_message)
             } else {
                 display_message
+            };
+            let display_message = match save_failed {
+                Some(reason) => format!("{display_message}\n\n（回答未保存：{reason}，刷新会话后可能丢失）"),
+                None => display_message,
             };
             let _ = on_event.send(ChatEvent::Error {
                 meta: event_meta.clone(),
@@ -7294,7 +7676,7 @@ async fn save_assistant(
 mod tests {
     use super::{add_usage, agent_tool_defs, calls_mutate_workspace, allowed_tool_names, approval_category, builtin_allowed_names, builtin_results_payload, builtin_tool_prompt, build_rag_block, build_system_prompt, build_workspace_refs_block, clean_generated_title, count_round_failures, detect_tool_stall, eval_arithmetic, execute_tools, failure_streak_hint, format_number, has_tool_calls, history_images_for_message, is_fs_tool, is_read_only_tool, merge_workspace_refs, needs_tool_intent_nudge, normalize_json_for_signature, normalize_tool_name, parse_builtin_tool_calls, parse_ref_range, parse_tool_arguments, plan_block, repair_json_loose, response_is_corrupted, restore_tool_context, restore_tool_rounds, sanitize_history_text, select_history_images, subagent_tool_defs, tool_defs, tool_args_example, tool_results_for_storage, tool_round_signature, trim_history_to_soft_limit, validate_tool_args, vision_input_error, web_search_tool_def, AgentPermission, ChatEvent, ChatEventMeta, FAILURE_STREAK_HARD_LIMIT, FAILURE_STREAK_LIMIT, HistoryImageBudget, Workspace, HISTORY_IMAGE_MAX_BYTES};
     use crate::engine::adapter::{CancelToken, ChatDone, ChatMessage, ChatReq, EngineAdapter};
-    use crate::types::MessageRecord;
+    use crate::types::{ChatSummaryRecord, MessageRecord};
     use serde_json::json;
 
     #[test]
@@ -8949,6 +9331,164 @@ done
             {"id": "3", "type": "function", "function": {"name": "git_status", "arguments": "{}"}}
         ]);
         assert!(!calls_mutate_workspace(&reads));
+    }
+
+    #[test]
+    fn split_pinned_prefix_keeps_first_turns_stable() {
+        let msg = |i: usize| MessageRecord {
+            id: format!("m{i}"),
+            session_id: "s".into(),
+            role: if i % 2 == 0 { "user".into() } else { "assistant".into() },
+            content: format!("c{i}"),
+            token_count: None,
+            created_at: i as i64,
+            tool_calls_json: None,
+            thinking: None,
+            images_json: None,
+            attachment_ids_json: None,
+            model: None,
+            elapsed_ms: None,
+        };
+        // 短会话：最早的 4 条本来就落在滑动窗口里 → 不重复钉前缀，行为不变。
+        let short: Vec<_> = (0..6).map(msg).collect();
+        let head: Vec<_> = (0..4).map(msg).collect();
+        let (prefix, tail) = super::split_pinned_prefix(head, short.clone());
+        assert!(prefix.is_empty(), "窗口装得下时不该重复前缀");
+        assert_eq!(tail.len(), 6);
+        assert_eq!(tail.first().unwrap().id, "m0");
+
+        // 长会话：最早的 4 条被钉住，窗口滚动到最近的消息。
+        let tail: Vec<_> = (14..20).map(msg).collect();
+        let head: Vec<_> = (0..4).map(msg).collect();
+        let (prefix, tail) = super::split_pinned_prefix(head, tail);
+        let mut ids: Vec<_> = prefix.iter().map(|m| m.id.clone()).collect();
+        ids.extend(tail.iter().map(|m| m.id.clone()));
+        assert_eq!(ids, vec!["m0", "m1", "m2", "m3", "m14", "m15", "m16", "m17", "m18", "m19"]);
+
+        // 下一轮追加两条后，前缀仍以同样的 4 条开头：KV 缓存前缀可命中。
+        let next_tail: Vec<_> = (16..22).map(msg).collect();
+        let head: Vec<_> = (0..4).map(msg).collect();
+        let (prefix2, tail2) = super::split_pinned_prefix(head, next_tail);
+        let ids2: Vec<_> = prefix2.iter().map(|m| m.id.clone()).collect();
+        assert_eq!(&ids2[..], &ids[..4], "前缀必须逐轮完全一致");
+        assert_eq!(tail2.first().unwrap().id, "m16");
+    }
+
+    /// 稳定前缀不能绕过摘要截断：会话被压缩后，最早的几条已经被摘要替代，
+    /// 再钉回 prompt 等于把同一段对话的「原文版」和「摘要版」一起发给模型。
+    #[test]
+    fn pinned_prefix_respects_summary_cutoff() {
+        let msg = |i: usize| MessageRecord {
+            id: format!("m{i}"),
+            session_id: "s".into(),
+            role: if i % 2 == 0 { "user".into() } else { "assistant".into() },
+            content: format!("c{i}"),
+            token_count: None,
+            created_at: i as i64 * 100,
+            tool_calls_json: None,
+            thinking: None,
+            images_json: None,
+            attachment_ids_json: None,
+            model: None,
+            elapsed_ms: None,
+        };
+        // 摘要覆盖到 created_at <= 500：最早的 4 条（0..4）全在覆盖区间内。
+        let head: Vec<_> = (0..4).map(msg).collect();
+        let kept = super::filter_after_cutoff(head, 500);
+        assert!(
+            kept.is_empty(),
+            "已摘要的消息不能再被钉回 prompt，否则摘要被部分抵消"
+        );
+        // 截断点之后的消息原样保留，边界值（= 截断点）算已覆盖。
+        let head: Vec<_> = (0..8).map(msg).collect();
+        let kept = super::filter_after_cutoff(head, 500);
+        let ids: Vec<_> = kept.iter().map(|m| m.id.clone()).collect();
+        assert_eq!(ids, vec!["m6", "m7"]);
+    }
+
+    /// 接线本身：摘要存在时，前缀与窗口都要被过滤；没有摘要时原样保留。
+    #[test]
+    fn apply_summary_cutoff_filters_both_head_and_window() {
+        let msg = |i: usize| MessageRecord {
+            id: format!("m{i}"),
+            session_id: "s".into(),
+            role: if i % 2 == 0 { "user".into() } else { "assistant".into() },
+            content: format!("c{i}"),
+            token_count: None,
+            created_at: i as i64 * 100,
+            tool_calls_json: None,
+            thinking: None,
+            images_json: None,
+            attachment_ids_json: None,
+            model: None,
+            elapsed_ms: None,
+        };
+        let head: Vec<_> = (0..4).map(msg).collect();
+        let window: Vec<_> = (10..14).map(msg).collect();
+
+        // 有摘要：前缀被截断点之前的部分全部过滤掉，窗口同理。
+        let summary = ChatSummaryRecord {
+            summary: "早期对话摘要".into(),
+            cutoff_at: 500,
+            compressed_count: 2,
+            updated_at: 0,
+        };
+        let (head_out, window_out) =
+            super::apply_summary_cutoff(head.clone(), window.clone(), Some(&summary));
+        assert!(
+            head_out.is_empty(),
+            "被摘要覆盖的前缀不能再进 prompt"
+        );
+        assert_eq!(window_out.len(), 4);
+
+        // 没有摘要 / cutoff_at = 0：两条路径都原样保留，行为与从前一致。
+        let (head_out, window_out) = super::apply_summary_cutoff(head.clone(), window.clone(), None);
+        assert_eq!(head_out.len(), 4);
+        assert_eq!(window_out.len(), 4);
+        let empty = ChatSummaryRecord {
+            summary: String::new(),
+            cutoff_at: 0,
+            compressed_count: 0,
+            updated_at: 0,
+        };
+        let (head_out, window_out) =
+            super::apply_summary_cutoff(head.clone(), window.clone(), Some(&empty));
+        assert_eq!(head_out.len(), 4);
+        assert_eq!(window_out.len(), 4);
+    }
+
+    #[test]
+    fn sink_first_delta_flushes_immediately_then_throttles() {
+        use super::SinkState;
+        use std::time::{Duration, Instant};
+        let mut state = SinkState::default();
+        let t0 = Instant::now();
+        state.push(super::Delta {
+            text: Some("你好".into()),
+            thinking: None,
+        });
+        // 首个增量：窗口无历史发出记录 → 立即放行，不等待 16ms。
+        let (text, thinking) = state.take_due_at(t0);
+        assert_eq!(text, "你好");
+        assert!(thinking.is_empty());
+
+        // 窗口内连续到达的增量被合并，不逐 token 发送。
+        state.push(super::Delta {
+            text: Some("，".into()),
+            thinking: None,
+        });
+        let (text, _) = state.take_due_at(t0 + Duration::from_millis(3));
+        assert!(text.is_empty());
+        assert!(state.next_flush_in().is_some());
+        state.push(super::Delta {
+            text: Some("世界".into()),
+            thinking: None,
+        });
+        let (text, _) = state.take_due_at(t0 + Duration::from_millis(17));
+        assert_eq!(text, "，世界");
+
+        // 下一次唤醒时间在窗口到期后不再挂起，避免空转。
+        assert!(state.next_flush_in().is_none());
     }
 
 }

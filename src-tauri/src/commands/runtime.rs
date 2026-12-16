@@ -3,22 +3,61 @@
 //! 这里的命令只做编排：配置存 KV，安装逻辑在 engine::registry，网络客户端复用 AppState。
 
 use std::path::Path;
+use tauri::ipc::Channel;
 use tauri::State;
 
 use crate::constants::RUNTIME_PROBE_TIMEOUT_SECS;
 use crate::engine::registry;
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
-use crate::types::{ArchSupport, RuntimeConfig, RuntimeInfo, ServiceProbeResult};
+use crate::types::{
+    ArchSupport, RuntimeConfig, RuntimeInfo, RuntimeInstallEvent, RuntimeVersionOption,
+    ServiceProbeResult,
+};
 
 const RUNTIME_INFO: &[(&str, &str, &str, bool)] = &[
-    ("llamacpp", "llama.cpp / llama-server", "bundled", false),
+    ("llamacpp", "llama.cpp / llama-server", "bundled", true),
     ("mlx", "MLX (mlx-lm)", "python", true),
     ("mlx-vlm", "MLX-VLM（视觉与新架构后端）", "python", true),
     ("mistralrs", "mistral.rs", "bundled", true),
     ("onnx", "ONNX Runtime GenAI", "python", true),
     ("ollama", "Ollama 外部服务", "external", false),
 ];
+
+/// 把 llama-server 的 `--version` 压成简短徽标文案。
+/// `version: 1.0.0-dev (build 12728, commit ea7229481)` → `b12728 (1.0.0-dev)`。
+///
+/// 关键：探测失败时绝不能拿内置基线 tag 冒充实际版本。之前这样做让界面把
+/// 实际运行的 b12728 显示成 b13358，用户以为已经升级成功，结果 Qwen4 继续
+/// 报 unknown pre-tokenizer type。现在明确显示「版本未知」，并把构建号从任意
+/// 输出行里提取（dyld 报错可能排在版本行前面）。
+fn format_llamacpp_version(raw: &str) -> String {
+    // 安装标记文件里就是 `b13358` 这种紧凑格式，原样返回即可。
+    let trimmed = raw.trim();
+    if trimmed.len() <= 16 && trimmed.starts_with('b') && trimmed[1..].chars().all(|c| c.is_ascii_digit()) {
+        return trimmed.to_string();
+    }
+    let build = raw.lines().find_map(|line| {
+        line.split("build")
+            .nth(1)
+            .and_then(|rest| rest.trim_start().split([',', ' ', ')']).next())
+            .map(|v| v.trim_matches(|c: char| !c.is_ascii_digit()))
+            .filter(|v| !v.is_empty())
+    });
+    let semver = raw.lines().find_map(|line| {
+        line.trim()
+            .strip_prefix("version:")
+            .map(str::trim)
+            .and_then(|v| v.split(' ').next())
+            .filter(|v| !v.is_empty())
+    });
+    match (build, semver) {
+        (Some(b), Some(s)) => format!("b{b} ({s})"),
+        (Some(b), None) => format!("b{b}"),
+        (None, Some(s)) => s.to_string(),
+        (None, None) => "版本未知（未能读取二进制版本）".to_string(),
+    }
+}
 
 /// 组装单个运行时的展示信息。
 ///
@@ -39,8 +78,8 @@ async fn build_info(
         registry::RuntimeProbe::default()
     };
     let note = match id {
-        "llamacpp" if !installed => "未找到 llama-server。可用于内置二进制缺失时提示重装应用。".into(),
-        "llamacpp" => "随应用内置；更新请升级应用本体，也可把自编译二进制放到 ~/.foru/runtime/ 覆盖。".into(),
+        "llamacpp" if !installed => "未找到 llama-server。点「安装」可从 GitHub 一键下载官方预编译包；也可把自编译二进制放到 ~/.foru/runtime/llama/ 覆盖。".into(),
+        "llamacpp" => "版本徽标显示的是实际二进制版本（读取失败会写「版本未知」，不再用默认值冒充）；Qwen4 需要 b12973+，点「升级」或展开「查看版本」安装 b13358。".into(),
         "ollama" if !installed => "未在 PATH 或常见安装位置找到 Ollama。安装后可用它运行 GGUF 模型。".into(),
         "ollama" => "外部服务：保持 ollama serve 运行；升级可用 ollama update 或从 ollama.com 重装。".into(),
         "mistralrs" if !installed => "首次选择 safetensors 模型时会自动下载预编译包。".into(),
@@ -90,12 +129,31 @@ async fn build_info(
         }
         _ => String::new(),
     };
+    // llama.cpp 的 --version 形如 `version: 1.0.0-dev (build 12728, commit ...)`。
+    // 直接展示整行太长，提取成 `b12728 (1.0.0-dev)`；探测失败时明确写「版本未知」，
+    // 不能拿内置基线冒充实际版本，否则用户会误以为新模型不支持是模型问题。
+    let version = if id == "llamacpp" {
+        let formatted = format_llamacpp_version(&probe.version);
+        if formatted.contains("版本未知") {
+            // 二进制探测失败时读安装标记，避免「装好了却说未知」。
+            let tag = registry::llamacpp_installed_tag(data_dir);
+            if tag.is_empty() {
+                formatted
+            } else {
+                format_llamacpp_version(&tag)
+            }
+        } else {
+            formatted
+        }
+    } else {
+        probe.version
+    };
     RuntimeInfo {
         id: id.to_string(),
         name: name.to_string(),
         kind: kind.to_string(),
         installed,
-        version: probe.version,
+        version,
         latest: String::new(),
         path: path.map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
         size_bytes: probe.size_bytes,
@@ -174,12 +232,22 @@ pub async fn runtime_check_updates(state: State<'_, AppState>) -> AppResult<Vec<
     Ok(infos)
 }
 
+/// 拉取 llama.cpp 可安装的实时版本列表（GitHub releases.atom，10 分钟缓存）。
+#[tauri::command]
+pub async fn runtime_llamacpp_versions(
+    state: State<'_, AppState>,
+) -> AppResult<Vec<RuntimeVersionOption>> {
+    Ok(registry::llamacpp_versions(&state.http).await)
+}
+
 /// 手动安装 / 升级运行时。version 为空表示使用配置里的默认版本。
+/// on_event 推送真实下载进度，解决「点安装只转圈、不知在不在下载」的问题。
 #[tauri::command]
 pub async fn runtime_install(
     state: State<'_, AppState>,
     id: String,
     version: Option<String>,
+    on_event: Channel<RuntimeInstallEvent>,
 ) -> AppResult<RuntimeInfo> {
     let data_dir = state.paths.data_dir.clone();
     let requested = version.filter(|v| !v.trim().is_empty());
@@ -190,13 +258,32 @@ pub async fn runtime_install(
             log::warn!("升级运行时前停止引擎失败: {error}");
         }
     }
-    match id.as_str() {
+    // 非 llama.cpp 的运行时（Python/pip 类）没有逐字节下载流，发一个「安装中」阶段，
+    // 让前端不再只有一个静止的转圈；llama.cpp 走带进度的专用安装函数。
+    if id != "llamacpp" {
+        let _ = on_event.send(RuntimeInstallEvent::Starting {
+            runtime_id: id.clone(),
+            version: requested.clone().unwrap_or_default(),
+            message: "正在准备安装环境…".into(),
+        });
+        let _ = on_event.send(RuntimeInstallEvent::Progress {
+            runtime_id: id.clone(),
+            phase: "install".into(),
+            received: 0,
+            total: 0,
+            percent: 0.0,
+            speed_bps: 0.0,
+        });
+    }
+    let install_result: AppResult<()> = match id.as_str() {
         "mistralrs" => {
-            registry::install_mistralrs(&data_dir, requested.as_deref(), true).await?;
+            registry::install_mistralrs(&data_dir, requested.as_deref(), true)
+                .await
+                .map(|_| ())
         }
-        "mlx" => {
-            registry::install_mlx(&data_dir, requested.as_deref(), true).await?;
-        }
+        "mlx" => registry::install_mlx(&data_dir, requested.as_deref(), true)
+            .await
+            .map(|_| ()),
         "mlx-vlm" => {
             // 版本留空时用运行时中心的锁定值；锁定值也为空则用内置下限。
             let pinned = requested.clone().or_else(|| {
@@ -207,23 +294,50 @@ pub async fn runtime_install(
                     .filter(|v| !v.is_empty())
             });
             let version = pinned.unwrap_or_else(|| crate::constants::MLX_VLM_VERSION.to_string());
-            registry::install_mlx_vlm(&data_dir, &version, true).await?;
+            registry::install_mlx_vlm(&data_dir, &version, true)
+                .await
+                .map(|_| ())
         }
-        "onnx" => {
-            registry::install_onnx(&data_dir, requested.as_deref(), true).await?;
-        }
+        "onnx" => registry::install_onnx(&data_dir, requested.as_deref(), true)
+            .await
+            .map(|_| ()),
         "llamacpp" => {
-            return Err(AppError::Engine(
-                "llama-server 随应用内置，无法单独更新。请升级应用本体；也可把自制二进制放到 ~/.foru/runtime/ 覆盖。".into(),
-            ));
+            // 一键安装/升级到数据目录，resolve_binary 会优先于应用内置版本使用它。
+            // 未指定版本时先查可安装的 nightly 版本：GitHub latest 可能是无二进制的
+            // 源码标记 v1.1.1，直接拼资产名会 404；registry::check_latest 已把它过滤掉，
+            // 查不到（离线/限流）时回退到 LLAMACPP_DEFAULT_TAG（已 >= b12973）。
+            let version = match requested.as_deref() {
+                Some(v) if !v.trim().is_empty() => v.trim().to_string(),
+                _ => {
+                    let latest = registry::check_latest(&state.http, "llamacpp").await;
+                    if latest.is_empty() {
+                        crate::constants::LLAMACPP_DEFAULT_TAG.to_string()
+                    } else {
+                        latest
+                    }
+                }
+            };
+            registry::install_llamacpp_with_progress(
+                &data_dir,
+                Some(&version),
+                true,
+                Some(&on_event),
+            )
+            .await
+            .map(|_| ())
         }
-        "ollama" => {
-            return Err(AppError::Engine(
-                "Ollama 是独立应用，请从 ollama.com 下载安装；安装后回到这里重新探测即可。".into(),
-            ));
-        }
-        _ => return Err(AppError::Config(format!("未知运行时: {id}"))),
-    }
+        "ollama" => Err(AppError::Engine(
+            "Ollama 是独立应用，请从 ollama.com 下载安装；安装后回到这里重新探测即可。".into(),
+        )),
+        _ => Err(AppError::Config(format!("未知运行时: {id}"))),
+    };
+    install_result.map_err(|e| {
+        let _ = on_event.send(RuntimeInstallEvent::Failed {
+            runtime_id: id.clone(),
+            message: e.to_string(),
+        });
+        e
+    })?;
     let (name, kind, can_install) = RUNTIME_INFO
         .iter()
         .find(|item| item.0 == id)
@@ -346,7 +460,27 @@ mod tests {
             ids,
             vec!["llamacpp", "mlx", "mlx-vlm", "mistralrs", "onnx", "ollama"]
         );
-        assert!(RUNTIME_INFO.iter().any(|item| item.3));
+        // llama.cpp 必须可由应用内一键安装，否则用户无法自助更新内置版本。
+        let llamacpp = RUNTIME_INFO.iter().find(|item| item.0 == "llamacpp").unwrap();
+        assert!(llamacpp.3, "llama.cpp 应支持应用内安装/升级");
         assert!(RUNTIME_INFO.iter().any(|item| !item.3));
+    }
+
+    #[test]
+    fn format_llamacpp_version_shows_short_badge_and_never_empty() {
+        assert_eq!(
+            format_llamacpp_version("version: 1.0.0-dev (build 12728, commit ea7229481)"),
+            "b12728 (1.0.0-dev)"
+        );
+        assert_eq!(format_llamacpp_version("version: 1.0.0-dev (build 13000)"), "b13000 (1.0.0-dev)");
+        assert_eq!(
+            format_llamacpp_version("dyld: Library not loaded\nsome output\nversion: 1.0.0-dev (build 13100)"),
+            "b13100 (1.0.0-dev)"
+        );
+        // 探测失败必须如实显示未知：拿 b13358 冒充实际 b12728 会掩盖引擎过旧。
+        assert_eq!(format_llamacpp_version(""), "版本未知（未能读取二进制版本）");
+        // 安装时写入的 version.txt 是紧凑的 bNNNN，必须原样识别而非落回「版本未知」。
+        assert_eq!(format_llamacpp_version("b13358"), "b13358");
+        assert_eq!(format_llamacpp_version("b13358\n"), "b13358");
     }
 }

@@ -296,7 +296,12 @@ impl EngineAdapter for OpenAiCompat {
                 )));
             }
             while let Some((pos, sep_len)) = find_frame_boundary(&buffer) {
-                let block: String = buffer.drain(..pos + sep_len).collect();
+                // split_off 一次 memcpy 换出这一帧；drain(..).collect() 是逐字符
+                // 拷贝，在解码热路径上每帧都要走一遍。
+                let block: String = {
+                    let tail = buffer.split_off(pos + sep_len);
+                    std::mem::replace(&mut buffer, tail)
+                };
                 let finished = consume_sse_block(
                     &block,
                     &mut done,
@@ -317,15 +322,25 @@ impl EngineAdapter for OpenAiCompat {
             }
         }
         // 流结束时吐出被保留的尾部（可能是半个标签或最后几个 token）。
+        // 尾部必须同时走 sink：此前它只进了 done.content（落库），没作为 delta
+        // 推给前端，于是「流式看到的正文」比「落库的正文」少最后几个字符。
         let (tail_think, tail_content) = think_parser.finish();
         if !tail_think.is_empty() {
             done.thinking
                 .get_or_insert_with(String::new)
                 .push_str(&tail_think);
+            sink(Delta {
+                text: None,
+                thinking: Some(tail_think),
+            })?;
         }
         if !tail_content.is_empty() {
             corruption.push(&tail_content);
             done.content.push_str(&tail_content);
+            sink(Delta {
+                text: Some(tail_content),
+                thinking: None,
+            })?;
         }
         if !tool_calls.is_empty() {
             done.tool_calls = Some(Value::Array(tool_calls));
@@ -370,7 +385,10 @@ impl EngineAdapter for OpenAiCompat {
         // 先带取消读完整响应体，再本地解析。
         let body = read_body_text(resp, cancel).await?;
         let value: Value = serde_json::from_str(&body)?;
-        if let Some(err) = value.get("error") {
+        // `error` 字段存在但为 null 时不能当成错误：不少 OpenAI 兼容上游
+        // 在正常帧里固定带 `"error": null`。此前 value.get("error") 命中 null
+        // 就直接报错，整轮在第一帧就被打断（表现为「后端错误: null」+ 空回答）。
+        if let Some(err) = value.get("error").filter(|e| !e.is_null()) {
             return Err(AppError::Engine(format!("后端错误: {err}")));
         }
         let choice = value
@@ -459,6 +477,12 @@ fn consume_sse_block(
 ) -> AppResult<bool> {
     // 不能在 [DONE] 处立刻返回：同一 SSE block 里它后面可能还有 usage 行。
     let mut finished = false;
+    // 先收集本帧的 data: 行。SSE 规范里同一帧的多个 data: 行属于**同一个**
+    // 负载（用 \n 连接）；现实里也常见「一行一个 JSON」。两种都支持：
+    // 先逐行解析，逐行解析失败的那几行再按规范拼起来重试一次。
+    // 此前逐行独立解析且失败即丢弃：负载被拆行时 JSON 解析失败，整段内容
+    // 静默丢失（用户只看到空回答 + 一句泛泛的异常提示）。
+    let mut payloads: Vec<&str> = Vec::new();
     for line in block.lines() {
         let Some(data) = line.trim().strip_prefix("data:") else {
             continue;
@@ -471,70 +495,107 @@ fn consume_sse_block(
             finished = true;
             continue;
         }
+        payloads.push(data);
+    }
+    // 逐行解析失败的行，收集起来按 SSE 规范拼成完整负载再试一次。
+    let mut unparsed: Vec<&str> = Vec::new();
+    for data in payloads {
         let Ok(value) = serde_json::from_str::<Value>(data) else {
+            unparsed.push(data);
             continue;
         };
-        if let Some(err) = value.get("error") {
-            return Err(AppError::Engine(format!("后端错误: {err}")));
-        }
-        if let Some(n) = cached_tokens_of(&value) {
-            done.cached_tokens = Some(n);
-        }
-        if let Some(usage) = value.get("usage") {
-            if let Some(n) = usage.get("prompt_tokens").and_then(|v| v.as_i64()) {
-                done.prompt_tokens = Some(n);
-            }
-            if let Some(n) = usage.get("completion_tokens").and_then(|v| v.as_i64()) {
-                done.completion_tokens = Some(n);
-            }
-        }
-        let Some(choice) = value
-            .get("choices")
-            .and_then(|v| v.as_array())
-            .and_then(|arr| arr.first())
-        else {
-            continue;
-        };
-        if let Some(delta) = choice.get("delta") {
-            let text = delta
-                .get("content")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let mut thinking = delta
-                .get("reasoning_content")
-                .or_else(|| delta.get("reasoning"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            // 正文里内嵌的 <think> 一并归入思考，不让推理过程混进回答。
-            let (inline_think, inline_text) = think_parser.push(&text);
-            thinking.push_str(&inline_think);
-            let text = inline_text;
-            if !thinking.is_empty() {
-                done.thinking
-                    .get_or_insert_with(String::new)
-                    .push_str(&thinking);
-            }
-            if !text.is_empty() {
-                done.content.push_str(&text);
-                corruption.push(&text);
-            }
-            if !text.is_empty() || !thinking.is_empty() {
-                sink(Delta {
-                    text: (!text.is_empty()).then_some(text),
-                    thinking: (!thinking.is_empty()).then_some(thinking),
-                })?;
-            }
-            if let Some(calls) = delta.get("tool_calls").and_then(|v| v.as_array()) {
-                merge_tool_calls(tool_calls, calls);
-            }
-        }
-        if choice.get("finish_reason").and_then(|v| v.as_str()).is_some() {
-            *seen_finish = true;
+        consume_sse_value(&value, done, tool_calls, corruption, seen_finish, think_parser, sink)?;
+    }
+    if !unparsed.is_empty() && unparsed.len() > 1 {
+        let joined = unparsed.join("\n");
+        if let Ok(value) = serde_json::from_str::<Value>(&joined) {
+            consume_sse_value(
+                &value,
+                done,
+                tool_calls,
+                corruption,
+                seen_finish,
+                think_parser,
+                sink,
+            )?;
         }
     }
     Ok(finished)
+}
+
+/// 处理一个已解析的 SSE 负载：usage / error / delta。
+fn consume_sse_value(
+    value: &Value,
+    done: &mut ChatDone,
+    tool_calls: &mut Vec<Value>,
+    corruption: &mut CorruptionTracker,
+    seen_finish: &mut bool,
+    think_parser: &mut Reasoner,
+    sink: &mut (dyn FnMut(Delta) -> AppResult<()> + Send),
+) -> AppResult<()> {
+    // `error` 字段存在但为 null 时不能当成错误：不少 OpenAI 兼容上游
+    // 在正常帧里固定带 `"error": null`。此前 value.get("error") 命中 null
+    // 就直接报错，整轮在第一帧就被打断（表现为「后端错误: null」+ 空回答）。
+    if let Some(err) = value.get("error").filter(|e| !e.is_null()) {
+        return Err(AppError::Engine(format!("后端错误: {err}")));
+    }
+    if let Some(n) = cached_tokens_of(&value) {
+        done.cached_tokens = Some(n);
+    }
+    if let Some(usage) = value.get("usage") {
+        if let Some(n) = usage.get("prompt_tokens").and_then(|v| v.as_i64()) {
+            done.prompt_tokens = Some(n);
+        }
+        if let Some(n) = usage.get("completion_tokens").and_then(|v| v.as_i64()) {
+            done.completion_tokens = Some(n);
+        }
+    }
+    let Some(choice) = value
+        .get("choices")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+    else {
+        return Ok(());
+    };
+    if let Some(delta) = choice.get("delta") {
+        let text = delta
+            .get("content")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let mut thinking = delta
+            .get("reasoning_content")
+            .or_else(|| delta.get("reasoning"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        // 正文里内嵌的 <think> 一并归入思考，不让推理过程混进回答。
+        let (inline_think, inline_text) = think_parser.push(&text);
+        thinking.push_str(&inline_think);
+        let text = inline_text;
+        if !thinking.is_empty() {
+            done.thinking
+                .get_or_insert_with(String::new)
+                .push_str(&thinking);
+        }
+        if !text.is_empty() {
+            done.content.push_str(&text);
+            corruption.push(&text);
+        }
+        if !text.is_empty() || !thinking.is_empty() {
+            sink(Delta {
+                text: (!text.is_empty()).then_some(text),
+                thinking: (!thinking.is_empty()).then_some(thinking),
+            })?;
+        }
+        if let Some(calls) = delta.get("tool_calls").and_then(|v| v.as_array()) {
+            merge_tool_calls(tool_calls, calls);
+        }
+    }
+    if choice.get("finish_reason").and_then(|v| v.as_str()).is_some() {
+        *seen_finish = true;
+    }
+    Ok(())
 }
 
 /// 提取「命中提示缓存」的 token 数。
@@ -669,6 +730,9 @@ fn build_chat_body_with_stream(
     // 可拓展采样参数（OpenAI 兼容协议标准字段）。
     if let Some(top_k) = req.top_k {
         body["top_k"] = json!(top_k);
+    }
+    if let Some(v) = req.min_p {
+        body["min_p"] = json!(v);
     }
     if let Some(v) = req.presence_penalty {
         body["presence_penalty"] = json!(v);
@@ -822,6 +886,88 @@ mod tests {
         assert!(!finished, "finish_reason 本身不该当作 [DONE]");
         assert!(finish, "但要置位，让上层用短尾帧窗口收尾");
         assert_eq!(done.content, "ok");
+    }
+
+    #[test]
+    fn sse_block_with_null_error_is_not_treated_as_failure() {
+        // 不少 OpenAI 兼容上游在正常帧里固定带 `"error": null`。
+        // 此前 value.get("error") 命中 null 就直接报错，整轮在第一帧被打断
+        // （用户看到「后端错误: null」+ 空回答）。
+        let block = concat!(
+            "data: {\"error\":null,\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let mut done = ChatDone::default();
+        let mut calls = Vec::new();
+        let mut corruption = CorruptionTracker::new();
+        let mut think_parser = Reasoner::default();
+        let mut finish = false;
+        let mut sink = |_delta: Delta| Ok(());
+        let finished = consume_sse_block(
+            block, &mut done, &mut calls, &mut corruption, &mut finish, &mut think_parser, &mut sink,
+        )
+        .expect("error:null 不应让整轮失败");
+        assert!(finished, "[DONE] 必须报结束");
+        assert_eq!(done.content, "hi");
+    }
+
+    #[test]
+    fn sse_block_with_real_error_still_fails() {
+        // 反向对照：真正的错误对象仍必须让整轮失败。
+        let block = "data: {\"error\":{\"message\":\"boom\"}}\n\n";
+        let mut done = ChatDone::default();
+        let mut calls = Vec::new();
+        let mut corruption = CorruptionTracker::new();
+        let mut think_parser = Reasoner::default();
+        let mut finish = false;
+        let mut sink = |_delta: Delta| Ok(());
+        let err = consume_sse_block(
+            block, &mut done, &mut calls, &mut corruption, &mut finish, &mut think_parser, &mut sink,
+        )
+        .expect_err("真正的 error 必须报错");
+        assert!(err.message().contains("boom"), "{}", err.message());
+    }
+
+    #[test]
+    fn sse_block_with_split_json_data_lines_is_reassembled() {
+        // SSE 规范：同一帧的多个 data: 行属于同一个负载（用 \n 连接）。
+        // 此前逐行独立解析，负载被拆行时 JSON 解析失败 → 整段内容静默丢失。
+        let block = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":",
+            "\"hello\"",
+            "}}]}\n\n",
+        );
+        let mut done = ChatDone::default();
+        let mut calls = Vec::new();
+        let mut corruption = CorruptionTracker::new();
+        let mut think_parser = Reasoner::default();
+        let mut finish = false;
+        let mut sink = |_delta: Delta| Ok(());
+        consume_sse_block(
+            block, &mut done, &mut calls, &mut corruption, &mut finish, &mut think_parser, &mut sink,
+        )
+        .expect("拆行的负载应被拼回后正常解析");
+        assert_eq!(done.content, "hello");
+    }
+
+    #[test]
+    fn sse_block_with_multiple_json_data_lines_still_works() {
+        // 反向对照：一行一个 JSON（很多上游的真实做法）不能被拼坏。
+        let block = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"b\"}}]}\n\n",
+        );
+        let mut done = ChatDone::default();
+        let mut calls = Vec::new();
+        let mut corruption = CorruptionTracker::new();
+        let mut think_parser = Reasoner::default();
+        let mut finish = false;
+        let mut sink = |_delta: Delta| Ok(());
+        consume_sse_block(
+            block, &mut done, &mut calls, &mut corruption, &mut finish, &mut think_parser, &mut sink,
+        )
+        .unwrap();
+        assert_eq!(done.content, "ab");
     }
 
     #[test]
@@ -1071,6 +1217,65 @@ mod tests {
         assert_eq!(done.content, "你");
         assert_eq!(done.prompt_tokens, Some(18));
         assert_eq!(done.completion_tokens, Some(256));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn chat_stream_emits_reasoner_tail_at_end_of_stream() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // Reasoner 会把「可能是思考标签前缀」的尾巴留住（这里是 "<thi"）。
+        // 流结束时它必须既进 done.content（落库），也必须推给前端：
+        // 只落库不推送的话，用户看到的正文比落库的正文少最后几个字符。
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).await.unwrap();
+            let payload = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"hi<thi\"}}]}\n\n",
+                "data: [DONE]\n\n",
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let adapter = OpenAiCompat::new(
+            reqwest::Client::new(),
+            format!("http://{addr}"),
+            None,
+            "m",
+            "test",
+        );
+        let mut streamed = Vec::new();
+        let mut sink = |delta: Delta| {
+            if let Some(text) = delta.text {
+                streamed.push(text);
+            }
+            Ok(())
+        };
+        let done = adapter
+            .chat_stream(
+                &ChatReq {
+                    messages: &[ChatMessage::text("user", "hi")],
+                    ..Default::default()
+                },
+                &mut sink,
+                &CancelToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(done.content, "hi<thi", "尾部必须进落库内容");
+        assert_eq!(
+            streamed.concat(),
+            "hi<thi",
+            "尾部必须也推给前端，否则界面上的正文比落库的短"
+        );
         server.await.unwrap();
     }
 

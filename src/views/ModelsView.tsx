@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { open } from '@tauri-apps/plugin-dialog'
 import { errorMessage, ipc } from '../lib/ipc'
-import type { CatalogModel, FileRole, FitAssessment, ModelProfile, ModelRecord, OnlineModel, ProviderConfig, ResolvedModel } from '../lib/types'
-import { basenameOf, canonicalRepoUrl, downloadOriginUrl, etaText, formatBytes, formatCompact, modelOriginUrl, quantLabel, speedText } from '../lib/utils'
+import type { CatalogModel, FileRole, FitAssessment, ModelLaunchOverrides, ModelProfile, ModelRecord, OnlineModel, ProviderConfig, ResolvedModel } from '../lib/types'
+import { baseModelName, basenameOf, canonicalRepoUrl, downloadOriginUrl, etaText, formatBytes, formatCompact, modelOriginUrl, quantLabel, speedText } from '../lib/utils'
+import { allRepoFiles, filesOfGroup, groupDisplayName, modelDirName, normalizeFileGroups, representativeOfFile } from '../lib/ggufShards'
 import { useModelsStore } from '../stores/models'
 import { useRuntimeStore } from '../stores/runtime'
 import type { DownloadItem } from '../stores/models'
@@ -110,6 +111,43 @@ function formatCtxLabel(ctx: number): string {
   return ctx >= 1024 ? `${Math.round(ctx / 1024)}K` : String(ctx)
 }
 
+/** 每个模型上次保存的加载策略（按模型 id 隔离，互不污染）。 */
+const MODEL_LAUNCH_KEY = 'foru.modelLaunch.v1'
+type LaunchProfile = 'auto' | 'fast' | 'lowmem'
+
+function loadModelLaunchMap(): Record<string, ModelLaunchOverrides> {
+  try {
+    const raw = localStorage.getItem(MODEL_LAUNCH_KEY)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw) as Record<string, unknown>
+    const out: Record<string, ModelLaunchOverrides> = {}
+    for (const [key, value] of Object.entries(parsed)) {
+      if (value && typeof value === 'object') out[key] = value as ModelLaunchOverrides
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
+
+function saveModelLaunch(modelId: string, launch: ModelLaunchOverrides | null) {
+  try {
+    const map = loadModelLaunchMap()
+    if (!launch || launch.loadMode == null) delete map[modelId]
+    else map[modelId] = launch
+    localStorage.setItem(MODEL_LAUNCH_KEY, JSON.stringify(map))
+  } catch {
+    // 记忆偏好，失败不影响加载。
+  }
+}
+
+/** 把 UI 的加载策略翻译成后端参数：auto/fast 不传覆盖（走智能默认 → 全速），
+ *  lowmem 传 loadMode='lowmem'（后端按模型大小智能决定是否 CPU 卸载，小模型不受影响）。 */
+function overridesForProfile(profile: LaunchProfile): ModelLaunchOverrides | null {
+  if (profile === 'auto' || profile === 'fast') return null
+  return { loadMode: 'lowmem' }
+}
+
 
 /** 新建自定义服务商的默认配置（小白友好：地址 + 协议 + 名称即可用）。 */
 function blankProvider(): ProviderConfig {
@@ -175,6 +213,8 @@ export function ModelsView() {
   const [loadTarget, setLoadTarget] = useState<ModelRecord | null>(null)
   const [ctxChoice, setCtxChoice] = useState('auto')
   const [customCtx, setCustomCtx] = useState('8192')
+  /** 本次加载策略（按模型记忆）：auto=智能默认、fast=全速、lowmem=低内存。 */
+  const [launchProfile, setLaunchProfile] = useState<LaunchProfile>('auto')
   /** 非 GGUF 模型由 config.json 决定的真实窗口；null = 读取中/读不到。 */
   const [modelMaxCtx, setModelMaxCtx] = useState<number | null>(null)
   const linkInputRef = useRef<HTMLInputElement | null>(null)
@@ -205,6 +245,11 @@ export function ModelsView() {
       setCtxChoice('custom')
       setCustomCtx(String(saved))
     }
+    // 读取该模型上次保存的加载策略（按模型隔离，不会串到别的模型）。
+    const savedLaunch = loadModelLaunchMap()[model.id]
+    if (savedLaunch?.loadMode === 'lowmem') setLaunchProfile('lowmem')
+    else if (savedLaunch?.loadMode === 'none') setLaunchProfile('fast')
+    else setLaunchProfile('auto')
     setModelMaxCtx(null)
     setLoadTarget(model)
     // MLX / ONNX 的窗口由模型 config 决定：读出来展示，并限制软上限不超过它。
@@ -233,7 +278,10 @@ export function ModelsView() {
       ctx = modelMaxCtx
     }
     saveModelCtx(loadTarget.id, ctx)
-    void switchTo(loadTarget, loadTarget.id === activeId, ctx)
+    // 按模型保存并传入本次加载参数：只影响当前模型，其它模型继续全速运行。
+    const launch = overridesForProfile(launchProfile)
+    saveModelLaunch(loadTarget.id, launch)
+    void switchTo(loadTarget, loadTarget.id === activeId, ctx, launch)
     setLoadTarget(null)
   }
 
@@ -382,6 +430,12 @@ export function ModelsView() {
   const [resolved, setResolved] = useState<ResolvedModel | null>(null)
   const [resolving, setResolving] = useState(false)
   const [resolveError, setResolveError] = useState<string | null>(null)
+  /** 可选变体 → 实际仓库文件；分片集在这里保持成组。 */
+  const repoFileGroups = useMemo(
+    () => normalizeFileGroups(resolved?.files ?? [], resolved?.fileGroups),
+    [resolved],
+  )
+  const allResolvedFiles = useMemo(() => allRepoFiles(repoFileGroups), [repoFileGroups])
   const [selectedFiles, setSelectedFiles] = useState<string[]>([])
   /** 模型目录里实际已存在的仓库文件（app 下载过 / 手动放入 / 历史遗留）。 */
   const [localHits, setLocalHits] = useState<Set<string>>(new Set())
@@ -400,7 +454,7 @@ export function ModelsView() {
   useEffect(() => {
     if (!resolved || doneTaskCount === 0) return
     void ipc.catalogLocalHits([
-      ...resolved.files,
+      ...allResolvedFiles,
       ...(resolved.fileDetails ?? []).map((f) => f.path),
     ])
       .then((hits) => setLocalHits(new Set(hits)))
@@ -431,8 +485,9 @@ export function ModelsView() {
       // 解析成功后按文件名核对本地模型目录：手动放入的投影、历史下载的文件
       // 都能立刻标成「已下载」，不再出现重解析后状态不变的问题。
       setLocalHits(new Set())
+      const resultGroups = normalizeFileGroups(result.files, result.fileGroups)
       void ipc.catalogLocalHits([
-        ...result.files,
+        ...allRepoFiles(resultGroups),
         ...(result.fileDetails ?? []).map((f) => f.path),
       ])
         .then((hits) => setLocalHits(new Set(hits)))
@@ -441,10 +496,10 @@ export function ModelsView() {
       // 用户仍可取消勾选，只拿自己需要的权重/配置。
       if (!result.supported && result.files.length > 0) {
         setLinkMode('files')
-        setSelectedFiles(result.files)
+        setSelectedFiles(allRepoFiles(resultGroups))
       } else {
         setLinkMode('library')
-        setSelectedFiles(result.file ? [result.file] : [])
+        setSelectedFiles(result.file ? filesOfGroup(resultGroups, result.file) : [])
       }
     } catch (error) {
       setResolveError(errorMessage(error))
@@ -474,14 +529,28 @@ export function ModelsView() {
     unknown: 'neutral',
   }
   const selectedSet = new Set(selectedFiles)
-  const toggleFile = (file: string) => {
-    // 已下载 / 已在下载队列的量化禁止再选中：不允许把同一份权重下两遍。
-    if (downloaded(file) || isQueued(file)) return
-    setSelectedFiles((current) => current.includes(file)
-      ? current.filter((item) => item !== file)
-      : [...current, file])
+  const groupOf = (representative: string) => filesOfGroup(repoFileGroups, representative)
+  const representativeOf = (file: string) => representativeOfFile(repoFileGroups, file)
+  /** 分片组只有全部落盘才算已下载；部分分片存在时仍允许补下其余分片。 */
+  const downloadedGroup = (representative: string) => groupOf(representative).every((file) => downloaded(file))
+  const queuedGroup = (representative: string) => groupOf(representative).some((file) => isQueued(file))
+  const toggleFile = (representative: string) => {
+    // 已下载 / 已在下载队列的分片不重复下；一次点击勾选/取消整个量化组。
+    const members = groupOf(representative).filter((file) => !downloaded(file) && !isQueued(file))
+    if (members.length === 0) return
+    const allSelected = members.every((file) => selectedSet.has(file))
+    setSelectedFiles((current) => {
+      const next = new Set(current)
+      for (const file of members) {
+        if (allSelected) next.delete(file)
+        else next.add(file)
+      }
+      return [...next]
+    })
   }
-  const selectedFitIndex = resolved ? Math.max(0, resolved.files.findIndex((file) => selectedSet.has(file))) : 0
+  const selectedFitIndex = resolved ? Math.max(0, resolved.files.findIndex(
+    (file) => groupOf(file).some((member) => selectedSet.has(member)),
+  )) : 0
   const activeFit = resolved?.fitness?.[selectedFitIndex]
   const mainFiles = resolved?.files.filter((file) => !isProjectorFile(file)) ?? []
   const projectorFiles = resolved?.files.filter(isProjectorFile) ?? []
@@ -552,14 +621,18 @@ export function ModelsView() {
       note?: string
       /** 后端给出的推荐文件：在行内显示「推荐」标记。 */
       recommended?: boolean
+      /** 分片组展示：去掉分片后缀的规范文件名，配合 shardCount 显示。 */
+      groupName?: string
+      shardCount?: number
     },
   ) => {
     const quant = quantLabel(file)
     const name = basenameOf(file)
     const size = fileSize(file)
-    const title = quant ?? name
-    const subtitle = quant ? name : null
-    const { selected, fit, downloaded: isDownloaded, projector, readOnly, note, recommended } = opts
+    const displayName = opts.groupName ?? name
+    const title = quant ?? displayName
+    const subtitle = quant ? displayName : null
+    const { selected, fit, downloaded: isDownloaded, projector, readOnly, note, recommended, shardCount } = opts
     // 实时下载状态：解析行随下载队列事件刷新（下载中百分比、暂停、校验中、失败等）。
     const task = downloadTaskFor(file)
     const busy = !!task && (task.status === 'starting' || task.status === 'downloading' || task.status === 'verifying')
@@ -581,6 +654,7 @@ export function ModelsView() {
           <span className="link-resolve__row__line">
             <span className="link-resolve__row__title">{title}</span>
             {subtitle ? <span className="link-resolve__row__subtitle">{subtitle}</span> : null}
+            {shardCount && shardCount > 1 ? <Badge tone="neutral">{shardCount} 个分片</Badge> : null}
             {recommended ? <Badge tone="success">推荐</Badge> : null}
           </span>
           {note ? <span className="link-resolve__row__note">{note}</span> : null}
@@ -633,7 +707,7 @@ export function ModelsView() {
         key={file}
         type="button"
         aria-pressed={selected}
-        title={`${file}${size != null ? ` · ${formatBytes(size)}` : ''}`}
+        title={`${groupOf(file).join('\n')}${size != null ? ` · 合计 ${formatBytes(size)}` : ''}`}
         className={classes}
         onClick={() => toggleFile(file)}
       >
@@ -667,7 +741,8 @@ export function ModelsView() {
     }
   }
 
-  const bundleNameFor = (file: string) => (file.split('/').pop() ?? file).replace(/\.gguf$/i, '')
+  /** 下载目录名：分片组去掉 `-0000N-of-` 后缀，同组分片才能落进同一个模型目录。 */
+  const bundleNameFor = (file: string) => modelDirName(file)
   /**
    * 多文件合并下载的目录名：只有一个主模型时用它的文件名（与视觉模型包一致），
    * 多个主模型时用仓库名，避免把两个量化塞进以其中一个命名的目录里。
@@ -699,7 +774,8 @@ export function ModelsView() {
     for (const main of mains) {
       const extras = uniqueProjectors.filter((file) => file !== main)
       // 主模型已在本地：只补投影文件，仍落进同一个 bundle 目录。
-      const files = downloaded(main) ? extras : [main, ...extras]
+      // 分片组要展开成全部分片，不能只下首片。
+      const files = downloadedGroup(main) ? extras : [...groupOf(main), ...extras]
       if (files.length === 0) continue
       await startDownload({
         repo,
@@ -791,8 +867,36 @@ export function ModelsView() {
         }
         // 没有任何可运行的主模型时，附属文件只能「仅下载」到独立目录。
         const filesOnly = downloadOnly || pending.length === 0
-        const all = [...pending, ...specialSelected]
         const repoSource = resolved.source === 'hf' || resolved.source === 'modelscope'
+        // GGUF 分片组：一组就是一个模型，必须整组落到同一个目录；
+        // 不同量化的分片不能混在一起，否则扫描与 llama.cpp 都会把它们当成一份权重。
+        const shardReps = [...new Set(pending.map(representativeOf))]
+          .filter((rep) => groupOf(rep).length > 1)
+        let shardFileCount = 0
+        for (const rep of shardReps) {
+          const members = pending.filter((file) => representativeOf(file) === rep)
+          if (members.length === 0) continue
+          shardFileCount += members.length
+          await startDownload({
+            repo: resolved.repo,
+            files: members,
+            bundleName: bundleNameFor(rep),
+            source: resolved.source,
+            revision: resolved.revision,
+            preferMirror,
+            downloadOnly: filesOnly,
+            originUrl: resolved.originUrl,
+          })
+        }
+        const remaining = pending.filter((file) => !shardReps.includes(representativeOf(file)))
+        if (shardReps.length > 0
+          && remaining.length === 0 && specialSelected.length === 0 && visionProjectors.length === 0) {
+          toast('info', filesOnly
+            ? `已开始仅下载 ${shardFileCount} 个分片文件到 ${shardReps.length} 个独立目录，不加入模型库 · 进度见下载任务`
+            : `已开始下载 ${shardReps.length} 组分片模型（共 ${shardFileCount} 个分片，每组在同一目录），进度见下载任务`)
+          return true
+        }
+        const all = [...remaining, ...specialSelected]
         if (repoSource && all.length > 1) {
           // 勾选多个文件 = 一个模型目录：主模型 / 视觉投影 / MTP 一起下载、一起扫描，
           // 不再各自平铺到 models 根目录变成几条互不相干的记录。
@@ -838,20 +942,23 @@ export function ModelsView() {
             : `已开始下载 ${started} 组模型文件（主模型 + 视觉投影在同一目录），完成后重新加载模型即可传图`)
           return true
         }
-        if (pending.length > 0) {
-          await startRepoFiles(resolved.repo, resolved.source, pending, preferMirror, downloadOnly, resolved.originUrl)
+        if (remaining.length > 0) {
+          await startRepoFiles(resolved.repo, resolved.source, remaining, preferMirror, downloadOnly, resolved.originUrl)
         }
         if (specialSelected.length > 0) {
           await startRepoFiles(resolved.repo, resolved.source, specialSelected, preferMirror, true, resolved.originUrl)
         }
-        const hasProjector = pending.some(isProjectorFile)
+        const fileCount = remaining.length + shardFileCount
+        const hasProjector = remaining.some(isProjectorFile)
         toast('info', downloadOnly
-          ? `已开始仅下载 ${pending.length + specialSelected.length} 个文件，不加入模型库 · 进度见下载任务`
+          ? `已开始仅下载 ${fileCount + specialSelected.length} 个文件，不加入模型库 · 进度见下载任务`
           : hasProjector
-            ? `已开始下载 ${pending.length} 个文件（含视觉投影），完成后重新加载模型即可传图`
+            ? `已开始下载 ${fileCount} 个文件（含视觉投影），完成后重新加载模型即可传图`
             : specialSelected.length > 0
-              ? `已开始下载 ${pending.length} 个模型文件；另有 ${specialSelected.length} 个附属文件仅下载到本地 · 进度见下载任务`
-              : `已开始下载 ${pending.length} 个文件，进度见下载任务`)
+              ? `已开始下载 ${fileCount} 个模型文件；另有 ${specialSelected.length} 个附属文件仅下载到本地 · 进度见下载任务`
+              : shardReps.length > 0
+                ? `已开始下载 ${shardReps.length} 组分片模型（共 ${shardFileCount} 个分片）及 ${remaining.length} 个文件，进度见下载任务`
+                : `已开始下载 ${fileCount} 个文件，进度见下载任务`)
         return true
       }
       toast('info', downloadOnly
@@ -911,15 +1018,12 @@ export function ModelsView() {
     return downloadedNameSet.has(base) || downloadedNameSet.has(fileName.toLowerCase())
   }
   // 主模型已下载时可以只补下投影文件；否则必须先选一个主模型。
-  const hasDownloadedMain = mainFiles.some((file) => downloaded(file))
+  const hasDownloadedMain = mainFiles.some(downloadedGroup)
   const activeDownloadFor = (fileName: string | null | undefined) => {
     if (!fileName) return undefined
-    // 后端事件里的 fileName 是去掉路径段的安全文件名，仓库里的 file 可能带子目录。
-    const base = fileName.split('/').pop()
-    return downloadList.find((item) => (
-      (item.fileName === fileName || item.fileName === base)
-      && !['done', 'error', 'cancelled'].includes(item.status)
-    ))
+    // 分片组的 bundle 任务名是规范名，仓库路径是具体分片；用任务覆盖关系判断更可靠。
+    const task = downloadTaskFor(fileName)
+    return task && !['done', 'error', 'cancelled'].includes(task.status) ? task : undefined
   }
   /** bundle 任务的任务名是主模型文件名去掉扩展名，需要单独识别，防止重复下载。 */
   const activeBundleFor = (mainFile: string) => {
@@ -948,9 +1052,12 @@ export function ModelsView() {
    */
   const effectiveSelected = selectedFiles.filter((file) => !downloaded(file) && !isQueued(file))
   const effectiveSet = new Set(effectiveSelected)
-  const effectiveBytes = effectiveSelected.reduce((sum, file) => sum + (fileSize(file) ?? 0), 0)
-  const effectiveMainFiles = mainFiles.filter((file) => effectiveSet.has(file))
-  const effectiveProjectorFiles = projectorFiles.filter((file) => effectiveSet.has(file))
+  // 体积按「组」计算，避免把分片重复相加或只算首片。
+  const effectiveGroupCount = new Set(effectiveSelected.map(representativeOf)).size
+  const effectiveBytes = [...new Set(effectiveSelected.map(representativeOf))]
+    .reduce((sum, rep) => sum + (fileSize(rep) ?? 0), 0)
+  const effectiveMainFiles = mainFiles.filter((file) => groupOf(file).some((member) => effectiveSet.has(member)))
+  const effectiveProjectorFiles = projectorFiles.filter((file) => groupOf(file).some((member) => effectiveSet.has(member)))
   const canDownloadSelected = effectiveSelected.length > 0
     && (linkMode === 'files' || !resolved?.supported || isBundleFormat(resolved?.format ?? '')
       || effectiveMainFiles.length > 0 || (hasDownloadedMain && effectiveProjectorFiles.length > 0))
@@ -1269,7 +1376,7 @@ export function ModelsView() {
                 {filteredLocal.map((model) => (
                   <div key={model.id} className={`model-card-item${model.id === activeId ? ' model-card-item--active' : ''}`}>
                     <div className="model-card-item__head">
-                      <div className="model-card-item__name" title={model.name}>{model.name}</div>
+                      <div className="model-card-item__name" title={model.name}>{baseModelName(model.name, model.quant)}</div>
                       {model.id === activeId ? <Badge tone="success">使用中</Badge> : null}
                     </div>
                     <div className="model-card-item__meta">
@@ -1612,16 +1719,32 @@ export function ModelsView() {
                         仓库原始文件 · 仅下载 <span>可多选，点击切换勾选；不加入模型库</span>
                       </div>
                       <div className="link-resolve__variants">
-                        {resolved.files.map((file) => variantRow(file, { selected: selectedSet.has(file), downloaded: downloaded(file) }))}
+                        {resolved.files.map((file) => {
+                          const members = groupOf(file)
+                          return variantRow(file, {
+                            selected: members.every((member) => selectedSet.has(member)),
+                            downloaded: downloadedGroup(file),
+                            groupName: groupDisplayName(members),
+                            shardCount: members.length,
+                          })
+                        })}
                       </div>
                       <div className="link-resolve__summary">
-                        已选 {effectiveSelected.length} 项 · {formatBytes(effectiveBytes)} · 文件将保存到 ~/.foru/downloads
+                        已选 {effectiveGroupCount} 项 · {formatBytes(effectiveBytes)} · 文件将保存到 ~/.foru/downloads
                       </div>
                     </div>
                   ) : resolved.files.length > 1 ? (
                     isBundleFormat(resolved.format) ? (
                       <div className="link-resolve__variants">
-                        {resolved.files.map((file) => variantRow(file, { selected: false, readOnly: true }))}
+                        {resolved.files.map((file) => {
+                          const members = groupOf(file)
+                          return variantRow(file, {
+                            selected: false,
+                            readOnly: true,
+                            groupName: groupDisplayName(members),
+                            shardCount: members.length,
+                          })
+                        })}
                       </div>
                     ) : (
                       <>
@@ -1633,12 +1756,15 @@ export function ModelsView() {
                             {mainDedup.keep.map((file) => {
                               const fileIndex = resolved.files.indexOf(file)
                               const detail = detailByPath.get(file)
+                              const members = groupOf(file)
                               return variantRow(file, {
-                                selected: selectedSet.has(file),
+                                selected: members.every((member) => selectedSet.has(member)),
                                 fit: resolved.fitness?.[fileIndex] ?? null,
-                                downloaded: downloaded(file),
+                                downloaded: downloadedGroup(file),
                                 note: detail?.detail,
                                 recommended: detail?.recommended,
+                                groupName: groupDisplayName(members),
+                                shardCount: members.length,
                               })
                             })}
                           </div>
@@ -1646,11 +1772,16 @@ export function ModelsView() {
                             <details className="link-resolve__dupes">
                               <summary>其他目录的重复副本（{mainDedup.dupes.length}）· 同一量化被打包进多个目录，默认隐藏</summary>
                               <div className="link-resolve__variants">
-                                {mainDedup.dupes.map((file) => variantRow(file, {
-                                  selected: selectedSet.has(file),
-                                  downloaded: downloaded(file),
-                                  note: detailByPath.get(file)?.detail,
-                                }))}
+                                {mainDedup.dupes.map((file) => {
+                                  const members = groupOf(file)
+                                  return variantRow(file, {
+                                    selected: members.every((member) => selectedSet.has(member)),
+                                    downloaded: downloadedGroup(file),
+                                    note: detailByPath.get(file)?.detail,
+                                    groupName: groupDisplayName(members),
+                                    shardCount: members.length,
+                                  })
+                                })}
                               </div>
                             </details>
                           ) : null}
@@ -1661,13 +1792,18 @@ export function ModelsView() {
                               视觉投影 · 仅传图需要 <span>不能单独聊天，需与主模型放在同一目录</span>
                             </div>
                             <div className="link-resolve__variants">
-                              {projectorFiles.map((file) => variantRow(file, {
-                                selected: selectedSet.has(file),
-                                downloaded: downloaded(file),
-                                projector: true,
-                                note: detailByPath.get(file)?.detail,
-                                recommended: detailByPath.get(file)?.recommended,
-                              }))}
+                              {projectorFiles.map((file) => {
+                                const members = groupOf(file)
+                                return variantRow(file, {
+                                  selected: members.every((member) => selectedSet.has(member)),
+                                  downloaded: downloadedGroup(file),
+                                  projector: true,
+                                  note: detailByPath.get(file)?.detail,
+                                  recommended: detailByPath.get(file)?.recommended,
+                                  groupName: groupDisplayName(members),
+                                  shardCount: members.length,
+                                })
+                              })}
                             </div>
                           </div>
                         ) : null}
@@ -1688,11 +1824,11 @@ export function ModelsView() {
                         ) : null}
                         {resolved.fileSizes?.some((size) => size != null) ? (
                           <div className="link-resolve__summary">
-                            共 {resolved.files.length} 个文件 · 仓库合计{' '}
+                            共 {allResolvedFiles.length} 个文件 · 仓库合计{' '}
                             {formatBytes(
                               resolved.fileSizes.reduce((sum, size) => sum + (size ?? 0), 0),
                             )}
-                            {effectiveSelected.length > 0 ? ` · 已选 ${effectiveSelected.length} 项 ${formatBytes(effectiveBytes)}` : ''}
+                            {effectiveSelected.length > 0 ? ` · 已选 ${effectiveGroupCount} 项 ${formatBytes(effectiveBytes)}` : ''}
                           </div>
                         ) : null}
                       </>
@@ -1883,8 +2019,8 @@ export function ModelsView() {
               <div className="dl-floatbar" role="toolbar" aria-label="下载操作">
                 <div className="dl-floatbar__info">
                   {isBundleFormat(resolved.format)
-                    ? <strong>完整模型目录 · {resolved.files.length} 个文件</strong>
-                    : <strong>已选 {effectiveSelected.length} 项{effectiveBytes > 0 ? ` · ${formatBytes(effectiveBytes)}` : ''}</strong>}
+                    ? <strong>完整模型目录 · {allResolvedFiles.length} 个文件</strong>
+                    : <strong>已选 {effectiveGroupCount} 项{effectiveSelected.length > effectiveGroupCount ? `（${effectiveSelected.length} 个分片）` : ''}{effectiveBytes > 0 ? ` · ${formatBytes(effectiveBytes)}` : ''}</strong>}
                   <span className="muted">{!resolved.supported || linkMode === 'files' ? '仅下载文件，不加入模型库' : '下载后加入模型库'}</span>
                 </div>
                 <div className="dl-floatbar__actions">
@@ -1900,7 +2036,7 @@ export function ModelsView() {
                   {resolved.supported && !isBundleFormat(resolved.format) && projectorFiles.length > 0 ? (
                     <Button size="sm" variant="outline" loading={preparingResolved}
                       disabled={effectiveMainFiles.length === 0
-                        && !(hasDownloadedMain && projectorFiles.some((file) => !downloaded(file) && !isQueued(file)))}
+                        && !(hasDownloadedMain && projectorFiles.some((file) => !downloadedGroup(file) && !queuedGroup(file)))}
                       onClick={() => void (async () => { if (await downloadResolved(true)) { setTab('resolve'); scrollToDownloads() } })()}>
                       {effectiveMainFiles.length > 0 ? '主模型+投影' : '补下投影'}
                       {projectorBytes > 0 ? ` +${formatBytes(projectorBytes)}` : ''}
@@ -1910,7 +2046,7 @@ export function ModelsView() {
                     disabled={isBundleFormat(resolved.format) ? !resolved.supported : !canDownloadSelected}
                     onClick={() => void (async () => { if (await downloadResolved(false)) { setTab('resolve'); scrollToDownloads() } })()}>
                     <DownloadIcon size={13} />
-                    {isBundleFormat(resolved.format) ? '下载完整模型目录' : `下载所选（${effectiveSelected.length}）`}
+                    {isBundleFormat(resolved.format) ? '下载完整模型目录' : `下载所选（${effectiveGroupCount}）`}
                   </Button>
                 </div>
               </div>
@@ -2046,7 +2182,7 @@ export function ModelsView() {
         open={loadTarget !== null}
         onOpenChange={(open) => { if (!open) setLoadTarget(null) }}
         title={loadTarget ? `${loadTarget.id === activeId ? '重新加载' : '加载'} ${loadTarget.name}` : '加载模型'}
-        description="选择本次加载的上下文窗口。窗口越大能记住的对话越长，占用的内存也越多。"
+        description="设置本次加载的策略与上下文窗口。策略按当前模型单独保存，不会影响其它模型。"
         width={480}
         footer={
           <>
@@ -2057,6 +2193,22 @@ export function ModelsView() {
           </>
         }
       >
+        {loadTarget?.format === 'gguf' ? (
+          <Field
+            label="加载策略"
+            hint={launchProfile === 'lowmem'
+              ? '按需加载并把大张量/MoE 专家放到 CPU，适合超过本机内存的大模型；小模型会自动保持纯 GPU，不牺牲速度'
+              : launchProfile === 'fast'
+                ? '整份权重读入内存、全部卸载到 GPU，速度最快；内存不足时可能加载失败'
+                : '智能判断：装得下就全速，装不下才按需加载。不确定时选此项'}
+          >
+            <select className="input" value={launchProfile} onChange={(event) => setLaunchProfile(event.target.value as LaunchProfile)}>
+              <option value="auto">自动（推荐）</option>
+              <option value="fast">全速（全部进内存 / GPU）</option>
+              <option value="lowmem">低内存（大模型专用）</option>
+            </select>
+          </Field>
+        ) : null}
         <Field
           label={loadTarget?.format === 'gguf' ? '上下文窗口' : '对话上下文上限（软上限）'}
           hint={ctxChoice === 'auto'

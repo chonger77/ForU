@@ -29,6 +29,7 @@ import { QuickPromptManager } from '../components/chat/QuickPromptManager'
 import { RoleSelector } from '../components/chat/RoleSelector'
 import { McpServersPanel } from '../components/settings/McpServersPanel'
 import { LspServersPanel } from '../components/settings/LspServersPanel'
+import { LaunchArgsEditor } from '../components/settings/LaunchArgsEditor'
 import { ROLE_PRESETS } from '../lib/roles'
 
 type Category = 'general' | 'appearance' | 'model' | 'service' | 'chat' | 'agent' | 'advanced'
@@ -62,6 +63,40 @@ function SettingsSection({ title, desc, action, children }: {
       </div>
       <div className="settings-card">{children}</div>
     </section>
+  )
+}
+
+/**
+ * 数字输入保留用户正在编辑的原始文本（如「04」），只在失焦时归一化。
+ * 直接把 value={Number(...)} 回写会让前导 0 被删掉后立刻补回来。
+ */
+function ClampedNumberInput({ label, value, min, max, onValue }: {
+  label: string
+  value: number
+  min: number
+  max: number
+  onValue: (value: number) => void
+}) {
+  const [draft, setDraft] = useState(String(value))
+  return (
+    <input
+      className="input"
+      aria-label={label}
+      type="number"
+      min={min}
+      max={max}
+      step={1}
+      value={draft}
+      onChange={(event) => setDraft(event.target.value)}
+      onBlur={() => {
+        const parsed = Number(draft)
+        const normalized = draft.trim() !== '' && Number.isFinite(parsed)
+          ? Math.max(min, Math.min(max, Math.round(parsed)))
+          : value
+        setDraft(String(normalized))
+        onValue(normalized)
+      }}
+    />
   )
 }
 
@@ -473,6 +508,48 @@ export function SettingsView() {
                 </div>
               </SettingsSection>
 
+              <SettingsSection
+                title="引擎通用参数"
+                desc="仅对内置 llama.cpp（GGUF）生效。加载策略已改为按模型设置，见下方说明。"
+              >
+                <div className="settings-inline-note settings-inline-note--accent">
+                  <SparklesIcon size={15} />
+                  <span>
+                    <strong>大模型加载不动？</strong> 请在「模型库」点某个模型的「加载」按钮，
+                    在弹窗里把「加载策略」选为<strong>低内存</strong>。该设置只作用于这一个模型——
+                    不会拖慢你原本跑得很快的小模型。留「自动」则系统会自己判断装不装得下。
+                  </span>
+                </div>
+                <div className="settings-fields-grid">
+                  <Field label="GPU 卸载层数" hint="全局默认 1–999 层，清空恢复 99（全部卸载）。旧设置里残留的 0 会被忽略；需要纯 CPU 请在单个模型的加载弹窗里设置">
+                    {/* key 让外部保存/重置时同步草稿，但不打断正在输入的「04」。 */}
+                    <ClampedNumberInput
+                      key={settings.llamaGpuLayers > 0 ? settings.llamaGpuLayers : 99}
+                      label="GPU 卸载层数"
+                      value={settings.llamaGpuLayers > 0 ? settings.llamaGpuLayers : 99}
+                      min={1}
+                      max={999}
+                      onValue={(llamaGpuLayers) => update({ llamaGpuLayers })}
+                    />
+                  </Field>
+                  <Field
+                    className="settings-field--wide"
+                    label="附加启动参数"
+                    hint="透传给 llama-server 的默认值，对所有模型生效；点选即可添加，无需手打"
+                  >
+                    <LaunchArgsEditor
+                      value={settings.llamaExtraArgs ?? ''}
+                      onChange={(llamaExtraArgs) => update({ llamaExtraArgs })}
+                    />
+                  </Field>
+                </div>
+                <div className="settings-inline-note">
+                  <SparklesIcon size={15} />
+                  MoE 专家层 CPU 卸载、逐层词嵌入覆盖、mmap/lazy 等「低内存」参数已移到每个模型的加载弹窗，
+                  按模型独立保存；采样参数也可在上方「生成参数」中设置（需切到自定义模式）。
+                </div>
+              </SettingsSection>
+
               <SettingsSection title="行为模式" desc="决定生成参数与系统提示词是否发送给模型。">
                 <div className="behavior-choices" role="radiogroup" aria-label="行为模式">
                   <button type="button" role="radio" aria-checked={settings.behaviorMode === 'native'}
@@ -515,6 +592,11 @@ export function SettingsView() {
                   <Field label="Top K" hint={settings.topK === 0 ? '沿用模型默认' : `候选数 ${settings.topK}`}>
                     <input className="input" aria-label="Top K" type="number" min={0} max={100000} step={1} value={settings.topK}
                       onChange={(event) => update({ topK: Math.max(0, Number(event.target.value) || 0) })} />
+                  </Field>
+                  <Field label="Min P" hint={settings.minP == null ? '沿用模型默认' : `阈值 ${settings.minP.toFixed(2)}`}>
+                    <input className="input" aria-label="Min P" type="number" min={0} max={1} step={0.01}
+                      value={settings.minP ?? 0.05}
+                      onChange={(event) => update({ minP: Number(event.target.value) })} />
                   </Field>
                   <Field label="随机种子" hint={settings.seed === 0 ? '每次随机' : `固定 ${settings.seed}`}>
                     <input className="input" aria-label="随机种子" type="number" min={0} step={1} value={settings.seed}

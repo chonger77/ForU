@@ -12,7 +12,8 @@ set -euo pipefail
 PROJECT_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 RESOURCES="$PROJECT_ROOT/src-tauri/resources/engine/llama"
 LLAMA_BIN="$RESOURCES/llama-server"
-LLAMA_TAG="${LLAMA_CPP_TAG:-b12728}"
+# qwen4 分词器需 >= b12973（Mac arm64），过低会让 Qwen4 等新模型加载失败。
+LLAMA_TAG="${LLAMA_CPP_TAG:-b13358}"
 OS="$(uname -s)"
 ARCH="$(uname -m)"
 

@@ -272,6 +272,9 @@ export function RightPanel() {
   const topP = useGlobal ? globalSettings.topP : (sessionConfig?.topP ?? globalSettings.topP)
   const maxTokens = useGlobal ? globalSettings.maxTokens : (sessionConfig?.maxTokens ?? globalSettings.maxTokens)
   const topK = useGlobal ? globalSettings.topK : (sessionConfig?.topK ?? globalSettings.topK)
+  const minP = useGlobal
+    ? (globalSettings.minP ?? 0.05)
+    : (sessionConfig?.minP ?? globalSettings.minP ?? 0.05)
   const repeatPenalty = useGlobal
     ? (globalSettings.repeatPenalty ?? 1.1)
     : (sessionConfig?.repeatPenalty ?? globalSettings.repeatPenalty ?? 1.1)
@@ -798,6 +801,14 @@ export function RightPanel() {
                           type="range" min={0} max={100} step={1}
                           value={topK}
                           onChange={(e) => void updateSessionConfig({ topK: Number(e.target.value) })}
+                        />
+                      </label>
+                      <label className="panel-field">
+                        <span className="panel-field__label">Min P <em>{minP.toFixed(2)}</em></span>
+                        <input
+                          type="range" min={0} max={1} step={0.01}
+                          value={minP}
+                          onChange={(e) => void updateSessionConfig({ minP: Number(e.target.value) })}
                         />
                       </label>
                       <label className="panel-field">

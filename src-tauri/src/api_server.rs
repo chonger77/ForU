@@ -797,6 +797,7 @@ fn retry_without_thinking<'a>(req: &'a ChatReq<'a>) -> ChatReq<'a> {
         tools: req.tools,
         tool_choice: req.tool_choice.clone(),
         top_k: req.top_k,
+        min_p: req.min_p,
         presence_penalty: req.presence_penalty,
         frequency_penalty: req.frequency_penalty,
         repeat_penalty: req.repeat_penalty,

@@ -40,7 +40,16 @@ pub struct RequestTrace {
     pub message_count: usize,
     pub started_at_ms: i64,
     /// 首 token 延迟（毫秒）；后端以首个非空增量为准。
+    ///
+    /// 注意口径：这是**引擎侧**的首 token 延迟，锚点在「引擎就绪、提示词组装
+    /// 完毕」之后，因此**不含模型加载与提示词组装耗时**，只是 prefill + 首字。
+    /// 用户实际感知到的端到端首字延迟见 `ttft_total_ms`。
     pub ttft_ms: Option<i64>,
+    /// 端到端首字延迟（毫秒）：从「用户按下发送」到首个可见 token。
+    ///
+    /// 含模型冷加载、提示词组装、prefill 与首字——这才是用户等的那段时间，
+    /// 也是与终端基准（同样从提交请求算起）可比的口径。
+    pub ttft_total_ms: Option<i64>,
     pub duration_ms: i64,
     pub prompt_tokens: Option<i64>,
     pub completion_tokens: Option<i64>,

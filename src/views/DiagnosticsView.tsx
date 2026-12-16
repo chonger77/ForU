@@ -121,7 +121,12 @@ function TraceRow({ trace }: { trace: RequestTrace }) {
           <span>{formatTime(trace.startedAtMs)} · {trace.messageCount} 条消息</span>
         </span>
         <span className="diag-trace__metrics">
-          <span><small>首字</small>{trace.ttftMs === null ? '—' : `${trace.ttftMs} ms`}</span>
+          <span title="从按下发送到首个可见 token，含模型加载与提示词组装">
+            <small>首字</small>{trace.ttftTotalMs === null ? '—' : `${trace.ttftTotalMs} ms`}
+          </span>
+          <span title="引擎就绪之后的 prefill + 首字，不含模型加载">
+            <small>Prefill</small>{trace.ttftMs === null ? '—' : `${trace.ttftMs} ms`}
+          </span>
           <span><small>耗时</small>{trace.durationMs} ms</span>
           <span><small>Tokens</small>{trace.promptTokens ?? '—'} / {trace.completionTokens ?? '—'}</span>
         </span>

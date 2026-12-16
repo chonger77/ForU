@@ -11,7 +11,13 @@ BUILT_APP="$TARGET_DIR/release/bundle/macos/ForU.app"
 OUT_DIR="$PROJECT_ROOT/release"
 DMG_NAME="ForU_$(node -p "require('$PROJECT_ROOT/package.json').version")_$(uname -m).dmg"
 
-source "$HOME/.cargo/env" 2>/dev/null || true
+# 注意：不能裸写 `source "$HOME/.cargo/env" || true`。rustup 未生成 env 文件（本机
+# cargo/rustc 由 toolchain 直接提供并在 PATH 里）时，set -e 下即使带 `|| true`，
+# bash 也会因 source 文件不存在直接退出整个脚本（ELIFECYCLE exit 1，且无任何输出）。
+# 必须先判存在再 source，才能可靠吞掉「文件不存在」这一情况。
+if [[ -f "$HOME/.cargo/env" ]]; then
+  source "$HOME/.cargo/env" || true
+fi
 cd "$PROJECT_ROOT"
 
 # 关键：显式指定构建目录与 strip 策略。release 默认 strip=debuginfo 会损坏

@@ -2,7 +2,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -12,7 +12,8 @@ use tauri::{AppHandle, Emitter};
 
 use crate::constants::{
     BIND_HOST, DEFAULT_CTX, ENGINE_WATCH_INTERVAL_MS, LMSTUDIO_PORT, MAX_ENGINE_RETRIES,
-    MLX_DEFAULT_MAX_TOKENS, MLX_VLM_VERSION, OLLAMA_PORT,
+    MLX_DEFAULT_MAX_TOKENS, MLX_VLM_VERSION, OLLAMA_PORT, PROBE_YIELD_GRACE_MS,
+    PROBE_YIELD_POLL_MS, PROBE_YIELD_WINDOW_MS,
 };
 use crate::error::{AppError, AppResult};
 use crate::infra::db::{self, Db};
@@ -89,6 +90,12 @@ pub struct EngineStatus {
     /// 本次加载是否启用了极速模式（更大的 batch / --no-mmap）。
     #[serde(default)]
     pub turbo: bool,
+    /// 本次加载实际使用的 GPU 卸载层数；None = 非 llama.cpp / 未加载。
+    /// -2 = 交给 llama.cpp 自动 fit（大模型避免强推 99 层导致换页）；
+    /// 0 = 纯 CPU；其余为真实下发层数。
+    /// 前端据此显示真实的 Metal/CPU 状态，不再无条件打印「Metal」。
+    #[serde(default)]
+    pub gpu_layers: Option<i32>,
     /// 加载阶段进度：当前阶段序号（0 起）。供前端画分段进度条，
     /// 让用户感知「走到哪一步」，而不是只看到一个跳动的小圆点。
     #[serde(default)]
@@ -114,6 +121,7 @@ impl Default for EngineStatus {
             ctx_limit: 0,
             draft: false,
             turbo: false,
+            gpu_layers: None,
             loading_stage: None,
             loading_total: None,
         }
@@ -169,6 +177,34 @@ pub struct SwitchTarget {
     /// None 或 0 = 按模型大小与可用内存自动选择档位。
     #[serde(default)]
     pub ctx_override: Option<u64>,
+    /// 本次加载专用的 llama.cpp 参数（按模型保存，仅作用于这一个模型，
+    /// 不写回全局设置）。None = 沿用全局默认/智能决策。
+    #[serde(default)]
+    pub launch: Option<ModelLaunchOverrides>,
+}
+
+/// 单个模型在加载弹窗里临时/持久指定的 llama.cpp 参数。
+/// 全部字段都是 Option：未指定的字段回落到「智能默认」，而不是全局低内存预设，
+/// 这样给大模型设的低内存参数不会污染原本全速运行的小模型。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelLaunchOverrides {
+    /// 权重加载模式：auto / none / mmap / mlock / mmap+mlock / dio / lowmem。
+    /// lowmem 是 UI 语义值：展开为 mmap + lazy on + 按模型大小自动 CPU 卸载。
+    #[serde(default)]
+    pub load_mode: Option<String>,
+    /// 卸载到 GPU/Metal 的层数；0 = 纯 CPU，99 = 全部。
+    #[serde(default)]
+    pub gpu_layers: Option<i32>,
+    /// -ot 张量缓冲覆盖，例如 `per_layer_token_embd=CPU`。
+    #[serde(default)]
+    pub tensor_overrides: Option<String>,
+    /// --n-cpu-moe：MoE 大模型把部分专家层留在 CPU（Qwen4-35B 在 16GB 上的关键参数）。
+    #[serde(default)]
+    pub n_cpu_moe: Option<i32>,
+    /// 附加参数（透传，白名单过滤）。
+    #[serde(default)]
+    pub extra_args: Option<String>,
 }
 
 /// 切换目标里携带的自定义服务商连接参数。
@@ -208,6 +244,203 @@ struct LocalSpec {
     /// 是否由 mlx-vlm 承载（视觉模型，或 mlx-lm 尚未实现的新架构如 MiniCPM5 MoE）。
     /// 启动时确定并存入 spec，崩溃重试（local_command）必须与首次启动完全一致。
     use_vlm: bool,
+    /// 「该模型明确不支持视觉输入」的理由；None = 支持或无法判定。
+    ///
+    /// 加载时算一次就够：它只取决于模型文件本身（MLX 看 config.json、
+    /// GGUF 看同目录有没有 mmproj）。此前每轮发消息都要重新读文件判定，
+    /// 把同步 IO 放在了异步运行时的热路径上。
+    vision_reason: Option<String>,
+    /// 首次启动时确定的 llama.cpp 启动参数：崩溃重试必须与首次完全一致。
+    launch: LlamaLaunchOptions,
+}
+
+/// 用户在设置页配置的 llama.cpp 启动选项（仅 GGUF 生效）。
+#[derive(Debug, Clone)]
+struct LlamaLaunchOptions {
+    turbo: bool,
+    /// --load-mode：auto / mmap / none / mlock / mmap+mlock / dio。
+    load_mode: String,
+    /// --lazy-mode：auto / on / off。
+    lazy_mode: String,
+    /// --n-gpu-layers：0 = 纯 CPU，99 = 全部。
+    gpu_layers: i32,
+    /// 用户是否显式指定了层数（全局非默认值或单模型覆盖）。
+    /// 只有「未显式指定」且模型明显超过内存时才改用自动 fit。
+    explicit_gpu_layers: bool,
+    /// 超过内存的 MoE 大模型不写 --n-gpu-layers，让 llama.cpp 自动决定分层。
+    /// 16 GiB Mac 上强推 99 层会把 PLE/专家压进 swap，实测 40 → 14 tok/s。
+    auto_fit: bool,
+    /// -ot 张量缓冲覆盖，例如 `per_layer_token_embd=CPU`。
+    tensor_overrides: String,
+    /// --n-cpu-moe：MoE 专家层留在 CPU 的数量（Qwen4 等 MoE 大模型的关键参数）。
+    n_cpu_moe: i32,
+    /// 附加参数（空格分隔，支持引号），只放行安全白名单。
+    extra_args: String,
+}
+
+impl Default for LlamaLaunchOptions {
+    fn default() -> Self {
+        Self {
+            turbo: false,
+            load_mode: "auto".into(),
+            lazy_mode: "auto".into(),
+            gpu_layers: 99,
+            explicit_gpu_layers: false,
+            auto_fit: false,
+            tensor_overrides: String::new(),
+            n_cpu_moe: 0,
+            extra_args: String::new(),
+        }
+    }
+}
+
+impl LlamaLaunchOptions {
+    /// 读取全局基线。注意：load_mode / lazy_mode / tensor_overrides / n_cpu_moe
+    /// 这四项曾经是「全局手动参数」，会污染所有模型（用户 60 → 20 tok/s 的根因）。
+    /// 现在改为**全局默认模板**：仅在字段为显式非默认值时作为「新模型初始值」，
+    /// 且真正生效仍以 build_local 里的 target.launch（按模型）为准。
+    /// 为避免历史遗留的低内存预设继续拖慢小模型，这里只保留 turbo / gpu_layers /
+    /// extra_args（采样默认值，对所有模型都合理），加载策略一律回落到 auto，
+    /// 需要低内存的模型请在加载弹窗里单独设置（按模型保存）。
+    fn from_db(db: &Db) -> Self {
+        let settings = db
+            .lock()
+            .ok()
+            .and_then(|conn| crate::infra::db::kv_get(&conn, crate::commands::settings::SETTINGS_KEY).ok())
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<crate::types::AppSettings>(&raw).ok());
+        let Some(settings) = settings else {
+            return Self::default();
+        };
+        // 99 是设置页的默认值，不代表用户真的想强推 99 层；只有其它正值才是
+        // 明确的全局选择，才应当阻止「超大模型的自动 fit」优化。
+        let explicit_gpu_layers = settings.llama_gpu_layers > 0 && settings.llama_gpu_layers != 99;
+        Self {
+            turbo: settings.turbo_mode,
+            // 历史遗留坑：旧的数字输入框删不掉前导 0，用户的全局设置里因此存了
+            // llamaGpuLayers=0，等价于 --n-gpu-layers 0（纯 CPU），实测把原本
+            // 50-60 tok/s 的模型压到 8-20 tok/s。全局 0 一律按「未设置」处理，
+            // 回落到默认的全量卸载（99 层）；确实要纯 CPU 的用户在单模型加载弹窗
+            // 里显式指定 gpuLayers=0，不影响其它模型。
+            gpu_layers: normalize_global_gpu_layers(settings.llama_gpu_layers),
+            explicit_gpu_layers,
+            // 加载策略不再全局套用；采样默认值（extra_args）保留。
+            extra_args: settings.llama_extra_args.trim().to_string(),
+            ..Self::default()
+        }
+    }
+
+    /// 把「本次加载、按模型保存」的参数覆盖到全局基线上。
+    /// 关键：覆盖只作用于当前模型——给 Qwen4 设的低内存参数不会污染其它模型，
+    /// 这是从「全局手动参数」改造成「按模型参数」的核心。
+    fn apply_overrides(&mut self, overrides: &ModelLaunchOverrides, weight_bytes: Option<u64>) {
+        if let Some(mode) = overrides.load_mode.as_deref() {
+            let mode = mode.trim().to_ascii_lowercase();
+            if mode == "lowmem" {
+                // UI 语义值：按需换页 + 懒加载。是否把专家层放 CPU 由智能决策给出，
+                // 避免对所有模型无脑套用 per_layer_token_embd=CPU 拖慢速度。
+                self.load_mode = "mmap".into();
+                self.lazy_mode = "on".into();
+                if let Some(bytes) = weight_bytes {
+                    if let Some((ot, n)) = auto_lowmem_tensors(bytes) {
+                        if self.tensor_overrides.is_empty() {
+                            self.tensor_overrides = ot.into();
+                        }
+                        if n > 0 && self.n_cpu_moe == 0 {
+                            self.n_cpu_moe = n;
+                        }
+                    }
+                }
+            } else if is_supported_load_mode(&mode) {
+                self.load_mode = mode;
+            }
+        }
+        if let Some(layers) = overrides.gpu_layers {
+            self.gpu_layers = layers.clamp(0, 999);
+            self.explicit_gpu_layers = true;
+            // 用户明确要多少层就按多少层，自动 fit 不能再插手。
+            self.auto_fit = false;
+        }
+        if let Some(ot) = overrides.tensor_overrides.as_deref() {
+            self.tensor_overrides = ot.trim().to_string();
+        }
+        if let Some(n) = overrides.n_cpu_moe {
+            self.n_cpu_moe = n.clamp(0, 999);
+        }
+        if let Some(extra) = overrides.extra_args.as_deref() {
+            self.extra_args = extra.trim().to_string();
+        }
+    }
+
+    /// 权重是否通过 mmap 按需换页（决定内存准入口径）。
+    fn weight_mode(&self) -> crate::platform::WeightMode {
+        match self.load_mode.as_str() {
+            "none" | "mlock" => crate::platform::WeightMode::Resident,
+            _ => crate::platform::WeightMode::Paged,
+        }
+    }
+
+    fn with_turbo(&self, enabled: bool) -> Self {
+        let mut next = self.clone();
+        next.turbo = enabled;
+        next
+    }
+
+    /// 高级参数导致启动失败时的安全回退：丢掉自定义参数，保留极速开关原值。
+    fn safe_fallback(&self) -> Self {
+        // 自动 fit 是内存安全决策，不是用户的高级参数；回退时必须保留
+        // mmap + lazy，否则超内存模型会退回全量常驻并再次 swap。
+        let (load_mode, lazy_mode) = if self.auto_fit {
+            ("mmap", "on")
+        } else {
+            ("auto", "auto")
+        };
+        Self {
+            load_mode: load_mode.into(),
+            lazy_mode: lazy_mode.into(),
+            gpu_layers: 99,
+            tensor_overrides: String::new(),
+            n_cpu_moe: 0,
+            extra_args: String::new(),
+            ..self.clone()
+        }
+    }
+}
+
+/// 低内存预设的智能张量策略：只有「明显大于本机可用内存」的模型才把张量/专家放 CPU。
+/// 小模型返回 None —— 让它们保持纯 GPU 全速（这正是用户 60 tok/s 被误降到 20 的根因）。
+/// Qwen4 这类 MoE 的 per_layer_token_embd 表很大且按 token 稀疏读取，放到 CPU 几乎不慢，
+/// 因此优先用 -ot 而非盲目减 --n-gpu-layers。
+fn auto_lowmem_tensors(weight_bytes: u64) -> Option<(&'static str, i32)> {
+    let available = crate::platform::probe().available_memory_bytes;
+    if available == 0 || weight_bytes <= available {
+        return None;
+    }
+    // 超出可用内存：N-gram/逐层词嵌入表放 CPU，MoE 专家留 12 层在 CPU。
+    Some(("per_layer_token_embd=CPU", 12))
+}
+
+fn is_supported_load_mode(mode: &str) -> bool {
+    ["auto", "none", "mmap", "mlock", "mmap+mlock", "dio"].contains(&mode)
+}
+
+/// 全局 GPU 卸载层数的归一化。旧版本输入框删不掉前导 0，导致设置里残留 0，
+/// 直接下发 `--n-gpu-layers 0` 会把所有模型变成纯 CPU（50-60 → 8-20 tok/s）。
+/// 因此全局 0/负数按「未设置」处理，回落到全量卸载；纯 CPU 需求走按模型覆盖。
+fn normalize_global_gpu_layers(value: i32) -> i32 {
+    if value > 0 { value.clamp(1, 999) } else { 99 }
+}
+
+/// 权重明显超过可用内存时才交给 llama.cpp 自动 fit。
+///
+/// Qwen4-35B-A3B UD-IQ2_XXS 文件约 23 GiB，在 16 GiB Mac 上强推 -ngl 99 会
+/// 把 n-gram/PLE 表和专家压进 swap；官方实测不写 -ngl 才有 36-41 tok/s。
+/// 用小模型/能装进内存的模型保持原行为（显式 99 层全速）。
+fn needs_auto_fit(weight_bytes: Option<u64>, usable_bytes: u64) -> bool {
+    let Some(bytes) = weight_bytes.filter(|b| *b > 0) else {
+        return false;
+    };
+    bytes as f64 > usable_bytes as f64 * 0.95
 }
 
 struct ActiveEngine {
@@ -240,6 +473,8 @@ pub struct EngineManager {
     current_draft: AtomicBool,
     /// 本次加载是否启用了极速模式（更大 batch / --no-mmap）。
     current_turbo: AtomicBool,
+    /// 本次加载实际下发的 --n-gpu-layers 值；-1 = 未加载/不适用。
+    current_gpu_layers: AtomicI32,
     crash_count: AtomicU32,
     /// 请求路径识别出 Metal 粘性计算错误时置位；看门狗据此主动重建引擎。
     /// 这类错误进程仍存活、端口仍监听，仅靠 is_running() 永远发现不了。
@@ -255,6 +490,14 @@ pub struct EngineManager {
     reasoning_runtime: Mutex<HashSet<String>>,
     /// 最近一次对话活动的时间戳（毫秒），用于空闲自动卸载。
     last_activity_ms: AtomicU64,
+    /// 引擎状态版本号：每次状态写入自增，等待方可据此立即醒来。
+    ///
+    /// 等待「模型就绪」的一方（chat_send 的加载等待循环、API 服务端）此前只能
+    /// 靠固定间隔轮询，白等最多一个轮询周期（60ms）才能发现模型已就绪——
+    /// 这段空转直接落在首字延迟里。改成版本号 + watch 后，状态一变就立刻继续。
+    /// 用 watch 而不是 Notify：Notify 存在「状态已变但等待方还没挂上」的通知
+    /// 丢失窗口，watch 的 changed() 不会漏。
+    state_version: tokio::sync::watch::Sender<u64>,
 }
 
 impl EngineManager {
@@ -279,11 +522,13 @@ impl EngineManager {
             current_ctx_limit: AtomicU64::new(0),
             current_draft: AtomicBool::new(false),
             current_turbo: AtomicBool::new(false),
+            current_gpu_layers: AtomicI32::new(-1),
             crash_count: AtomicU32::new(0),
             restart_requested: AtomicBool::new(false),
             switch_lock: tokio::sync::Mutex::new(()),
             log_tail: Arc::new(Mutex::new(VecDeque::new())),
             reasoning_runtime: Mutex::new(HashSet::new()),
+            state_version: tokio::sync::watch::channel(0u64).0,
             last_activity_ms: AtomicU64::new(
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -321,6 +566,10 @@ impl EngineManager {
         s.ctx_limit = self.current_ctx_limit.load(Ordering::Relaxed);
         s.draft = self.current_draft.load(Ordering::Relaxed);
         s.turbo = self.current_turbo.load(Ordering::Relaxed);
+        s.gpu_layers = match self.current_gpu_layers.load(Ordering::Relaxed) {
+            -1 => None,
+            value => Some(value),
+        };
         s
     }
 
@@ -431,6 +680,16 @@ impl EngineManager {
             *status = next.clone();
         }
         self.emit("engine:status", &next);
+        // 状态变了就推进版本号：等「模型就绪」的循环立刻醒来继续，
+        // 不必等下一个轮询周期（那段时间是白等的首字延迟）。
+        self.state_version.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    /// 订阅引擎状态变化：状态每次写入都会让返回的接收端变脏。
+    ///
+    /// 配合 `changed().await` 使用即可在状态变化的瞬间被唤醒。
+    pub fn state_watch(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.state_version.subscribe()
     }
 
     fn emit_status(&self) {
@@ -554,35 +813,64 @@ impl EngineManager {
     /// Stopped 覆盖，出现「UI 显示已停止但进程还在跑」。
     pub async fn stop(self: &Arc<Self>) -> AppResult<()> {
         let _switch_guard = self.switch_lock.lock().await;
-        self.stop_inner().await
+        // 卸载失败提示已经写进停止后的状态文案里，这里不需要再往外抛。
+        self.stop_inner().await.map(|_| ())
     }
 
     /// 内部停止：调用方必须已持有 switch_lock（switch / unload / stop）。
-    async fn stop_inner(&self) -> AppResult<()> {
+    ///
+    /// 返回值是「卸载失败提示」：调用方若要接着写自己的状态（例如切换模型时写
+    /// loading 状态），必须把它一并带过去，否则这条提示会被覆盖掉——
+    /// 旧权重还占着内存，用户却什么也看不到。
+    async fn stop_inner(&self) -> AppResult<Option<String>> {
         self.generation.fetch_add(1, Ordering::SeqCst);
         let active = self.inner.lock().await.take();
+        // 卸载失败必须让用户看见：此前无论请求成败都返回 Ok(())，于是「停止
+        // 引擎」永远显示成功，但权重其实还留在 Ollama 守护进程里，内存没释放。
+        // 但也不能因此中断拆解：sidecar 必须停、状态必须复位。
+        // 做法：记下来，写进停止后的状态文案里由界面提示。
+        let mut warnings: Vec<String> = Vec::new();
         if let Some(active) = active {
             // Ollama 没有本应用持有的 sidecar：模型驻留在 Ollama 守护进程里。
             // 必须通过 keep_alive=0 主动卸载，否则「停止引擎」后内存不会释放。
             if active.backend == "ollama" {
                 let base = format!("http://127.0.0.1:{OLLAMA_PORT}");
-                let _ = crate::engine::ollama::OllamaAdapter::unload_model(
+                if let Err(err) = crate::engine::ollama::OllamaAdapter::unload_model(
                     &self.http,
                     &base,
                     &active.model_name,
                 )
-                .await;
+                .await
+                {
+                    log::warn!("Ollama 模型卸载失败: {}", err.message());
+                    warnings.push(format!(
+                        "Ollama 模型卸载失败（{}），权重可能仍驻留在内存中",
+                        err.message()
+                    ));
+                }
             }
             if let Some(sidecar) = active.sidecar {
-                sidecar.stop().await?;
+                // 兜底路径：目前 sidecar.stop() 总是成功，但真失败时不能把状态
+                // 留在「运行中」——照样复位，并把原因写进状态文案。
+                if let Err(err) = sidecar.stop().await {
+                    log::warn!("推理进程停止失败: {}", err.message());
+                    warnings.push(format!(
+                        "推理进程停止失败（{}），进程可能仍在运行",
+                        err.message()
+                    ));
+                }
             }
         }
         self.crash_count.store(0, Ordering::SeqCst);
         self.restart_requested.store(false, Ordering::SeqCst);
         let mut stopped = EngineStatus::default();
         stopped.phase = ServicePhase::Stopped;
+        // 失败必须让用户看见：卸载失败 = 权重还占着内存；停止失败 = 进程还在跑。
+        if !warnings.is_empty() {
+            stopped.message = Some(format!("引擎已停止，但{}", warnings.join("；")));
+        }
         self.set_status(stopped);
-        Ok(())
+        Ok((!warnings.is_empty()).then(|| warnings.join("；")))
     }
 
     /// 用户主动卸载：停引擎 **并清除持久化的切换目标**。
@@ -595,13 +883,16 @@ impl EngineManager {
         // 与 switch 串行化：等进行中的切换完成后再停引擎、清目标。否则切换可能
         // 在清 KV 之后完成并重新写入 active_target，导致卸载后下次对话又被加载。
         let _switch_guard = self.switch_lock.lock().await;
-        self.stop_inner().await?;
+        let _ = self.stop_inner().await?;
         let db = self.db.clone();
-        let _ = db::call(&db, |conn| {
+        // 必须把失败传出去：清不掉 active_target 时，下一次发消息的
+        // ensure_ready() 会拿它把模型悄悄加载回来——用户点了「卸载」，
+        // 界面显示已卸载，模型却又活了。
+        db::call(&db, |conn| {
             db::kv_delete(conn, "active_target")?;
             db::kv_delete(conn, "active_model_id")
         })
-        .await;
+        .await?;
         Ok(())
     }
 
@@ -634,13 +925,22 @@ impl EngineManager {
         if !target.force_reload.unwrap_or(false) {
             let ready = self.status();
             let has_adapter = self.inner.lock().await.is_some();
+            // 只看「引擎是否就绪」，不看 phase。
+            // phase 记的是**上一次请求的结果**（report_request_failed 会把它置成
+            // RequestFailed 而 state 仍是 ready）。拿它当就绪条件的话，一次
+            // 偶发失败（流式空闲超时、Metal 抖动）之后，再点已加载的模型就会
+            // 走不到短路 → stop + 卸载权重 + 冷加载 12~20s，表现为「点一下
+            // 已加载的模型反而卡住几十秒」。
             if ready.state == "ready"
-                && ready.phase == ServicePhase::Ready
                 && ready.model_id.as_deref() == Some(target.model_id.as_str())
                 && has_adapter
             {
                 tracing::info!(stage = "switch_short_circuit", model_id = %target.model_id);
-                return Ok(ready);
+                // 上一次请求失败留下的报错要清掉：模型其实是就绪的，界面继续
+                // 显示「失败」会误导用户，也会让人以为「重选模型」没生效。
+                // report_request_ok 只在确实是请求/连接失败时才复位。
+                self.report_request_ok();
+                return Ok(self.status());
             }
         }
 
@@ -648,9 +948,16 @@ impl EngineManager {
         // switch 已持有 switch_lock，直接调内部版本，避免自锁。
         let stop_result = self.stop_inner().await;
         match &stop_result {
-            Ok(()) => tracing::info!(stage = "stop_previous", elapsed_ms = stop_started.elapsed().as_millis()),
+            Ok(_) => tracing::info!(stage = "stop_previous", elapsed_ms = stop_started.elapsed().as_millis()),
             Err(err) => tracing::warn!(stage = "stop_previous", elapsed_ms = stop_started.elapsed().as_millis(), error = %err),
         }
+        // 卸载失败的提示必须跟着走到 loading 状态里去：切换模型时下面紧接着就写
+        // loading 状态，不带过去的话，这条提示就只剩一行日志，用户看不到——
+        // 而旧权重可能还占着内存。
+        let unload_warning = match &stop_result {
+            Ok(warning) => warning.clone(),
+            Err(_) => None,
+        };
         stop_result?;
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
 
@@ -659,11 +966,16 @@ impl EngineManager {
             phase: ServicePhase::Loading,
             model_id: Some(target.model_id.clone()),
             model_name: Some(target.model_id.clone()),
-            message: Some(
-                fallback_notice
-                    .unwrap_or("正在启动推理引擎…")
-                    .to_string(),
-            ),
+            message: Some(match (fallback_notice, unload_warning) {
+                (Some(notice), Some(warning)) => format!(
+                    "{notice}；Ollama 模型卸载失败（{warning}），旧权重可能仍驻留在内存中"
+                ),
+                (Some(notice), None) => notice.to_string(),
+                (None, Some(warning)) => format!(
+                    "正在启动推理引擎…；Ollama 模型卸载失败（{warning}），旧权重可能仍驻留在内存中"
+                ),
+                (None, None) => "正在启动推理引擎…".to_string(),
+            }),
             loading_since_ms: Some(now_ms()),
             ..Default::default()
         };
@@ -784,9 +1096,38 @@ impl EngineManager {
             // 闭包会 move 走 target，但函数后段还要用它持久化 active_target。
             let probe_model_id = target.model_id.clone();
             tokio::spawn(async move {
-                // 探测与主对话共用单槽位：用户首条消息不会被探测请求抢走引擎，
-                // 也不会出现两路推理并发打满 --parallel 1 的后端。
-                let _chat_guard = manager.acquire_chat().await;
+                // 探测必须给用户的首条消息让路。
+                // 探测与主对话共用单槽位（容量 1 的信号量，且是 FIFO 排队）：
+                // 若探测在这里 await 抢槽位，它会排在用户消息前面，而探测本身
+                // 是一次真实推理（最长 PROBE_TIMEOUT_SECS），整段耗时会被加到
+                // 首字延迟上——表现为「刚加载完模型，第一句话迟迟不出字」。
+                //
+                // 做法：先让出 PROBE_YIELD_GRACE_MS（用户通常在这段时间里点发送），
+                // 之后只用**非阻塞**方式抢槽位，抢不到就稍后重试，直到窗口用尽。
+                //
+                // 为什么不用 await：单槽位信号量是 FIFO 排队，探测若在此排队就会
+                // 排到用户消息前面，把整段探测耗时（最长 PROBE_TIMEOUT_SECS）
+                // 加到首字延迟上——表现为「刚加载完模型，第一句话迟迟不出字」。
+                // 而 try_acquire 不会插队：tokio 的信号量在有等待者时不会把
+                // 空闲许可直接发出去，抢不到就说明真的有人在用。
+                //
+                // 为什么还要重试：抢不到就彻底放弃的话，本次加载永远不会探测，
+                // 能力标签会一直停在适配器声明值。重试让探测在引擎空闲后补上，
+                // 且任何时候都不会挡住用户的消息。
+                tokio::time::sleep(Duration::from_millis(PROBE_YIELD_GRACE_MS)).await;
+                let deadline = Instant::now() + Duration::from_millis(PROBE_YIELD_WINDOW_MS);
+                let _chat_guard = loop {
+                    match manager.acquire_chat_try() {
+                        Some(guard) => break guard,
+                        None => {
+                            if Instant::now() >= deadline {
+                                tracing::info!(stage = "probe_skipped_busy", model_id = %probe_model_id);
+                                return;
+                            }
+                            tokio::time::sleep(Duration::from_millis(PROBE_YIELD_POLL_MS)).await;
+                        }
+                    }
+                };
                 if manager.generation.load(Ordering::SeqCst) != generation {
                     return;
                 }
@@ -1063,10 +1404,52 @@ impl EngineManager {
         // 释放内存，或先用 Ollama 加载过模型）。避免用旧值误杀本可运行的模型。
         let fresh_hw = crate::platform::refresh_available(&self.hw);
         self.set_loading_stage(1, 4, "正在评估内存与上下文窗口…");
+        // llama.cpp 启动选项在内存评估之前读取：mmap/lazy 加载不要求权重常驻，
+        // 内存闸门与上下文档位必须按同一口径计算，否则仍会把大模型误杀。
+        // 优先级：本次加载按模型保存的参数（target.launch）> 全局默认。
+        // 关键：按模型覆盖只作用于当前模型，给大模型设的低内存参数不会污染其它
+        // 原本全速运行的模型（用户 60 → 20 tok/s 的根因就是全局参数污染）。
+        let mut llama_opts = if format == "gguf" {
+            LlamaLaunchOptions::from_db(&self.db)
+        } else {
+            LlamaLaunchOptions::default()
+        };
+        if let Some(launch) = target.launch.as_ref() {
+            llama_opts.apply_overrides(launch, size);
+        }
+        // 16 GiB Mac 上的大模型（如 Qwen4-35B-A3B 2-bit，文件 23 GiB）不能强推
+        // --n-gpu-layers 99：实测首字即 OOM 或持续 swap，速度从约 40 掉到 14 tok/s。
+        // 只在用户没有显式指定层数时启用自动 fit；小模型与其它后端完全不受影响。
+        if !llama_opts.explicit_gpu_layers && needs_auto_fit(size, fresh_hw.usable_memory_bytes) {
+            llama_opts.auto_fit = true;
+            if llama_opts.load_mode == "auto" {
+                llama_opts.load_mode = "mmap".into();
+            }
+            if llama_opts.lazy_mode == "auto" {
+                llama_opts.lazy_mode = "on".into();
+            }
+            // turbo 会把 --load-mode 切到 none，把 PLE 表整份读入内存；超过内存的
+            // 模型上这等于主动制造 swap，因此自动关闭（用户显式指定层数时不干预）。
+            if llama_opts.turbo {
+                log::warn!("模型权重超过可用内存，已关闭极速模式以避免权重常驻换页");
+                llama_opts.turbo = false;
+            }
+            tracing::info!(
+                stage = "auto_fit",
+                weight_gib = size.map(|b| b / 1024 / 1024 / 1024).unwrap_or(0),
+                usable_gib = fresh_hw.usable_memory_bytes / 1024 / 1024 / 1024,
+                "权重超过可用内存，省略 --n-gpu-layers，使用 mmap + lazy + 自动 fit"
+            );
+        }
+        let weight_mode = llama_opts.weight_mode();
         // 上下文档位：权重与 KV(q8_0) 都在可用预算内的最高档；未知大小用默认值。
         let mut chosen_ctx = DEFAULT_CTX;
         if let Some(size) = size.filter(|s| *s > 0) {
-            chosen_ctx = crate::platform::choose_ctx_tier(size, fresh_hw.usable_memory_bytes);
+            chosen_ctx = crate::platform::choose_ctx_tier_with_mode(
+                size,
+                fresh_hw.usable_memory_bytes,
+                weight_mode,
+            );
         }
         // 用户在加载时显式指定的窗口优先于自动档位。只有内置 llama.cpp 接受
         // --ctx-size；MLX / ONNX 的窗口由模型自身决定，忽略该值。
@@ -1088,11 +1471,12 @@ impl EngineManager {
                 kv_per_token = Some(shape.kv_bytes_per_token);
                 let before = chosen_ctx;
                 if let Some(weight) = size.filter(|s| *s > 0) {
-                    chosen_ctx = crate::platform::cap_ctx_by_kv_budget(
+                    chosen_ctx = crate::platform::cap_ctx_by_kv_budget_with_mode(
                         chosen_ctx,
                         shape.kv_bytes_per_token,
                         weight,
                         fresh_hw.usable_memory_bytes,
+                        weight_mode,
                     );
                 }
                 // 超过模型训练窗口没有意义，llama.cpp 也会拒绝。
@@ -1134,7 +1518,7 @@ impl EngineManager {
                 .map(|per| per.saturating_mul(chosen_ctx))
                 .unwrap_or_else(|| crate::platform::estimate_kv_bytes_at(chosen_ctx));
             if let crate::platform::LoadDecision::Reject { reason, .. } =
-                crate::platform::evaluate_load(&fresh_hw, size, kv_bytes)
+                crate::platform::evaluate_load_with_mode(&fresh_hw, size, kv_bytes, weight_mode)
             {
                 let hint = target
                     .ctx_override
@@ -1147,6 +1531,17 @@ impl EngineManager {
                     .unwrap_or_default();
                 return Err(AppError::Engine(format!("{reason}{hint}")));
             }
+        }
+
+        if weight_mode == crate::platform::WeightMode::Paged
+            && size.map_or(false, |bytes| bytes > fresh_hw.total_memory_bytes)
+        {
+            log::warn!(
+                "权重 {} 超过物理内存 {}，使用 mmap 按需加载；首字响应可能较慢",
+                crate::platform::human_gb(size.unwrap_or(0)),
+                crate::platform::human_gb(fresh_hw.total_memory_bytes)
+            );
+            self.set_loading_stage(1, 4, "模型大于物理内存，正在以 mmap 按需加载…");
         }
 
         // HF 缓存快照路径的末级是 commit sha，不能当展示名；统一走仓储的
@@ -1189,7 +1584,7 @@ impl EngineManager {
         };
         // 极速模式：仅用户显式开启时生效，且只影响内置 llama.cpp。
         // 加大 batch/ubatch 提升 prefill 吞吐，--load-mode none 避免生成期缺页抖动。
-        let turbo = format == "gguf" && turbo_enabled(&self.db);
+        let turbo = format == "gguf" && llama_opts.turbo;
         let draft_path = mtp_draft.as_ref().map(|(path, _)| path.as_str());
         let draft_kind = mtp_draft.as_ref().map(|(_, kind)| *kind);
         self.set_loading_stage(2, 4, "正在准备推理运行时…");
@@ -1287,7 +1682,7 @@ impl EngineManager {
                 mmproj.as_deref(),
                 draft_path,
                 draft_kind,
-                turbo,
+                &llama_opts,
             );
             (
                 program,
@@ -1320,6 +1715,10 @@ impl EngineManager {
             draft_kind: mtp_draft.as_ref().map(|(_, kind)| (*kind).to_string()),
             turbo,
             use_vlm,
+            // 视觉支持与否只取决于模型文件：加载时判定一次即可，
+            // 之后每轮发消息直接读这个字段，不再碰文件系统。
+            vision_reason: local_vision_reason(&path, &format),
+            launch: llama_opts.clone(),
         };
         self.current_ctx.store(chosen_ctx, Ordering::Relaxed);
         // 投机解码是否真的启用（GGUF 走 MTP、MLX 走草稿模型），供右栏展示。
@@ -1341,6 +1740,7 @@ impl EngineManager {
             if spec.turbo {
                 log::warn!("极速参数启动失败，保留草稿并回退标准参数：{}", error.message());
                 spec.turbo = false;
+                spec.launch = spec.launch.with_turbo(false);
                 self.current_turbo.store(false, Ordering::Relaxed);
                 let fallback = llama_launch_args(
                     &spec.path,
@@ -1348,7 +1748,7 @@ impl EngineManager {
                     spec.mmproj.as_deref(),
                     spec.draft.as_deref(),
                     spec.draft_kind.as_deref(),
-                    false,
+                    &spec.launch,
                 );
                 sidecar_result = self
                     .launch_sidecar(&spec, program.clone(), fallback, api_key.clone())
@@ -1368,7 +1768,30 @@ impl EngineManager {
                     spec.mmproj.as_deref(),
                     None,
                     None,
-                    false,
+                    &spec.launch,
+                );
+                sidecar_result = self
+                    .launch_sidecar(&spec, program.clone(), fallback, api_key.clone())
+                    .await;
+            }
+        }
+        // 第三级回退：高级参数（load-mode / lazy-mode / -ot / 附加参数）与当前
+        // 运行时不兼容时，去掉这些参数再启动一次，避免用户被错误配置卡死。
+        if let Err(error) = &sidecar_result {
+            let custom = !spec.launch.extra_args.is_empty()
+                || spec.launch.load_mode != "auto"
+                || spec.launch.lazy_mode != "auto"
+                || !spec.launch.tensor_overrides.is_empty();
+            if custom {
+                log::warn!("llama.cpp 高级参数启动失败，使用默认加载参数重试：{}", error.message());
+                spec.launch = spec.launch.safe_fallback();
+                let fallback = llama_launch_args(
+                    &spec.path,
+                    spec.ctx,
+                    spec.mmproj.as_deref(),
+                    spec.draft.as_deref(),
+                    spec.draft_kind.as_deref(),
+                    &spec.launch,
                 );
                 sidecar_result = self
                     .launch_sidecar(&spec, program, fallback, api_key.clone())
@@ -1376,11 +1799,31 @@ impl EngineManager {
             }
         }
         let sidecar = sidecar_result?;
+        // 记录真正生效的 GPU 层数（含回退后的值），供前端如实展示 Metal/CPU。
+        // 非 llama.cpp 后端没有 --n-gpu-layers 概念，记为 -1（未知）；
+        // 自动 fit 记为 -2，UI 显示「Metal · 自动分配」而不是谎报 99 层。
+        self.current_gpu_layers.store(
+            if format != "gguf" {
+                -1
+            } else if spec.launch.auto_fit {
+                -2
+            } else {
+                spec.launch.gpu_layers
+            },
+            Ordering::Relaxed,
+        );
         self.set_loading_stage(3, 4, "推理引擎已启动，正在加载模型权重…");
         if use_vlm {
             // mlx-vlm 的 /v1/models 在权重加载完成前返回空列表，此时推理会 503。
             // 不等待的话紧随其后的能力探测会拿到 503，把视觉模型误判成不支持图片。
             wait_mlx_vlm_ready(&self.http, &sidecar.base_url(), &api_key).await?;
+        } else if format == "mlx" {
+            // mlx_lm.server 先启动生成线程、再监听端口；/health 反映的是
+            // 「生成线程是否活着」，而权重是在该线程里加载的 → 加载期间线程一直
+            // 活着，/health 一直是 200。只有线程已经死了（加载 OOM / 权重损坏）
+            // 才会返回 503，此时必须快速失败，否则一次明确的失败会被拖成几分钟
+            // 的假死（旧的 180 秒轮询就是这样）。详见 wait_mlx_lm_ready。
+            wait_mlx_lm_ready(&self.http, &sidecar.base_url()).await?;
         }
         let adapter: Arc<dyn EngineAdapter> = Arc::new(OpenAiCompat::new(
             self.http.clone(),
@@ -1420,6 +1863,12 @@ impl EngineManager {
         .map_err(|err| {
             let text = err.to_string();
             let lower = text.to_ascii_lowercase();
+            // 内置 llama.cpp 版本过旧，不认识新模型的分词器（如 qwen4）。
+            // 这类错误改任何加载参数都绕不过去，只能升级引擎——明确告诉用户
+            // 去「推理引擎」点升级，而不是让他对着英文日志猜。
+            if let Some(message) = old_tokenizer_hint(&text) {
+                return AppError::Engine(format!("{message}\n\n{text}"));
+            }
             // 已下载到本地的模型：把引擎裸错误翻译成中文原因。
             // 这两个错误已在下载前预检中覆盖，这里兜住本地文件/旧缓存场景。
             if lower.contains("unknown model architecture") {
@@ -1575,6 +2024,15 @@ impl EngineManager {
             sidecar.stop().await.ok();
             return Err(AppError::Engine("引擎已被手动切换".into()));
         }
+        // 与首次启动一致：必须在引擎真正可用后再标 ready。
+        // mlx-vlm 是端口先就绪、权重后加载（/v1/models 在加载完成前为空）；
+        // mlx_lm 则相反——端口就绪即代表生成线程已启动，/health 只会在线程
+        // 死掉时才是 503。两种语义都要在这里判一次，不能只看端口。
+        if spec.use_vlm {
+            wait_mlx_vlm_ready(&self.http, &sidecar.base_url(), &api_key).await?;
+        } else if spec.format == "mlx" {
+            wait_mlx_lm_ready(&self.http, &sidecar.base_url()).await?;
+        }
         let adapter: Arc<dyn EngineAdapter> = Arc::new(OpenAiCompat::new(
             self.http.clone(),
             sidecar.base_url(),
@@ -1648,24 +2106,10 @@ impl EngineManager {
     /// 这样也避免旧版能力缓存里被 `probe_tools_only` 写死的 vision=false
     /// 在新版本里继续误拦带图请求。
     pub async fn vision_unsupported_reason(&self) -> Option<String> {
-        let spec = {
-            let guard = self.inner.lock().await;
-            guard.as_ref()?.spec.clone()
-        };
-        if let Some(spec) = spec.as_ref().filter(|s| s.format == "mlx") {
-            if let Some(reason) = vision_reason_from_mlx_model(&spec.path) {
-                return Some(reason);
-            }
-        }
-        // GGUF 多模态必须配套 mmproj；没有投影文件时发送图片必然失败或"盲答"。
-        if let Some(spec) = spec.as_ref().filter(|s| s.format == "gguf") {
-            if find_mmproj(&spec.path).is_none() {
-                return Some(
-                    "当前 GGUF 缺少配套 mmproj 视觉投影文件，llama.cpp 只能处理文本。请在「模型库 → 发现模型」粘贴该模型仓库链接，选择「下载主模型 + 视觉投影」一次下载，完成后重新加载模型即可传图；若原模型本身是纯文本，请改用支持视觉的模型。".into(),
-                );
-            }
-        }
-        None
+        // 加载时已判定并固化在 spec 上：这里只读字段，不再碰文件系统。
+        let guard = self.inner.lock().await;
+        let spec = guard.as_ref()?.spec.as_ref()?;
+        spec.vision_reason.clone()
     }
 
     /// 手动设置能力覆盖（用户可从 UI 修正自动探测结果），并持久化到缓存。
@@ -1847,6 +2291,7 @@ impl EngineManager {
         self.current_ctx_limit.store(0, Ordering::Relaxed);
         self.current_draft.store(false, Ordering::Relaxed);
         self.current_turbo.store(false, Ordering::Relaxed);
+        self.current_gpu_layers.store(-1, Ordering::Relaxed);
         if let Ok(mut status) = self.status.lock() {
             *status = EngineStatus::default();
         }
@@ -1854,6 +2299,25 @@ impl EngineManager {
 }
 
 /// 从引擎输出中提取形如 `unknown model architecture: 'mistral_contrastive'` 的引号值。
+/// 引擎因「内置 llama.cpp 版本过旧、不认识新分词器」而失败时，给出可操作的中文提示。
+/// 这类错误（如 qwen4）无法通过加载参数绕过，只能升级引擎，必须明确告诉用户入口。
+fn old_tokenizer_hint(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    if !lower.contains("unknown pre-tokenizer") && !lower.contains("unknown pre_tokenizer") {
+        return None;
+    }
+    let tokenizer = quoted_value_after(text, "unknown pre-tokenizer type:")
+        .or_else(|| quoted_value_after(text, "unknown pre_tokenizer type:"))
+        .or_else(|| quoted_value_after(text, "pre-tokenizer type:"))
+        .unwrap_or_else(|| "新模型".into());
+    Some(format!(
+        "当前 llama.cpp 版本过旧，不支持本模型的分词器「{tokenizer}」（常见于 Qwen4 等新模型）。\n\
+         这无法通过调整加载参数解决，必须升级引擎：打开「推理引擎 / 运行时中心」，展开 llama.cpp 的\n\
+         「查看版本 / 升级」，安装 b13358（推荐）或 b12973 及以上，再重新加载本模型。\n\
+         注意：界面版本徽标显示的是实际二进制版本；若显示「版本未知」，也请按旧版处理并升级。"
+    ))
+}
+
 fn quoted_value_after(text: &str, marker: &str) -> Option<String> {
     let lower = text.to_ascii_lowercase();
     let start = lower.find(marker)? + marker.len();
@@ -2336,6 +2800,96 @@ fn local_reasoning_capability(path: &str) -> Option<bool> {
     None
 }
 
+/// 等待 mlx_lm.server 的生成线程可用。
+///
+/// mlx_lm.server 的启动顺序（mlx_lm/server.py 的 `run()`）：先构造
+/// ResponseGenerator（它**立刻启动**生成线程），再开始监听端口。而 `/health`
+/// 的语义是「生成线程还活着吗」：
+///
+///     generation_available() = thread.is_alive() and not _generation_failed
+///
+/// 权重是在生成线程里 `load_default()` 加载的，**线程在整个加载过程中都活着**，
+/// 所以 `/health` 在加载期间返回 200 —— 它并不反映「权重是否加载完」。
+///
+/// 由此得到两条结论：
+/// - 端口出现即代表生成线程已启动 → 不需要等权重加载完，放行即可（mlx-lm 会把
+///   请求排队到权重就绪，用户看到的是「等首字」而不是请求失败）；
+/// - `/health` 返回 503 意味着生成线程**已经死了**（加载 OOM / 权重损坏）。
+///   此时再等满 180 秒毫无意义，只会把一个明确的失败拖成 3 分钟的假死，
+///   而且报错文案还是误导性的「加载超时」。这里只给一个很短的宽限期，
+///   随后立刻报错并指向真实原因。
+async fn wait_mlx_lm_ready(http: &reqwest::Client, base_url: &str) -> AppResult<()> {
+    /// 生成线程已死时的宽限期：给偶发的探测抖动留点余量，够短才不会假死。
+    const HEALTH_GRACE_MS: u64 = 3_000;
+    /// 绝对上限：端口此前已经在监听，/health 却始终给不出「线程活着」的信号，
+    /// 说明服务本身行为异常（代理/中间层改写状态码等）。没有这个上限就会无限
+    /// 轮询——模型加载既不结束也不报错，直接挂死。
+    const HEALTH_HARD_LIMIT_MS: u64 = 30_000;
+    wait_mlx_lm_ready_with(
+        http,
+        base_url,
+        Duration::from_millis(HEALTH_GRACE_MS),
+        Duration::from_millis(HEALTH_HARD_LIMIT_MS),
+    )
+    .await
+}
+
+/// [`wait_mlx_lm_ready`] 的可注入时限版本（测试用短时限驱动各种异常分支）。
+async fn wait_mlx_lm_ready_with(
+    http: &reqwest::Client,
+    base_url: &str,
+    grace: Duration,
+    hard_limit: Duration,
+) -> AppResult<()> {
+    use crate::constants::{MLX_READY_POLL_MAX_MS, MLX_READY_POLL_MIN_MS};
+
+    let url = format!("{base_url}/health");
+    let deadline = Instant::now() + grace;
+    let hard_deadline = Instant::now() + hard_limit;
+    // 与 mlx-vlm 同样的指数退避：正常情况下只有第一次探测，之后要么放行、
+    // 要么快速失败；万一引擎处于异常状态，也不会用固定频率空转几十秒。
+    let mut poll_ms = MLX_READY_POLL_MIN_MS;
+    loop {
+        match http.get(&url).timeout(Duration::from_secs(2)).send().await {
+            // 线程活着 → 可以放行（权重可能仍在加载，mlx-lm 会把请求排队）。
+            Ok(response) if response.status().is_success() => return Ok(()),
+            Ok(response) if response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE => {
+                if Instant::now() >= deadline {
+                    return Err(AppError::Engine(
+                        "MLX 推理线程已退出（加载时可能内存不足或权重文件损坏），\
+                         请查看推理日志确认原因后重试"
+                            .into(),
+                    ));
+                }
+            }
+            // 连不上：sidecar 是等到引擎打印监听端口才返回的，此时端口已经在监听，
+            // 连不上说明进程已经死了（被系统 OOM 回收 / 崩溃退出）。再等下去只会把
+            // 一个明确的失败拖成假死——这正是原先 180 秒轮询的老毛病，必须快速失败。
+            Err(_) => {
+                if Instant::now() >= deadline {
+                    return Err(AppError::Engine(
+                        "MLX 引擎无响应或进程已退出（加载时可能被系统回收或内存不足），\
+                         请查看推理日志确认原因后重试"
+                            .into(),
+                    ));
+                }
+            }
+            // 其它状态码：服务还在但行为异常，给一个绝对上限，别无限轮询。
+            Ok(_) => {
+                if Instant::now() >= hard_deadline {
+                    return Err(AppError::Engine(
+                        "MLX 引擎健康检查持续异常（/health 始终无法返回正常状态），\
+                         请查看推理日志确认引擎状态后重试"
+                            .into(),
+                    ));
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(poll_ms)).await;
+        poll_ms = (poll_ms * 2).min(MLX_READY_POLL_MAX_MS);
+    }
+}
+
 /// 等待 mlx-vlm 完成异步权重加载。
 /// 端口就绪早于模型可用：`/v1/models` 的 data 为空时推理请求会返回 503。
 async fn wait_mlx_vlm_ready(
@@ -2343,10 +2897,15 @@ async fn wait_mlx_vlm_ready(
     base_url: &str,
     api_key: &str,
 ) -> AppResult<()> {
-    use crate::constants::MLX_VLM_LOAD_TIMEOUT_SECS;
+    use crate::constants::{
+        MLX_READY_POLL_MAX_MS, MLX_READY_POLL_MIN_MS, MLX_VLM_LOAD_TIMEOUT_SECS,
+    };
 
     let url = format!("{base_url}/v1/models");
     let deadline = Instant::now() + Duration::from_secs(MLX_VLM_LOAD_TIMEOUT_SECS);
+    // 与 wait_mlx_lm_ready 同样用指数退避：这段轮询 JSON 比 /health 更重，
+    // 后期降到 800ms 而不是每 300ms 一次，冷加载期的 CPU/HTTP 开销下降明显。
+    let mut poll_ms = MLX_READY_POLL_MIN_MS;
     loop {
         let mut request = http.get(&url).timeout(Duration::from_secs(3));
         if !api_key.is_empty() {
@@ -2368,7 +2927,8 @@ async fn wait_mlx_vlm_ready(
                 "mlx-vlm 模型加载超时（{MLX_VLM_LOAD_TIMEOUT_SECS} 秒），请检查模型文件是否完整"
             )));
         }
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        tokio::time::sleep(Duration::from_millis(poll_ms)).await;
+        poll_ms = (poll_ms * 2).min(MLX_READY_POLL_MAX_MS);
     }
 }
 
@@ -2397,6 +2957,28 @@ fn vision_reason_from_config(config: &Value) -> Option<String> {
         None
     } else {
         Some("模型配置中没有视觉编码器（vision_config），MLX 运行时只接受文本输入".into())
+    }
+}
+
+/// 加载时算一次「该模型是否明确不支持视觉输入」的理由。
+///
+/// 只取决于模型文件本身，因此可以固化到 spec 上，避免每轮发消息都去读
+/// config.json / 扫模型目录（同步 IO 落在异步运行时的热路径上）。
+/// 返回 None = 支持视觉，或无法判定（保持原有放行行为）。
+fn local_vision_reason(path: &str, format: &str) -> Option<String> {
+    match format {
+        "mlx" => vision_reason_from_mlx_model(path),
+        "gguf" => {
+            // GGUF 多模态必须配套 mmproj；没有投影文件时发送图片必然失败或「盲答」。
+            if find_mmproj(path).is_none() {
+                Some(
+                    "当前 GGUF 缺少配套 mmproj 视觉投影文件，llama.cpp 只能处理文本。请在「模型库 → 发现模型」粘贴该模型仓库链接，选择「下载主模型 + 视觉投影」一次下载，完成后重新加载模型即可传图；若原模型本身是纯文本，请改用支持视觉的模型。".into(),
+                )
+            } else {
+                None
+            }
+        }
+        _ => None,
     }
 }
 
@@ -2498,8 +3080,6 @@ fn llama_command_args(path: &str, ctx: u64, mmproj: Option<&str>) -> Vec<String>
         "0".to_string(),
         "--ctx-size".to_string(),
         ctx.to_string(),
-        "--n-gpu-layers".to_string(),
-        "99".to_string(),
         "--parallel".to_string(),
         "1".to_string(),
     ];
@@ -2511,21 +3091,29 @@ fn llama_command_args(path: &str, ctx: u64, mmproj: Option<&str>) -> Vec<String>
     args
 }
 
-/// llama.cpp 启动参数（含加速项）。首次加载与崩溃重试都必须走这里，
-/// 保证 draft / no-mmap 行为一致，不会在重试后静默降级或偏离。
+/// llama.cpp 启动参数（含加速项与用户高级设置）。首次加载与崩溃重试都必须走这里，
+/// 保证 draft / load-mode / -ot 行为一致，不会在重试后静默降级或偏离。
 fn llama_launch_args(
     path: &str,
     ctx: u64,
     mmproj: Option<&str>,
     draft: Option<&str>,
     draft_kind: Option<&str>,
-    turbo: bool,
+    opts: &LlamaLaunchOptions,
 ) -> Vec<String> {
     let mut args = llama_command_args(path, ctx, mmproj);
-    if turbo {
+    // 大模型自动 fit：完全不写 --n-gpu-layers，让运行时按 Metal 可用内存分层。
+    // 写 99 会让 Qwen4-35B 在 16 GiB Mac 上把 23 GiB 权重全往 GPU 塞并换页。
+    if opts.auto_fit {
+        args.push("--no-warmup".to_string());
+    } else {
+        args.push("--n-gpu-layers".to_string());
+        args.push(opts.gpu_layers.to_string());
+    }
+    if opts.turbo {
         // 极速模式：把基础参数里的 batch / ubatch 直接改写为更大档位
-        // （避免同一参数出现两次），并用 --load-mode none 一次性读入内存
-        // （--no-mmap 已被新版 llama.cpp 移除，直接传会启动失败）。
+        // （避免同一参数出现两次）。--load-mode 统一在下面按用户设置追加，
+        // 极速模式缺省等价于 none（--no-mmap 已被新版 llama.cpp 移除）。
         let mut upgraded = Vec::with_capacity(args.len() + 4);
         let mut iter = args.into_iter();
         while let Some(arg) = iter.next() {
@@ -2538,9 +3126,49 @@ fn llama_launch_args(
             }
             upgraded.push(arg);
         }
-        upgraded.push("--load-mode".to_string());
-        upgraded.push("none".to_string());
         args = upgraded;
+    }
+    let load_mode = if opts.turbo && opts.load_mode == "auto" {
+        "none".to_string()
+    } else {
+        opts.load_mode.clone()
+    };
+    if load_mode != "auto" {
+        args.push("--load-mode".to_string());
+        args.push(load_mode.clone());
+    }
+    // --lazy-mode on 需要 mmap；用户同时选了 none/mlock 时忽略，避免 llama-server
+    // 直接报启动错误。auto 是运行时默认值，不必显式传递。
+    if opts.lazy_mode != "auto" && matches!(load_mode.as_str(), "auto" | "mmap" | "mmap+mlock" | "dio") {
+        args.push("--lazy-mode".to_string());
+        args.push(opts.lazy_mode.clone());
+    }
+    if let Some(overrides) = opts.tensor_overrides.split_whitespace().next() {
+        args.push("-ot".to_string());
+        args.push(overrides.to_string());
+    }
+    // MoE 专家层的 CPU 卸载：Qwen4-35B-A3B 这类模型每 token 只激活少量专家，
+    // 把部分专家留在 CPU 可显著降低显存/统一内存压力而几乎不损失速度。
+    if opts.n_cpu_moe > 0 {
+        args.push("--n-cpu-moe".to_string());
+        args.push(opts.n_cpu_moe.to_string());
+    }
+    // 逃生舱：附加参数（含 --temp/--top-p/--min-p 等采样默认值）。
+    // 只允许不破坏本地服务协议的开关，避免误填 --port / --model 导致进程失联。
+    let extra = split_extra_args(&opts.extra_args);
+    let mut index = 0;
+    while index < extra.len() {
+        let token = &extra[index];
+        if is_safe_extra_arg(token) {
+            args.push(token.clone());
+        } else if token.starts_with('-')
+            && extra.get(index + 1).is_some_and(|value| !value.starts_with('-'))
+        {
+            // 被拦掉的开关若带独立取值，值也要一起丢掉，否则 --port 1234
+            // 只剩一个游离的 1234 被 llama.cpp 当成位置参数。
+            index += 1;
+        }
+        index += 1;
     }
     if let Some(draft) = draft.filter(|value| !value.is_empty()) {
         // 同目录的 MTP 草稿权重：交给 llama.cpp 做投机解码（-md）。
@@ -2550,25 +3178,67 @@ fn llama_launch_args(
         // 必须按草稿类型显式打开，否则下载的 MTP 文件等于没用上。
         args.push("--spec-type".to_string());
         args.push(draft_kind.unwrap_or("draft-simple").to_string());
-        // 自动内存 fit 在「主模型 + 草稿」组合下可能直接 abort（实测 12B 模型），
-        // 上下文与 GPU 层数都已显式指定，关掉 fit 不影响正确性。
-        args.push("--fit".to_string());
-        args.push("off".to_string());
+        // 显式指定层数时才关掉 fit；自动 fit 模式下必须保留它，否则又退回
+        // 全量卸载，PLE 表会被压进 swap。
+        if !opts.auto_fit {
+            args.push("--fit".to_string());
+            args.push("off".to_string());
+        }
     }
     args
 }
 
-/// 读取「极速模式」开关：只解析已保存的设置 JSON，不触发迁移；缺省关闭。
-fn turbo_enabled(db: &Db) -> bool {
-    db.lock()
-        .ok()
-        .and_then(|conn| {
-            crate::infra::db::kv_get(&conn, crate::commands::settings::SETTINGS_KEY).ok()
-        })
-        .flatten()
-        .and_then(|raw| serde_json::from_str::<crate::types::AppSettings>(&raw).ok())
-        .map(|settings| settings.turbo_mode)
-        .unwrap_or(false)
+/// 按空格切分附加参数，支持单/双引号和反斜杠转义。
+fn split_extra_args(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaping = false;
+    for ch in raw.chars() {
+        if escaping {
+            current.push(ch);
+            escaping = false;
+            continue;
+        }
+        if ch == '\\' && quote != Some('\'') {
+            escaping = true;
+            continue;
+        }
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !current.is_empty() {
+                out.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        current.push(ch);
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out
+}
+
+/// 附加参数白名单：只想放行采样/内存类开关，不允许改写模型路径、监听地址、
+/// 端口、API key，也不允许重复设置由专用字段管理的参数。
+fn is_safe_extra_arg(token: &str) -> bool {
+    const BLOCKED: [&str; 16] = [
+        "--model", "-m", "--host", "--port", "--api-key", "--mmproj", "--model-draft",
+        "--ctx-size", "-c", "--load-mode", "-lm", "--lazy-mode", "-lzm", "--override-tensor",
+        "-ot", "--prompt",
+    ];
+    !BLOCKED.iter().any(|prefix| token.starts_with(prefix))
 }
 
 /// mistral.rs 的 `--host/--port/--no-ui/--max-seqs/--max-num-batched-tokens/--paged-attn`
@@ -2864,7 +3534,7 @@ fn local_command(
             spec.mmproj.as_deref(),
             spec.draft.as_deref(),
             spec.draft_kind.as_deref(),
-            spec.turbo,
+            &spec.launch,
         );
         Ok((program, args, "local-model".to_string()))
     }
@@ -2913,6 +3583,7 @@ mod tests {
             provider: None,
             force_reload: None,
             ctx_override: None,
+            launch: None,
         };
         assert!(safetensors_arch_issue(&target.path.clone().unwrap()).is_some());
         let (next, reason) = gguf_fallback_target(&target, &root).expect("应找到完整 GGUF 兜底");
@@ -3168,7 +3839,14 @@ mod tests {
 
     #[test]
     fn turbo_args_upgrade_batch_and_disable_mmap() {
-        let args = llama_launch_args("/tmp/m.gguf", 8192, None, None, None, true);
+        let args = llama_launch_args(
+            "/tmp/m.gguf",
+            8192,
+            None,
+            None,
+            None,
+            &LlamaLaunchOptions { turbo: true, ..Default::default() },
+        );
         let value = |flag: &str| {
             let i = args.iter().position(|a| a == flag).unwrap();
             args[i + 1].clone()
@@ -3177,12 +3855,189 @@ mod tests {
         assert_eq!(value("--ubatch-size"), "1024");
         assert_eq!(value("--load-mode"), "none");
         // 标准模式保持保守参数，确保极速模式可以随时关掉对比。
-        let normal = llama_launch_args("/tmp/m.gguf", 8192, None, None, None, false);
+        let normal = llama_launch_args("/tmp/m.gguf", 8192, None, None, None, &LlamaLaunchOptions::default());
         assert!(!normal.iter().any(|a| a == "--load-mode"));
         assert_eq!(
             normal[normal.iter().position(|a| a == "--batch-size").unwrap() + 1],
             "1024"
         );
+    }
+
+    #[test]
+    fn legacy_zero_global_gpu_layers_do_not_force_cpu_only() {
+        // 用户设置里因旧输入框残留的 0 不能再把所有模型降成纯 CPU。
+        assert_eq!(normalize_global_gpu_layers(0), 99);
+        assert_eq!(normalize_global_gpu_layers(-1), 99);
+        assert_eq!(normalize_global_gpu_layers(40), 40);
+        assert_eq!(normalize_global_gpu_layers(1200), 999);
+        let args = llama_launch_args(
+            "/tmp/m.gguf",
+            8192,
+            None,
+            None,
+            None,
+            &LlamaLaunchOptions {
+                gpu_layers: normalize_global_gpu_layers(0),
+                ..Default::default()
+            },
+        );
+        let i = args.iter().position(|a| a == "--n-gpu-layers").unwrap();
+        assert_eq!(args[i + 1], "99");
+    }
+
+    #[test]
+    fn oversized_model_uses_auto_fit_instead_of_forcing_all_layers() {
+        // 16 GiB Mac 上 23 GiB 的 Qwen4 2-bit：不写 --n-gpu-layers，
+        // 用 mmap + lazy + no-warmup 让运行时自动决定分层，避免 swap 掉速。
+        let usable = 14 * 1024 * 1024 * 1024;
+        assert!(needs_auto_fit(Some(23 * 1024 * 1024 * 1024), usable));
+        assert!(!needs_auto_fit(Some(6 * 1024 * 1024 * 1024), usable));
+        assert!(!needs_auto_fit(None, usable));
+        let opts = LlamaLaunchOptions {
+            auto_fit: true,
+            load_mode: "mmap".into(),
+            lazy_mode: "on".into(),
+            ..Default::default()
+        };
+        let args = llama_launch_args("/tmp/qwen4.gguf", 4096, None, None, None, &opts);
+        assert!(!args.iter().any(|a| a == "--n-gpu-layers"));
+        assert!(args.iter().any(|a| a == "--no-warmup"));
+        assert_eq!(args[args.iter().position(|a| a == "--load-mode").unwrap() + 1], "mmap");
+        assert_eq!(args[args.iter().position(|a| a == "--lazy-mode").unwrap() + 1], "on");
+        // 用户显式指定层数时，自动 fit 必须让位。
+        let mut explicit = LlamaLaunchOptions { auto_fit: true, ..Default::default() };
+        explicit.apply_overrides(
+            &ModelLaunchOverrides { gpu_layers: Some(25), ..Default::default() },
+            None,
+        );
+        assert!(!explicit.auto_fit);
+        assert_eq!(explicit.gpu_layers, 25);
+    }
+
+    #[test]
+    fn auto_fit_keeps_fit_enabled_for_draft_and_survives_fallback() {
+        let opts = LlamaLaunchOptions { auto_fit: true, ..Default::default() };
+        let args = llama_launch_args(
+            "/tmp/qwen4.gguf",
+            4096,
+            None,
+            Some("/tmp/mtp.gguf"),
+            Some("draft-mtp"),
+            &opts,
+        );
+        assert!(!args.iter().any(|a| a == "--fit"), "自动 fit 不能被 --fit off 关掉");
+        let fallback = opts.safe_fallback();
+        assert!(fallback.auto_fit);
+        assert_eq!(fallback.load_mode, "mmap");
+        assert_eq!(fallback.lazy_mode, "on");
+        let fallback_args = llama_launch_args("/tmp/qwen4.gguf", 4096, None, None, None, &fallback);
+        assert!(!fallback_args.iter().any(|a| a == "--n-gpu-layers"));
+    }
+
+    #[test]
+    fn low_memory_options_add_mmap_lazy_and_tensor_override() {
+        let opts = LlamaLaunchOptions {
+            load_mode: "mmap".into(),
+            lazy_mode: "on".into(),
+            gpu_layers: 40,
+            tensor_overrides: "per_layer_token_embd=CPU".into(),
+            extra_args: "--temp 1.0 --top-p 0.95 --min-p 0.01 --presence-penalty 1.5".into(),
+            ..Default::default()
+        };
+        let args = llama_launch_args("/tmp/m.gguf", 8192, None, None, None, &opts);
+        let value = |flag: &str| {
+            let i = args.iter().position(|a| a == flag).unwrap();
+            args[i + 1].clone()
+        };
+        assert_eq!(value("--load-mode"), "mmap");
+        assert_eq!(value("--lazy-mode"), "on");
+        assert_eq!(value("-ot"), "per_layer_token_embd=CPU");
+        assert_eq!(value("--n-gpu-layers"), "40");
+        assert_eq!(value("--min-p"), "0.01");
+        assert_eq!(value("--presence-penalty"), "1.5");
+        assert_eq!(opts.weight_mode(), crate::platform::WeightMode::Paged);
+    }
+
+    #[test]
+    fn old_tokenizer_error_points_to_engine_upgrade() {
+        let raw = "llama_model_load: error loading model vocabulary: unknown pre-tokenizer type: 'qwen4'";
+        let hint = old_tokenizer_hint(raw).expect("应识别旧引擎分词器错误");
+        assert!(hint.contains("qwen4"));
+        assert!(hint.contains("升级"));
+        assert!(hint.contains("b12973"));
+        // 其它错误不应被误判为分词器问题。
+        assert!(old_tokenizer_hint("unknown model architecture: bert").is_none());
+        assert!(old_tokenizer_hint("inference error").is_none());
+    }
+
+    #[test]
+    fn n_cpu_moe_is_emitted_for_moe_models() {
+        let opts = LlamaLaunchOptions {
+            n_cpu_moe: 12,
+            ..Default::default()
+        };
+        let args = llama_launch_args("/tmp/qwen4.gguf", 8192, None, None, None, &opts);
+        let i = args.iter().position(|a| a == "--n-cpu-moe").expect("--n-cpu-moe 应存在");
+        assert_eq!(args[i + 1], "12");
+        // 默认不传该参数，交给 llama.cpp 自动决定。
+        let normal = llama_launch_args("/tmp/m.gguf", 8192, None, None, None, &LlamaLaunchOptions::default());
+        assert!(!normal.iter().any(|a| a == "--n-cpu-moe"));
+    }
+
+    #[test]
+    fn per_model_overrides_do_not_leak_into_defaults() {
+        // 大模型设了低内存参数后，另一默认模型必须仍是全速（auto / 无 CPU 覆盖）。
+        let mut big = LlamaLaunchOptions::default();
+        big.apply_overrides(
+            &ModelLaunchOverrides {
+                load_mode: Some("lowmem".into()),
+                tensor_overrides: Some("per_layer_token_embd=CPU".into()),
+                n_cpu_moe: Some(12),
+                ..Default::default()
+            },
+            Some(40 * 1024 * 1024 * 1024),
+        );
+        assert_eq!(big.load_mode, "mmap");
+        assert_eq!(big.n_cpu_moe, 12);
+        let big_args = llama_launch_args("/tmp/big.gguf", 8192, None, None, None, &big);
+        assert!(big_args.iter().any(|a| a == "--n-cpu-moe"));
+
+        // 默认模型完全不受影响：auto 加载、无 mmap/lazy/-ot/n-cpu-moe。
+        let small = LlamaLaunchOptions::default();
+        let small_args = llama_launch_args("/tmp/small.gguf", 8192, None, None, None, &small);
+        assert!(!small_args.iter().any(|a| a == "--load-mode" || a == "--n-cpu-moe" || a == "-ot"));
+        assert_eq!(small.weight_mode(), crate::platform::WeightMode::Paged); // auto 允许按需换页，不强制常驻
+    }
+
+    #[test]
+    fn lowmem_profile_without_explicit_overrides_uses_auto_load_mode() {
+        // 只给 loadMode='lowmem'（UI 默认值）时，后端自动推导 mmap；
+        // 但未显式给张量覆盖时，不写死 per_layer_token_embd=CPU（避免拖慢小模型）。
+        let mut opts = LlamaLaunchOptions::default();
+        opts.apply_overrides(
+            &ModelLaunchOverrides { load_mode: Some("lowmem".into()), ..Default::default() },
+            None,
+        );
+        assert_eq!(opts.load_mode, "mmap");
+        assert_eq!(opts.lazy_mode, "on");
+        assert!(opts.tensor_overrides.is_empty());
+        assert_eq!(opts.n_cpu_moe, 0);
+    }
+
+    #[test]
+    fn extra_args_cannot_override_engine_protocol() {
+        let opts = LlamaLaunchOptions {
+            extra_args: "--port 1234 --host 0.0.0.0 --model /evil.gguf --fit off --top-k 20".into(),
+            ..Default::default()
+        };
+        let args = llama_launch_args("/tmp/m.gguf", 8192, None, None, None, &opts);
+        assert!(!args.iter().any(|a| a == "1234" || a == "0.0.0.0" || a == "/evil.gguf"));
+        // 基础参数本身有且仅有一组 --model/--host/--port，附加参数不能重复注入。
+        for flag in ["--port", "--host", "--model"] {
+            assert_eq!(args.iter().filter(|a| *a == flag).count(), 1, "flag = {flag}");
+        }
+        assert!(args.iter().any(|a| a == "--fit"));
+        assert_eq!(args[args.iter().position(|a| a == "--top-k").unwrap() + 1], "20");
     }
 
     #[test]
@@ -3193,7 +4048,7 @@ mod tests {
             None,
             Some("/tmp/mtp.gguf"),
             Some("draft-mtp"),
-            false,
+            &LlamaLaunchOptions::default(),
         );
         let value = |flag: &str| {
             let i = args.iter().position(|a| a == flag).unwrap();
@@ -3213,7 +4068,6 @@ mod tests {
             args[i + 1].clone()
         };
         assert_eq!(value("--ctx-size"), "8192");
-        assert_eq!(value("--n-gpu-layers"), "99");
         assert_eq!(value("--flash-attn"), "on");
         assert_eq!(value("--cache-type-k"), "q8_0");
         assert_eq!(value("--cache-type-v"), "q8_0");
@@ -3348,7 +4202,9 @@ mod tests {
             draft: None,
             draft_kind: None,
             turbo: false,
+            launch: LlamaLaunchOptions::default(),
             use_vlm: false,
+            vision_reason: None,
         };
         assert_eq!(crate::platform::downgrade_ctx(spec.ctx), 16384);
     }
@@ -3488,5 +4344,119 @@ mod tests {
         assert_eq!(choose_isq(7672 * MIB, 2434 * MIB), Some("q2k"));
         assert_eq!(choose_isq(14000 * MIB, 8000 * MIB), Some("q3k"));
         assert_eq!(choose_isq(0, 0), None);
+    }
+
+    /// 启动一个只回应固定状态码的本地 HTTP 服务，驱动健康检查的各个分支。
+    fn spawn_status_server(status_line: &'static str) -> u16 {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("绑定本地端口");
+        let port = listener.local_addr().expect("读取端口").port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let body = "ok";
+                let response = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        port
+    }
+
+    /// /health 返回 200 = 生成线程还活着：必须立即放行。
+    /// 权重可能仍在加载，但不能因此误判为失败。
+    #[tokio::test]
+    async fn mlx_ready_passes_when_health_is_ok() {
+        let port = spawn_status_server("200 OK");
+        let http = reqwest::Client::new();
+        super::wait_mlx_lm_ready_with(
+            &http,
+            &format!("http://127.0.0.1:{port}"),
+            Duration::from_millis(200),
+            Duration::from_millis(5_000),
+        )
+        .await
+        .expect("健康检查通过必须放行");
+    }
+
+    /// /health 一直 503 = 生成线程已经死了：必须在宽限期内快速失败，
+    /// 不能继续轮询满 180 秒——那会把一次明确的失败拖成几分钟的假死。
+    #[tokio::test]
+    async fn mlx_ready_fails_fast_when_generation_thread_is_dead() {
+        let port = spawn_status_server("503 Service Unavailable");
+        let http = reqwest::Client::new();
+        let started = Instant::now();
+        let err = super::wait_mlx_lm_ready_with(
+            &http,
+            &format!("http://127.0.0.1:{port}"),
+            Duration::from_millis(200),
+            Duration::from_millis(5_000),
+        )
+        .await
+        .expect_err("线程已死必须报错");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "必须在宽限期内失败，不能无限轮询"
+        );
+        assert!(
+            err.message().contains("线程已退出"),
+            "错误文案要指向真实原因：{}",
+            err.message()
+        );
+    }
+
+    /// 引擎进程已经不在（端口连不上）：同样必须快速失败。
+    /// 此前这条分支没有截止时间 → 无限轮询 → 模型加载永远不结束也不报错。
+    #[tokio::test]
+    async fn mlx_ready_fails_fast_when_engine_process_is_gone() {
+        let http = reqwest::Client::new();
+        let started = Instant::now();
+        let err = super::wait_mlx_lm_ready_with(
+            &http,
+            "http://127.0.0.1:1",
+            Duration::from_millis(200),
+            Duration::from_millis(5_000),
+        )
+        .await
+        .expect_err("引擎进程不在必须报错");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "必须在宽限期内失败，不能无限轮询"
+        );
+        assert!(
+            err.message().contains("无响应") || err.message().contains("已退出"),
+            "错误文案：{}",
+            err.message()
+        );
+    }
+
+    /// 其它状态码（被中间层改写等异常）：必须有绝对上限，不能无限轮询。
+    #[tokio::test]
+    async fn mlx_ready_gives_up_on_unexpected_status() {
+        let port = spawn_status_server("404 Not Found");
+        let http = reqwest::Client::new();
+        let started = Instant::now();
+        let err = super::wait_mlx_lm_ready_with(
+            &http,
+            &format!("http://127.0.0.1:{port}"),
+            Duration::from_millis(200),
+            Duration::from_millis(600),
+        )
+        .await
+        .expect_err("异常状态码必须最终报错");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "必须在绝对上限内失败"
+        );
+        assert!(
+            err.message().contains("健康检查"),
+            "错误文案：{}",
+            err.message()
+        );
     }
 }

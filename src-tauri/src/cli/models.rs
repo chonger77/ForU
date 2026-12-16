@@ -90,6 +90,7 @@ pub fn target_for(model: &ModelRecord) -> SwitchTarget {
         provider: None,
         force_reload: None,
         ctx_override: None,
+        launch: None,
     }
 }
 

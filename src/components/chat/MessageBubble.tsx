@@ -3,7 +3,7 @@ import { useShallow } from 'zustand/react/shallow'
 import { open } from '@tauri-apps/plugin-dialog'
 import { errorMessage, ipc } from '../../lib/ipc'
 import type { AttachmentRecord, MessageRecord, ToolCallEntry } from '../../lib/types'
-import { formatBytes, formatTime, MAX_MESSAGE_CHARS, shortModelName } from '../../lib/utils'
+import { displayModelName, formatBytes, formatTime, MAX_MESSAGE_CHARS } from '../../lib/utils'
 import { fileKind, kindLabel } from '../../lib/fileKind'
 import { useChatStore } from '../../stores/chat'
 import { useModelsStore } from '../../stores/models'
@@ -85,6 +85,10 @@ function readAsDataUrl(file: File): Promise<string> {
  */
 function WaitElapsed() {
   const startedAt = useChatStore((s) => s.streamStartedAt)
+  // 后端 Waiting 事件上报的阶段文案（模型加载中 / 已就绪生成中）：
+  // 只在本组件订阅，阶段变化不会触发整个气泡重渲染。
+  const waitStage = useChatStore((s) => s.waitStage)
+  const waitMessage = useChatStore((s) => s.waitMessage)
   const [seconds, setSeconds] = useState(0)
   useEffect(() => {
     if (startedAt === null) return
@@ -93,10 +97,14 @@ function WaitElapsed() {
     const timer = window.setInterval(tick, 500)
     return () => window.clearInterval(timer)
   }, [startedAt])
-  if (startedAt === null || seconds < 1) return null
+  const stageText = waitStage === 'loading'
+    ? (waitMessage || '模型加载中…')
+    : waitMessage
+  if (startedAt === null || (seconds < 1 && !stageText)) return null
   return (
     <span className="stream-waiting__elapsed">
-      已等待 {seconds} 秒{seconds >= 15 ? '（首次生成或深度思考可能较慢）' : ''}
+      {stageText ? <span className="stream-waiting__stage">{stageText}</span> : null}
+      {seconds >= 1 ? `已等待 ${seconds} 秒${seconds >= 15 ? '（首次生成或深度思考可能较慢）' : ''}` : ''}
     </span>
   )
 }
@@ -146,8 +154,37 @@ function parseAttachmentIds(json: string | null | undefined): string[] {
   }
 }
 
-/** 图片缩略图缓存：同一路径只读一次，滚动/重渲染不重复走 IPC。 */
+/**
+ * 图片缩略图缓存：同一路径只读一次，滚动/重渲染不重复走 IPC。
+ *
+ * 必须有上界：ipc.imageDataUrl 返回的是原图的完整 base64（一张 8MB 的截图
+ * 约等于 10.7MB 字符串）。无界缓存会把用户看过的每一张图都留在内存里直到
+ * 进程结束——翻几十条带图消息就能吃掉几百 MB。这里按字符数做 LRU 淘汰。
+ */
 const thumbCache = new Map<string, string>()
+/** 缩略图缓存字符数上限（约 24MB base64）。 */
+const THUMB_CACHE_MAX_CHARS = 24 * 1024 * 1024
+/** 当前缓存占用的字符数。 */
+let thumbCacheChars = 0
+
+/** 写入缓存并按预算淘汰最旧的条目。 */
+function cacheThumb(path: string, url: string): void {
+  const previous = thumbCache.get(path)
+  if (previous !== undefined) {
+    thumbCacheChars -= previous.length
+    thumbCache.delete(path)
+  }
+  thumbCache.set(path, url)
+  thumbCacheChars += url.length
+  // Map 保持插入序：第一个键就是最久未使用的。
+  while (thumbCacheChars > THUMB_CACHE_MAX_CHARS) {
+    const oldest = thumbCache.keys().next()
+    if (oldest.done) break
+    const value = thumbCache.get(oldest.value)
+    thumbCache.delete(oldest.value)
+    thumbCacheChars -= value?.length ?? 0
+  }
+}
 
 /** 读取本地图片缩略图；非图片或读取失败返回 null。 */
 function useThumb(path: string | undefined, enabled: boolean): string | null {
@@ -157,9 +194,16 @@ function useThumb(path: string | undefined, enabled: boolean): string | null {
     let alive = true
     void (async () => {
       const cached = thumbCache.get(path)
-      const url = cached ?? (await ipc.imageDataUrl(path).catch(() => ''))
+      if (cached !== undefined) {
+        // 命中时刷新顺序（LRU）：先删后插，Map 的迭代序即最近使用序。
+        thumbCache.delete(path)
+        thumbCache.set(path, cached)
+        if (alive) setSrc(cached)
+        return
+      }
+      const url = await ipc.imageDataUrl(path).catch(() => '')
       if (!url) return
-      thumbCache.set(path, url)
+      cacheThumb(path, url)
       if (alive) setSrc(url)
     })()
     return () => { alive = false }
@@ -279,9 +323,9 @@ export const MessageBubble = memo(function MessageBubble({
     streaming ? (s.engine.modelName ?? s.engine.modelId) : null,
   )
   const shownModel = message.model
-    ? shortModelName(message.model)
+    ? displayModelName(message.model)
     : streamModelName
-      ? shortModelName(streamModelName)
+      ? displayModelName(streamModelName)
       : null
   // 整轮耗时（含工具执行）：来自后端落库，刷新后依然能看到这轮花了多久。
   const elapsedText = (() => {

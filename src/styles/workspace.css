@@ -48,9 +48,17 @@
   padding: var(--msg-pad-top) 46px 30px 32px;
   scroll-behavior: auto;
   overscroll-behavior: contain;
+  /* 生成时内容只在底部追加，浏览器滚动锚定反而会在测量更新时微调 scrollTop，
+     与自动跟随互相拉扯；关掉它，阅读位置才稳。 */
+  overflow-anchor: none;
+  /* 滚动条出现/消失不该让正文宽度跳变。 */
+  scrollbar-gutter: stable;
 }
 
 .message-list--virtual { position: relative; }
+/* 虚拟化列表滚动时会不断挂载/卸载行；每行重放入场动画就是用户看到的闪屏。
+   入场动画只保留给非虚拟化的小会话（新消息确实是从底部长出来的）。 */
+.message-list--virtual .msg { animation: none; }
 
 .message-list__spacer { position: relative; width: 100%; }
 .message-list__row { will-change: transform; }
@@ -3135,6 +3143,71 @@
   margin-top: 12px;
 }
 
+.settings-field--wide { grid-column: 1 / -1; }
+
+.launch-args { display: flex; flex-direction: column; gap: 11px; }
+.launch-args__label { margin-bottom: 6px; font-size: 10.5px; font-weight: 600; color: var(--color-text-muted); }
+.launch-args__chips { display: flex; flex-wrap: wrap; gap: 6px; }
+
+.launch-arg-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--color-surface-2);
+  color: var(--color-text-secondary);
+  font-size: 11px;
+  line-height: 1.3;
+  cursor: pointer;
+  transition: border-color .15s ease, color .15s ease, background .15s ease;
+}
+.launch-arg-chip:hover { border-color: var(--color-accent-border); color: var(--color-text); }
+.launch-arg-chip em {
+  font-style: normal;
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-muted);
+}
+.launch-arg-chip--active {
+  border-color: var(--color-accent-border);
+  background: var(--color-accent-soft);
+  color: var(--color-accent-strong);
+}
+.launch-arg-chip--active em { color: var(--color-accent-strong); opacity: .75; }
+
+.launch-args__custom { display: flex; align-items: center; gap: 6px; }
+.launch-args__custom select { flex: 1 1 190px; min-width: 0; }
+.launch-args__custom input:not(.input) { flex: 1 1 120px; min-width: 0; }
+.launch-args__custom .input[type="text"], .launch-args__custom input.input { flex: 1 1 120px; min-width: 0; }
+.launch-args__raw {
+  width: 100%;
+  min-height: 56px;
+  resize: vertical;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  line-height: 1.6;
+}
+.launch-args__meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 10px;
+  color: var(--color-text-muted);
+}
+.launch-args__clear {
+  flex: 0 0 auto;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--color-text-muted);
+  font-size: 10px;
+  cursor: pointer;
+}
+.launch-args__clear:hover:not(:disabled) { color: var(--color-accent-strong); }
+.launch-args__clear:disabled { opacity: .4; cursor: default; }
+
 .settings-inline-note {
   display: flex;
   align-items: flex-start;
@@ -3149,6 +3222,17 @@
 }
 
 .settings-inline-note svg { flex: 0 0 auto; margin-top: 1px; color: var(--color-text-muted); }
+
+/* 醒目提示：引导用户到正确入口（如按模型设置低内存加载），区别于普通灰色说明。 */
+.settings-inline-note--accent {
+  margin-top: 0;
+  margin-bottom: 12px;
+  background: color-mix(in srgb, var(--color-accent) 10%, var(--color-surface-2));
+  border: 1px solid color-mix(in srgb, var(--color-accent) 28%, transparent);
+  color: var(--color-text);
+}
+.settings-inline-note--accent svg { color: var(--color-accent); }
+.settings-inline-note--accent strong { color: var(--color-accent); }
 
 .settings-callout {
   display: flex;
@@ -3413,10 +3497,106 @@ input[type='range'] {
 .runtime-card__path { font-size: 10px; color: var(--color-text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .runtime-card__note { font-size: 10.5px; line-height: 1.6; color: var(--color-text-muted); }
 .runtime-card__actions { display: flex; align-items: center; gap: 8px; margin-top: auto; padding-top: 6px; flex-wrap: wrap; }
-.runtime-card__more { font-size: 10.5px; color: var(--color-text-muted); }
-.runtime-card__more summary { cursor: pointer; }
-.runtime-card__more-body { display: flex; align-items: center; gap: 6px; margin-top: 8px; }
-.runtime-card__version { width: 160px; height: 28px; }
+.runtime-card__version { width: 200px; height: 30px; }
+
+/* ===== 运行时中心：引擎版本管理（整行展开，替代旧的窄列 details） ===== */
+.runtime-engine { border-bottom: 1px solid var(--color-border-subtle); }
+.runtime-engine:last-child { border-bottom: none; }
+.runtime-engine--open { background: var(--color-surface-2); }
+.runtime-engine .runtime-row2 { border-bottom: none; }
+.runtime-engine--open .runtime-row2 { border-bottom: 1px solid var(--color-border-subtle); }
+
+/* 主行「版本」展开按钮：轻量文字按钮，箭头随展开旋转。 */
+.runtime-row2__toggle {
+  display: inline-flex; align-items: center; gap: 4px;
+  height: 28px; padding: 0 8px;
+  font-size: 11px; color: var(--color-text-secondary);
+  background: transparent; border: 1px solid transparent; border-radius: var(--radius-sm, 6px);
+  cursor: pointer;
+}
+.runtime-row2__toggle:hover { color: var(--color-text-primary); background: var(--color-surface-2); }
+.runtime-row2__toggle svg { transition: transform .16s ease; }
+.runtime-row2__toggle svg.rotate { transform: rotate(180deg); }
+
+/* 安装进度条：阶段 + 百分比 + 速度，替代无信息的转圈。 */
+.runtime-install-progress {
+  margin: 0 0 10px 18px; padding: 9px 12px;
+  border: 1px solid var(--color-accent-border); border-radius: var(--radius-sm);
+  background: var(--color-accent-soft);
+}
+.runtime-install-progress__head { display: flex; justify-content: space-between; gap: 10px; font-size: 11px; }
+.runtime-install-progress__head strong { font-weight: 600; color: var(--color-accent-strong); }
+.runtime-install-progress__head .mono { font-size: 10.5px; color: var(--color-text-secondary); }
+.runtime-install-progress__bar {
+  height: 5px; margin-top: 7px; border-radius: 3px; overflow: hidden;
+  background: var(--color-border-default);
+}
+.runtime-install-progress__fill {
+  height: 100%; border-radius: 3px; background: var(--color-accent);
+  transition: width 0.2s ease;
+}
+.runtime-install-progress__fill.is-indeterminate {
+  width: 35% !important;
+  animation: rt-progress-slide 1.1s ease-in-out infinite;
+}
+@keyframes rt-indeterminate { 0% { margin-left: -40%; } 100% { margin-left: 100%; } }
+.runtime-install-progress__fill.is-indeterminate { animation: rt-indeterminate 1.2s ease-in-out infinite; }
+.runtime-install-progress__hint { margin-top: 6px; font-size: 10px; }
+
+/* 版本管理面板：整行独立区块，横向铺开，不再挤在右侧窄列。 */
+.runtime-version-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin: 2px 0 12px 18px;
+  padding: 14px;
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-md, 8px);
+  background: var(--color-surface-2);
+}
+.runtime-version-panel__head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.runtime-version-panel__head > div { display: flex; flex-direction: column; gap: 2px; }
+.runtime-version-panel__head strong { font-size: 12px; color: var(--color-text-primary); }
+.runtime-version-panel__head .muted { font-size: 10.5px; }
+/* 说明文字只在展开面板显示一次，避免主行和面板两层重复同一段话。 */
+.runtime-version-panel__note {
+  margin: 0 0 12px;
+  padding: 8px 10px;
+  font-size: 10.5px;
+  line-height: 1.55;
+  color: var(--color-text-muted);
+  background: var(--color-surface-1, var(--color-surface));
+  border-left: 2px solid var(--color-accent);
+  border-radius: 0 var(--radius-xs, 4px) var(--radius-xs, 4px) 0;
+}
+.runtime-version-panel__error,
+.runtime-version-panel__empty { display: flex; align-items: center; gap: 6px; font-size: 10.5px; margin: 4px 0; }
+.runtime-version-panel__error { color: var(--color-warning); }
+.runtime-version-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+  gap: 8px;
+}
+.runtime-version-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 10px;
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--color-surface-2);
+  transition: border-color .15s ease;
+}
+.runtime-version-card:hover { border-color: var(--color-accent-border, var(--color-border-strong)); }
+.runtime-version-card.is-current { border-color: var(--color-accent-border, var(--color-border-strong)); }
+.runtime-version-card__top { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+.runtime-version-card__ver { font-size: 12px; color: var(--color-text-primary); }
+.runtime-version-card__date { font-size: 10px; }
+.runtime-version-card > .btn { align-self: flex-start; }
+
+.runtime-version-custom { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding-top: 8px; border-top: 1px solid var(--color-border-subtle); }
+.runtime-version-custom .muted { font-size: 10.5px; }
+.runtime-card__version { width: 180px; height: 28px; }
 
 .runtime-row {
   display: flex;
@@ -3492,13 +3672,24 @@ input[type='range'] {
 .rt-dot--danger { background: var(--color-danger); }
 
 .runtime-row2__main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
-.runtime-row2__title { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.runtime-row2__title { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; }
 .runtime-row2__title strong { font-size: 12.5px; font-weight: 600; letter-spacing: var(--tracking-tight); flex: 0 0 auto; }
-.runtime-row2__ver { font-size: 10.5px; color: var(--color-text-muted); }
+/* 版本号独立成徽标：不参与 flex 收缩，永远完整显示（不再 llama-se...）。 */
+.runtime-row2__ver {
+  flex: 0 0 auto;
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: var(--radius-xs, 4px);
+  background: var(--color-surface-2);
+  border: 1px solid var(--color-border-subtle);
+  color: var(--color-text-secondary, var(--color-text-muted));
+  white-space: nowrap;
+}
+.runtime-row2__ver.is-unknown { color: var(--color-warning); border-color: var(--color-warning); }
 .runtime-row2__meta { display: flex; align-items: center; gap: 10px; min-width: 0; font-size: 10px; color: var(--color-text-muted); }
 .runtime-row2__meta > span { min-width: 0; }
+.runtime-row2__path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .runtime-row2__actions { flex: 0 0 auto; display: flex; align-items: center; gap: 8px; }
-.runtime-row2 .runtime-card__more-body { margin-top: 6px; }
 
 /* 架构支持：行式紧凑列表，不再用卡片网格。 */
 .runtime-arch__count { font-size: 10.5px; color: var(--color-text-muted); }
@@ -4941,6 +5132,7 @@ input[type='range'] {
   white-space: nowrap;
   opacity: 0.75;
 }
+.chat-perf__accel.is-cpu { color: var(--color-warning); opacity: 1; }
 
 .chat-perf__spacer { flex: 1; }
 
@@ -6777,4 +6969,22 @@ input[type='range'] {
 .mem-panel__time { color: var(--color-text-muted); font-size: 9px; white-space: nowrap; }
 @media (max-width: 860px) {
   .mem-panel__add { grid-template-columns: minmax(0, 1fr); }
+}
+
+/* 首 token 前的等待阶段：后端 Waiting 事件给出的「模型加载中 / 已就绪生成中」文案。
+   与耗时并列展示，比只有秒数更能解释为什么还没出字。 */
+.stream-waiting__elapsed {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--text-xs);
+  color: var(--color-text-muted);
+  white-space: nowrap;
+}
+.stream-waiting__stage {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--color-accent-soft);
+  color: var(--color-accent-strong);
+  font-size: var(--text-xs);
 }

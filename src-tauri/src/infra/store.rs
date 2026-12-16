@@ -368,6 +368,56 @@ pub fn list_messages_tail(
     Ok(out)
 }
 
+/// 读取会话的**最早 N 条**消息（按创建时间升序返回）。
+///
+/// 与 `list_messages_tail` 对称：滑窗每轮丢掉最旧的一条，整段 prompt 前缀就
+/// 逐条左移，引擎的 KV 缓存（llama.cpp `--cache-reuse` / MLX prompt cache）
+/// 几乎每轮都 miss → 全量重算 prefill → 首字延迟居高不下。
+/// 把最早的若干条单独取出来固定在 prompt 开头，连续多轮的公共前缀就能完全
+/// 命中缓存，只需为新增尾部做增量 prefill。
+pub fn list_messages_head(
+    conn: &Connection,
+    session_id: &str,
+    limit: usize,
+) -> AppResult<Vec<MessageRecord>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT id, session_id, role, content, token_count, created_at, tool_calls_json, thinking, images_json, attachment_ids_json, model, elapsed_ms
+         FROM (
+           SELECT rowid AS _rid, id, session_id, role, content, token_count, created_at,
+                  tool_calls_json, thinking, images_json, attachment_ids_json, model, elapsed_ms
+           FROM messages
+           WHERE session_id = ?1
+           ORDER BY created_at ASC, rowid ASC
+           LIMIT ?2
+         )
+         ORDER BY created_at ASC, _rid ASC",
+    )?;
+    let rows = stmt.query_map(params![session_id, limit as i64], |row| {
+        Ok(MessageRecord {
+            id: row.get(0)?,
+            session_id: row.get(1)?,
+            role: row.get(2)?,
+            content: row.get(3)?,
+            token_count: row.get(4)?,
+            created_at: row.get(5)?,
+            tool_calls_json: row.get(6)?,
+            thinking: row.get(7)?,
+            images_json: row.get(8)?,
+            attachment_ids_json: row.get(9)?,
+            model: row.get(10)?,
+            elapsed_ms: row.get(11)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
 pub fn insert_message(conn: &Connection, msg: &MessageRecord) -> AppResult<()> {
     conn.execute(
         "INSERT INTO messages(id, session_id, role, content, token_count, created_at, tool_calls_json, thinking, images_json, attachment_ids_json, model, elapsed_ms)

@@ -32,11 +32,20 @@ export class CommitBuffer<T> {
     this.merge = options.merge ?? ((_current, next) => next)
   }
 
-  /** 合并一个新增量，并安排一次合并提交。 */
-  commit(value: T): void {
+  /**
+   * 合并一个新增量，并安排一次合并提交。
+   *
+   * `immediate` 为 true 时立刻提交，不等合并窗口：用于「第一个增量」——
+   * 首字是用户最敏感的一帧，让它再等一个合并窗口（默认 32ms）纯属浪费。
+   */
+  commit(value: T, options?: { immediate?: boolean }): void {
     this.pending = this.pending
       ? { value: this.merge(this.pending.value, value) }
       : { value }
+    if (options?.immediate) {
+      this.flush()
+      return
+    }
     if (this.timer !== null) return
     this.timer = setTimeout(() => {
       this.timer = null

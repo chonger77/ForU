@@ -1,6 +1,6 @@
 //! 本地模型扫描：GGUF 单文件与 MLX 目录，识别量化与参数量（M2.1）。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
@@ -27,36 +27,131 @@ fn is_aux_weight_name(name: &str) -> bool {
     crate::engine::compat::is_special_weight(name)
 }
 
-/// 目录里「一个主 GGUF + 至少一个投影 GGUF」时，作为一个模型包展示。
+/// 识别 `-00001-of-00002.gguf` 形式的 GGUF 分片文件。
+/// 返回（去掉分片后缀的规范名、当前分片序号、分片总数）。
+///
+/// llama.cpp 按这套命名自动发现同目录的其余分片，因此一个完整分片集只能
+/// 注册成一个模型：否则解析页、下载后模型库都会出现一排看似重复的权重。
+pub fn gguf_split_info(name: &str) -> Option<(String, usize, usize)> {
+    if !name.to_ascii_lowercase().ends_with(".gguf") {
+        return None;
+    }
+    let lower = name[..name.len() - ".gguf".len()].to_ascii_lowercase();
+    // 从末尾解析 `-00001-of-00002`：先拆总数，再拆序号，避免把 "of-00002"
+    // 里的连字符误当成序号前导符。
+    let (prefix, total_text) = lower.rsplit_once("-of-")?;
+    let (stem, index_text) = prefix.rsplit_once('-')?;
+    if index_text.is_empty()
+        || index_text.len() > 5
+        || total_text.is_empty()
+        || total_text.len() > 5
+        || !index_text.bytes().all(|b| b.is_ascii_digit())
+        || !total_text.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let index: usize = index_text.parse().ok()?;
+    let total: usize = total_text.parse().ok()?;
+    if index == 0 || total < 2 || index > total {
+        return None;
+    }
+    // 用原文件名截取规范名，保留大小写（UI 直接展示）。
+    Some((name[..stem.len()].to_string(), index, total))
+}
+
+struct GgufSplitGroup<'a> {
+    stem: String,
+    /// 按分片序号排序；首片路径用于 llama.cpp 的 --model 参数。
+    members: Vec<&'a LocalEntry>,
+}
+
+/// 把同一目录里集齐的 GGUF 分片归为一组。
+/// 缺片或序号不连续时保持原样（逐文件展示），避免把不完整权重当成可运行模型。
+fn gguf_split_groups(entries: &[LocalEntry]) -> Vec<GgufSplitGroup<'_>> {
+    let mut acc: Vec<(String, usize, Vec<(usize, &LocalEntry)>)> = Vec::new();
+    for entry in entries.iter().filter(|entry| {
+        entry.is_file
+            && entry.name.to_ascii_lowercase().ends_with(".gguf")
+            && !is_mmproj_name(&entry.name)
+            && !is_aux_weight_name(&entry.name)
+    }) {
+        let Some((stem, index, total)) = gguf_split_info(&entry.name) else {
+            continue;
+        };
+        if let Some(found) = acc.iter_mut().find(|(name, count, _)| *name == stem && *count == total) {
+            found.2.push((index, entry));
+        } else {
+            acc.push((stem, total, vec![(index, entry)]));
+        }
+    }
+    acc.into_iter()
+        .filter_map(|(stem, total, mut members)| {
+            members.sort_by_key(|(index, _)| *index);
+            let complete = members.len() == total
+                && members.iter().enumerate().all(|(slot, (index, _))| *index == slot + 1);
+            if !complete {
+                return None;
+            }
+            Some(GgufSplitGroup {
+                stem,
+                members: members.into_iter().map(|(_, entry)| entry).collect(),
+            })
+        })
+        .collect()
+}
+
+/// 目录里「一个主 GGUF（可能是完整分片集）+ 投影 GGUF」时，作为一个模型包展示。
+/// 单独的完整分片集也算包：删除时要把所有分片一起回收。
 /// 主模型的路径仍然是文件（不是目录），保证 llama.cpp 直接拿到 `--model`；
 /// 投影文件由 manager::find_mmproj 在同一目录自动发现并追加 `--mmproj`。
 struct GgufBundle<'a> {
     main: &'a LocalEntry,
+    /// 主权重的全部文件：单文件只有一项，分片集则包含所有分片。
+    members: Vec<&'a LocalEntry>,
+    /// 展示名：分片集用去掉后缀的规范名，单文件保留原文件名。
+    display_name: String,
     projectors: Vec<&'a LocalEntry>,
 }
 
 fn gguf_bundle_entries(entries: &[LocalEntry]) -> Option<GgufBundle<'_>> {
-    let mains: Vec<&LocalEntry> = entries
+    let split_groups = gguf_split_groups(entries);
+    let grouped_paths: HashSet<&Path> = split_groups
+        .iter()
+        .flat_map(|group| group.members.iter().map(|member| member.path.as_path()))
+        .collect();
+    let singles: Vec<&LocalEntry> = entries
         .iter()
         .filter(|entry| {
             entry.is_file
                 && entry.name.to_ascii_lowercase().ends_with(".gguf")
                 && !is_mmproj_name(&entry.name)
                 && !is_aux_weight_name(&entry.name)
+                && !grouped_paths.contains(entry.path.as_path())
         })
         .collect();
     // 多 quant 共存时不能擅自挑一个当主模型，否则另一个权重会被隐藏。
-    if mains.len() != 1 {
+    // 一个完整分片集视为一个主模型。
+    if split_groups.len() + singles.len() != 1 {
         return None;
     }
+    let (main, members, display_name) = if let Some(group) = split_groups.first() {
+        (
+            group.members[0],
+            group.members.clone(),
+            format!("{}.gguf", group.stem),
+        )
+    } else {
+        (singles[0], vec![singles[0]], singles[0].name.clone())
+    };
     let projectors: Vec<&LocalEntry> = entries
         .iter()
         .filter(|entry| entry.is_file && is_mmproj_name(&entry.name))
         .collect();
-    if projectors.is_empty() {
+    // 单个完整文件、无投影时不需要走「模型包」路径；分片集无论有没有投影都要成包。
+    if projectors.is_empty() && split_groups.is_empty() {
         return None;
     }
-    Some(GgufBundle { main: mains[0], projectors })
+    Some(GgufBundle { main, members, display_name, projectors })
 }
 
 /// 判断目录是否为「主 GGUF + mmproj」模型包；删除模型时可据此整包清理。
@@ -64,24 +159,55 @@ pub fn is_gguf_bundle_dir(dir: &Path) -> bool {
     dir.is_dir() && gguf_bundle_entries(&read_entries(dir)).is_some()
 }
 
-/// 目录里的主 GGUF（排除视觉投影与 MTP / LoRA 等附属权重）。
+/// 下载完成后的一个可注册模型：路径指向首片（llama.cpp 据此发现其余分片），
+/// 体积与展示名按整组计算。
+pub struct GgufMainEntry {
+    pub path: PathBuf,
+    pub name: String,
+    pub size: u64,
+}
+
+/// 目录里的主 GGUF 变体（排除视觉投影与 MTP / LoRA 等附属权重）。
 ///
 /// 下载器把「主模型 + 视觉投影 / MTP」放进同一个目录后，用它决定注册哪些模型：
-/// 附属权重留在目录里，但绝不能被注册成可加载的模型。
-pub fn gguf_main_paths(dir: &Path) -> Vec<PathBuf> {
+/// 一个完整分片集只注册一条记录，附属权重留在目录里但不会被当成独立模型。
+pub fn gguf_main_entries(dir: &Path) -> Vec<GgufMainEntry> {
     if !dir.is_dir() {
         return Vec::new();
     }
-    read_entries(dir)
+    let entries = read_entries(dir);
+    let split_groups = gguf_split_groups(&entries);
+    let grouped_paths: HashSet<&Path> = split_groups
+        .iter()
+        .flat_map(|group| group.members.iter().map(|member| member.path.as_path()))
+        .collect();
+    let mut out: Vec<GgufMainEntry> = split_groups
         .into_iter()
-        .filter(|entry| {
-            entry.is_file
-                && entry.name.to_ascii_lowercase().ends_with(".gguf")
-                && !is_mmproj_name(&entry.name)
-                && !is_aux_weight_name(&entry.name)
+        .map(|group| GgufMainEntry {
+            path: group.members[0].path.clone(),
+            name: format!("{}.gguf", group.stem),
+            size: group.members.iter().map(|member| member.size).sum(),
         })
-        .map(|entry| entry.path)
-        .collect()
+        .collect();
+    for entry in entries.iter().filter(|entry| {
+        entry.is_file
+            && entry.name.to_ascii_lowercase().ends_with(".gguf")
+            && !is_mmproj_name(&entry.name)
+            && !is_aux_weight_name(&entry.name)
+            && !grouped_paths.contains(entry.path.as_path())
+    }) {
+        out.push(GgufMainEntry {
+            path: entry.path.clone(),
+            name: entry.name.clone(),
+            size: entry.size,
+        });
+    }
+    out
+}
+
+/// 目录里的主 GGUF 路径（每个分片集只取首片）。
+pub fn gguf_main_paths(dir: &Path) -> Vec<PathBuf> {
+    gguf_main_entries(dir).into_iter().map(|entry| entry.path).collect()
 }
 
 /// 返回 GGUF 模型包中应随主模型一起删除的文件：主权重 + 同目录的投影权重。
@@ -92,7 +218,7 @@ pub fn gguf_bundle_member_paths(dir: &Path) -> Vec<PathBuf> {
     }
     gguf_bundle_entries(&read_entries(dir))
         .map(|bundle| {
-            let mut paths = vec![bundle.main.path.clone()];
+            let mut paths: Vec<PathBuf> = bundle.members.into_iter().map(|entry| entry.path.clone()).collect();
             paths.extend(bundle.projectors.into_iter().map(|entry| entry.path.clone()));
             paths
         })
@@ -411,16 +537,17 @@ fn walk(root: &Path, dir: &Path, depth: usize, out: &mut Vec<ScannedModel>) -> A
     // GGUF 模型包：主权重 + 视觉投影只展示为一张卡片，路径指向主权重，
     // 投影留在同目录供 llama.cpp 自动追加 --mmproj。
     if let Some(bundle) = gguf_bundle_entries(&entries) {
-        let size: u64 = std::iter::once(bundle.main.size)
-            .chain(bundle.projectors.iter().map(|entry| entry.size))
+        let size: u64 = bundle.members.iter()
+            .chain(bundle.projectors.iter())
+            .map(|entry| entry.size)
             .sum();
         out.push(ScannedModel {
-            id: format!("local:{}", bundle.main.name),
-            name: bundle.main.name.clone(),
+            id: format!("local:{}", bundle.display_name),
+            name: bundle.display_name.clone(),
             path: bundle.main.path.to_string_lossy().to_string(),
             format: "gguf".to_string(),
-            quant: infer_quant(&bundle.main.name),
-            params_b: infer_params(&bundle.main.name),
+            quant: infer_quant(&bundle.display_name),
+            params_b: infer_params(&bundle.display_name),
             size_bytes: size as i64,
         });
         return Ok(());
@@ -441,8 +568,29 @@ fn walk(root: &Path, dir: &Path, depth: usize, out: &mut Vec<ScannedModel>) -> A
         return Ok(());
     }
 
-    for entry in entries {
-        if entry.name.starts_with('.') {
+    // 完整分片集：先按组注册一条模型，后面逐文件遍历时跳过这些分片。
+    // 路径指向首片，llama.cpp 会按 `-0000N-of-` 命名自动加载同目录其余分片。
+    let split_groups = gguf_split_groups(&entries);
+    let grouped_paths: HashSet<&Path> = split_groups
+        .iter()
+        .flat_map(|group| group.members.iter().map(|member| member.path.as_path()))
+        .collect();
+    for group in &split_groups {
+        let main = group.members[0];
+        let display_name = format!("{}.gguf", group.stem);
+        out.push(ScannedModel {
+            id: format!("local:{}", relative_id(root, &main.path)),
+            quant: infer_quant(&display_name),
+            params_b: infer_params(&display_name),
+            name: display_name,
+            path: main.path.to_string_lossy().to_string(),
+            format: "gguf".to_string(),
+            size_bytes: group.members.iter().map(|member| member.size).sum::<u64>() as i64,
+        });
+    }
+
+    for entry in &entries {
+        if entry.name.starts_with('.') || grouped_paths.contains(entry.path.as_path()) {
             continue;
         }
         if entry.is_dir {
@@ -464,7 +612,7 @@ fn walk(root: &Path, dir: &Path, depth: usize, out: &mut Vec<ScannedModel>) -> A
                 id: format!("local:{}", relative_id(root, &entry.path)),
                 quant: infer_quant(&entry.name),
                 params_b: infer_params(&entry.name),
-                name: entry.name,
+                name: entry.name.clone(),
                 path: entry.path.to_string_lossy().to_string(),
                 format: "gguf".to_string(),
                 size_bytes: entry.size as i64,
@@ -784,10 +932,36 @@ pub fn sync_from_scanned(conn: &Connection, scanned: &[ScannedModel]) -> AppResu
     // 历史版本的 ID 规则与现在不同（曾用模型目录相对路径，现在统一用主文件名），
     // 同一物理文件因此可能留下两条记录。以本次扫描为准：记录每个扫描结果对应的
     // 规范路径，清理阶段据此删除指向同一文件的旧 ID。
-    let scanned_id_by_path: HashMap<String, &str> = scanned
+    let mut scanned_id_by_path: HashMap<String, &str> = scanned
         .iter()
         .map(|item| (path_identity(&item.path), item.id.as_str()))
         .collect();
+    // 分片组只保留首片路径，但旧版本把每个分片都注册成了独立模型，
+    // 且它们的文件都还在。把同组其它分片也映射到保留记录，才能清掉历史重复卡片。
+    for item in scanned.iter().filter(|item| item.format == "gguf") {
+        let path = Path::new(&item.path);
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let Some((stem, _, total)) = gguf_split_info(name) else {
+            continue;
+        };
+        let Some(dir) = path.parent() else {
+            continue;
+        };
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let file_name = entry.file_name().to_string_lossy().into_owned();
+            if let Some((candidate_stem, index, candidate_total)) = gguf_split_info(&file_name) {
+                if candidate_stem == stem && candidate_total == total && index > 0 {
+                    let identity = path_identity(&entry.path().to_string_lossy());
+                    scanned_id_by_path.entry(identity).or_insert(item.id.as_str());
+                }
+            }
+        }
+    }
     // 迁移把模型文件移进子目录后，旧记录的路径失效。按文件名建立唯一映射，
     // 若迁移后的文件只有一个同名结果，就把「使用中」改指到新记录，
     // 避免重启后模型已迁移成功、界面却显示为未选择模型。
@@ -936,6 +1110,103 @@ pub fn register_single_file(conn: &Connection, path: &Path, sha256: Option<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gguf_split_info_recognizes_only_complete_split_tokens() {
+        assert_eq!(
+            gguf_split_info("model-IQ2_XXS-00001-of-00002.gguf"),
+            Some(("model-IQ2_XXS".into(), 1, 2))
+        );
+        assert_eq!(gguf_split_info("model-Q4_K_M.gguf"), None);
+        assert_eq!(gguf_split_info("model-00003-of-00002.gguf"), None);
+        assert_eq!(gguf_split_info("model-00001-of-00002.safetensors"), None);
+    }
+
+    #[test]
+    fn split_gguf_shards_scan_as_one_model() {
+        let root = std::env::temp_dir().join(format!("foru-gguf-split-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let first = root.join("model-IQ2_XXS-00001-of-00002.gguf");
+        let second = root.join("model-IQ2_XXS-00002-of-00002.gguf");
+        std::fs::write(&first, vec![0u8; 31]).unwrap();
+        std::fs::write(&second, vec![0u8; 11]).unwrap();
+
+        let models = scan_models(&root).unwrap();
+        assert_eq!(models.len(), 1, "一组完整分片只能展示为一张模型卡片");
+        assert_eq!(models[0].name, "model-IQ2_XXS.gguf");
+        assert_eq!(models[0].path, first.to_string_lossy(), "路径指向首片供 llama.cpp 自动发现");
+        assert_eq!(models[0].size_bytes, 42, "体积必须是所有分片之和");
+        assert!(is_gguf_bundle_dir(&root));
+        assert_eq!(gguf_bundle_member_paths(&root).len(), 2);
+        assert_eq!(gguf_main_paths(&root), vec![first]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn split_gguf_with_projector_still_registers_one_model() {
+        let root = std::env::temp_dir().join(format!("foru-gguf-split-proj-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("model-IQ2_XXS-00001-of-00002.gguf"), vec![0u8; 31]).unwrap();
+        std::fs::write(root.join("model-IQ2_XXS-00002-of-00002.gguf"), vec![0u8; 11]).unwrap();
+        std::fs::write(root.join("mmproj-model-f16.gguf"), vec![0u8; 7]).unwrap();
+
+        let models = scan_models(&root).unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].size_bytes, 49);
+        assert_eq!(gguf_bundle_member_paths(&root).len(), 3);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn sync_removes_legacy_split_shard_records() {
+        use crate::infra::migrations;
+        use rusqlite::Connection;
+
+        let root = std::env::temp_dir().join(format!("foru-gguf-split-sync-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let shard1 = "model-IQ2_XXS-00001-of-00002.gguf";
+        let shard2 = "model-IQ2_XXS-00002-of-00002.gguf";
+        std::fs::write(root.join(shard1), vec![0u8; 31]).unwrap();
+        std::fs::write(root.join(shard2), vec![0u8; 11]).unwrap();
+
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrations::run(&mut conn).unwrap();
+        for name in [shard1, shard2] {
+            store::upsert_model(&conn, &ModelRecord {
+                id: format!("local:{name}"),
+                source: "local".into(),
+                path: Some(root.join(name).to_string_lossy().to_string()),
+                quant: Some("IQ2_XXS".into()),
+                params_b: None,
+                format: "gguf".into(),
+                size_bytes: Some(31),
+                sha256: None,
+                added_at: now_ms(),
+                name: name.to_string(),
+                has_projector: false,
+                repo: None,
+                origin_url: None,
+            }).unwrap();
+        }
+
+        let scanned = scan_models(&root).unwrap();
+        let models = sync_from_scanned(&conn, &scanned).unwrap();
+        assert_eq!(models.len(), 1, "历史遗留的两张分片卡片应合并成一条");
+        assert_eq!(models[0].size_bytes, Some(42));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn incomplete_split_shards_are_not_merged() {
+        let root = std::env::temp_dir().join(format!("foru-gguf-partial-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("model-00001-of-00003.gguf"), vec![0u8; 3]).unwrap();
+
+        let models = scan_models(&root).unwrap();
+        assert_eq!(models.len(), 1);
+        assert!(!is_gguf_bundle_dir(&root), "缺片目录不应被当成完整模型包");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn hf_repo_from_cache_dir_splits_only_the_repo_separator() {

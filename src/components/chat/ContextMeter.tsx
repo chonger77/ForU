@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import { estimatePromptBreakdown } from '../../lib/contextEstimate'
 import { useChatStore } from '../../stores/chat'
 import { useModelsStore } from '../../stores/models'
@@ -57,16 +57,31 @@ export function ContextMeter() {
   const systemPrompt = behaviorMode === 'custom'
     ? (sessionConfig?.useGlobal === false ? sessionConfig.systemPrompt : settings.systemPrompt)
     : ''
-  const breakdown = estimatePromptBreakdown({
-    messages,
-    draft,
-    attachments,
-    stagedAttachmentIds: stagedIds,
-    pendingImages,
-    systemPrompt,
-    summaryText: summary?.summary ?? '',
-    contextMessages: settings.contextMessages,
-  })
+  // 预估只在相关输入变化时重算：面板开合、悬停等无关 re-render 不该再扫一遍
+  // 最近 N 条消息全文（流式期间正文还在增长，扫的成本也跟着涨）。
+  const breakdown = useMemo(
+    () =>
+      estimatePromptBreakdown({
+        messages,
+        draft,
+        attachments,
+        stagedAttachmentIds: stagedIds,
+        pendingImages,
+        systemPrompt,
+        summaryText: summary?.summary ?? '',
+        contextMessages: settings.contextMessages,
+      }),
+    [
+      messages,
+      draft,
+      attachments,
+      stagedIds,
+      pendingImages,
+      systemPrompt,
+      summary?.summary,
+      settings.contextMessages,
+    ],
+  )
   // Agent 模式的固定注入开销：发送前预估看不到它们，不补上就会严重低估——
   // 工具定义（20+ 个工具的 schema）+ 计划/规则/记忆块 + 工作区文件清单
   // （按文件数近似，每个文件贡献路径与大小约 12 tokens）。
@@ -76,9 +91,11 @@ export function ContextMeter() {
   const agentOverhead = agentActive
     ? 1800 + 600 + Math.min(2000, (workspaceSummary?.fileCount ?? 0) * 12)
     : 0
-  breakdown.system += agentOverhead
-  breakdown.total += agentOverhead
-  const tokens = exact ? (promptTokens ?? 0) : breakdown.total
+  // 不直接改 breakdown（它是 useMemo 的返回值）：改出来的新对象与依赖脱钩，
+  // 也会让 hooks 规则判定为「修改传给 hook 的值」。
+  const systemTokens = breakdown.system + agentOverhead
+  const totalTokens = breakdown.total + agentOverhead
+  const tokens = exact ? (promptTokens ?? 0) : totalTokens
   if (tokens <= 0 && !summary) return null
 
   const ratio = tokens / ctx
@@ -108,7 +125,7 @@ export function ContextMeter() {
         }))
     : [
         { key: 'recent', label: '近期消息', value: breakdown.recent + breakdown.historyImages },
-        { key: 'summary', label: '历史摘要', value: breakdown.system },
+        { key: 'summary', label: '历史摘要', value: systemTokens },
         { key: 'draft', label: '草稿与图片', value: breakdown.draft + breakdown.pendingImages },
         { key: 'files', label: '资料片段', value: breakdown.attachments },
       ].filter((part) => part.value > 0)

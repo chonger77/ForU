@@ -162,6 +162,18 @@ export async function compactImageMap(
   return Object.fromEntries(entries)
 }
 
+/** GGUF 分片后缀是物理存储细节，任何面向人的名称里都不该出现。 */
+function stripShardSuffix(value: string): string {
+  return value.replace(/-\d{1,5}-of-\d{1,5}$/i, '')
+}
+
+/**
+ * 去掉路径/来源前缀，得到适合窄栏展示的模型名。
+ *
+ * 分片后缀（`-00001-of-00002`）在所有展示位置都要剥掉：聊天消息头部、
+ * 顶栏、加载进度条都直接调用本函数，只靠模型卡片用的 baseModelName
+ * 兜不住这些入口。
+ */
 export function shortModelName(name: string | null | undefined): string {
   if (!name) return '未选择模型'
   const cleaned = name
@@ -176,10 +188,20 @@ export function shortModelName(name: string | null | undefined): string {
   const slash = cleaned.lastIndexOf('/')
   if (slash > 0) {
     const dir = cleaned.slice(0, slash)
-    const file = cleaned.slice(slash + 1)
+    const file = stripShardSuffix(cleaned.slice(slash + 1))
     if (dir === file) return file
   }
-  return cleaned
+  return stripShardSuffix(cleaned)
+}
+
+/**
+ * 聊天消息等场景的最终展示名：在 shortModelName 基础上，再把文件名末尾的
+ * 量化标记也去掉（量化有独立徽标/性能栏，重复一遍只会挤占横向空间）。
+ */
+export function displayModelName(name: string | null | undefined): string {
+  const short = shortModelName(name)
+  const quant = quantLabel(short)
+  return quant ? baseModelName(short, quant) : short
 }
 
 /**
@@ -190,7 +212,9 @@ export function shortModelName(name: string | null | undefined): string {
  * 只有后缀与 quant 完全一致才剥离，避免误伤 `Qwen2.5-7B` 这类正常名字。
  */
 export function baseModelName(name: string, quant?: string | null): string {
-  const clean = shortModelName(name)
+  // GGUF 分片后缀（-00001-of-00002）是物理存储细节，量化也已由独立徽标展示，
+  // 两者都不该挤占标题：`Xxx-35B-IQ2_XXS-00001-of-00002.gguf` → `Xxx-35B`。
+  const clean = shortModelName(name).replace(/-\d{1,5}-of-\d{1,5}$/i, '')
   const token = quant?.trim()
   if (!token) return clean
   const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')

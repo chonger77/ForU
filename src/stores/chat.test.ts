@@ -35,8 +35,17 @@ vi.mock('../lib/ipc', () => ({
   ipc: {
     chatCancel: vi.fn(async () => undefined),
     chatSetDraft: vi.fn(async () => undefined),
+    chatGetDraft: vi.fn(async () => null),
+    chatSummaryGet: vi.fn(async () => null),
     sessionRename: vi.fn(async () => undefined),
     sessionDelete: vi.fn(async () => undefined),
+    sessionCreate: vi.fn(async () => ({
+      id: 'new-session-auto', title: '新对话', createdAt: 1, updatedAt: 1,
+      modelId: null,
+    })),
+    setOpenSession: vi.fn(async () => undefined),
+    sessionConfig: vi.fn(async () => null),
+    deleteSessions: vi.fn(async () => 1),
     sessions: vi.fn(async () => []),
     attachments: vi.fn(async () => []),
     sessionDetail: vi.fn(async () => null),
@@ -54,7 +63,7 @@ vi.mock('./settings', () => ({
   useSettingsStore: { getState: () => settingsState },
 }))
 
-const { useChatStore, extractWorkspaceRefs } = await import('./chat')
+const { useChatStore, extractWorkspaceRefs, createLeakScanner, splitOrphanThink } = await import('./chat')
 
 const SESSION_ID = 'sess-batch-1'
 
@@ -144,6 +153,97 @@ describe('chat store 流式批处理', () => {
     expect(updates).toBeLessThanOrEqual(10)
     // 首 token 延迟仍在第一个 token 到达时就写入
     expect(useChatStore.getState().ttftMs).not.toBeNull()
+  })
+
+  it('done 之后业务 id 换成后端主键，但渲染键保持不变', async () => {
+    // 业务 id 必须换成后端落库主键（后续编辑/删除/重发都靠它），
+    // 但渲染键（React key）必须保持不变——否则整颗气泡会在生成结束的
+    // 瞬间被卸载重建：Markdown 子树、工具卡片、思考块全部重来一遍。
+    chatStreamMock.mockImplementation(
+      async (
+        _sessionId: string,
+        _content: string,
+        _images: string[],
+        _ids: string[],
+        onEvent: (event: ChatEvent) => void,
+        turnId: string,
+      ) => {
+        onEvent({ event: 'delta', data: { meta: { turnId }, text: '回答' } } as ChatEvent)
+        onEvent({
+          event: 'done',
+          data: {
+            meta: { turnId },
+            message: {
+              // 真实后端给的是新生成的 uuid，与本地占位 id 不同。
+              id: 'backend-uuid-1',
+              sessionId: SESSION_ID,
+              role: 'assistant',
+              content: '回答',
+              tokenCount: 1,
+              createdAt: 1,
+              toolCallsJson: null,
+              thinking: null,
+            },
+            promptTokens: 10,
+            completionTokens: 1,
+          },
+        } as ChatEvent)
+      },
+    )
+
+    await useChatStore.getState().send('你好', {} as AppSettings)
+
+    const messages = useChatStore.getState().messages
+    const assistant = messages[messages.length - 1]
+    // 业务 id 已换成后端主键。
+    expect(assistant.id).toBe('backend-uuid-1')
+    // 渲染键仍是本地占位 id（生成前后一致）。
+    expect(assistant.localKey).toBeTruthy()
+    expect(assistant.localKey).not.toBe(assistant.id)
+  })
+
+  it('思考耗时、推理、正文三个字段同批到达时都落到消息对象上', async () => {
+    chatStreamMock.mockImplementation(
+      async (
+        _sessionId: string,
+        _content: string,
+        _images: string[],
+        _ids: string[],
+        onEvent: (event: ChatEvent) => void,
+        turnId: string,
+      ) => {
+        // 先来思考 token，再来正文 token；思考耗时在首个正文 token 时结算。
+        onEvent({ event: 'thinking', data: { meta: { turnId }, text: '推理过程' } } as ChatEvent)
+        onEvent({ event: 'delta', data: { meta: { turnId }, text: '最终答案' } } as ChatEvent)
+        onEvent({
+          event: 'done',
+          data: {
+            meta: { turnId },
+            message: {
+              id: turnId,
+              sessionId: SESSION_ID,
+              role: 'assistant',
+              content: '最终答案',
+              tokenCount: 4,
+              createdAt: 1,
+              toolCallsJson: null,
+              thinking: '推理过程',
+            },
+            promptTokens: 10,
+            completionTokens: 4,
+          },
+        } as ChatEvent)
+      },
+    )
+    await useChatStore.getState().send('思考一下', {
+      ...({} as AppSettings),
+      thinkingEnabled: true,
+    } as AppSettings)
+
+    const assistant = useChatStore.getState().messages.slice(-1)[0]
+    expect(assistant.content).toBe('最终答案')
+    expect(assistant.thinking).toBeTruthy()
+    expect(assistant.thinking).toContain('推理过程')
   })
 
   it('取消时缓冲区里的最后几个 token 同样不丢', async () => {
@@ -459,6 +559,87 @@ describe('chat store 状态机与文件夹标签', () => {
     await useChatStore.getState().send('看图', {} as AppSettings)
     expect(useChatStore.getState().pendingImages).toHaveLength(0)
   })
+
+  it('等待阶段事件写入 waitStage/waitMessage，首个增量到达与终态时清空', async () => {
+    const seenDuringWait: Array<{ stage: string | null; message: string | null }> = []
+    chatStreamMock.mockImplementation(
+      async (
+        _sessionId: string,
+        _content: string,
+        _images: string[],
+        _ids: string[],
+        onEvent: (event: ChatEvent) => void,
+        turnId: string,
+      ) => {
+        onEvent({
+          event: 'waiting',
+          data: { meta: { turnId }, stage: 'loading', message: '正在加载模型权重…' },
+        } as ChatEvent)
+        seenDuringWait.push({
+          stage: useChatStore.getState().waitStage,
+          message: useChatStore.getState().waitMessage,
+        })
+        onEvent({
+          event: 'waiting',
+          data: { meta: { turnId }, stage: 'waiting', message: '模型已就绪，正在生成回复…' },
+        } as ChatEvent)
+        seenDuringWait.push({
+          stage: useChatStore.getState().waitStage,
+          message: useChatStore.getState().waitMessage,
+        })
+        onEvent({ event: 'delta', data: { meta: { turnId }, text: '你好' } } as ChatEvent)
+        // 首个增量到达即清空等待阶段，占位气泡切到正文分支。
+        seenDuringWait.push({
+          stage: useChatStore.getState().waitStage,
+          message: useChatStore.getState().waitMessage,
+        })
+        onEvent({
+          event: 'done',
+          data: {
+            meta: { turnId },
+            message: {
+              id: turnId, sessionId: SESSION_ID, role: 'assistant', content: '你好',
+              tokenCount: 1, createdAt: 1, toolCallsJson: null, thinking: null,
+            },
+            promptTokens: 1, completionTokens: 1,
+          },
+        } as ChatEvent)
+      },
+    )
+
+    await useChatStore.getState().send('你好', {} as AppSettings)
+    expect(seenDuringWait[0]).toEqual({ stage: 'loading', message: '正在加载模型权重…' })
+    expect(seenDuringWait[1]).toEqual({ stage: 'waiting', message: '模型已就绪，正在生成回复…' })
+    expect(seenDuringWait[2]).toEqual({ stage: null, message: null })
+    expect(useChatStore.getState().waitStage).toBeNull()
+    expect(useChatStore.getState().waitMessage).toBeNull()
+  })
+
+  it('首 token 前错误终止时等待阶段也要清空，不能残留到下一轮', async () => {
+    chatStreamMock.mockImplementation(
+      async (
+        _sessionId: string,
+        _content: string,
+        _images: string[],
+        _ids: string[],
+        onEvent: (event: ChatEvent) => void,
+        turnId: string,
+      ) => {
+        onEvent({
+          event: 'waiting',
+          data: { meta: { turnId }, stage: 'loading', message: '模型加载中…' },
+        } as ChatEvent)
+        onEvent({
+          event: 'error',
+          data: { meta: { turnId }, message: '模型加载失败', partial: '' },
+        } as ChatEvent)
+      },
+    )
+    await useChatStore.getState().send('你好', {} as AppSettings)
+    expect(useChatStore.getState().waitStage).toBeNull()
+    expect(useChatStore.getState().waitMessage).toBeNull()
+    expect(useChatStore.getState().error).toBe('模型加载失败')
+  })
 })
 
 describe('工作区 @ 引用提取', () => {
@@ -470,5 +651,172 @@ describe('工作区 @ 引用提取', () => {
   it('重复引用去重且最多 8 个', () => {
     const text = Array.from({ length: 10 }, (_, i) => `@f${i}.ts`).join(' ')
     expect(extractWorkspaceRefs(`${text} @f0.ts`)).toHaveLength(8)
+  })
+})
+
+/**
+ * 增量思考泄漏检测 vs 每 delta 全量扫描：逐步模拟同一串 delta 累积，
+ * 断言两条路径「每次拆出的 thinking」与「最终 produced」完全一致。
+ * 全量路径即优化前的原始行为，作为黄金标准。
+ */
+function leakTrace(chunks: string[], incremental: boolean) {
+  let produced = ''
+  const scanner = incremental ? createLeakScanner() : null
+  const leaks: (string | null)[] = []
+  for (const chunk of chunks) {
+    produced += chunk
+    const leaked = scanner && !scanner.needsFullSplit(produced)
+      ? null
+      : splitOrphanThink(produced)
+    leaks.push(leaked ? leaked.thinking : null)
+    if (leaked) {
+      produced = leaked.content
+      scanner?.reset()
+    }
+  }
+  return { leaks, produced }
+}
+
+function expectLeakEquivalent(chunks: string[]) {
+  expect(leakTrace(chunks, true)).toEqual(leakTrace(chunks, false))
+}
+
+describe('思考标签泄漏增量检测（与全量扫描等价）', () => {
+  it('普通回答无标签：全程不拆分', () => {
+    const chunks = ['你', '好', '，', '这', '是', '一', '段', '很', '长', '的', '正', '文']
+    expectLeakEquivalent(chunks)
+    expect(leakTrace(chunks, true).leaks.every((x) => x === null)).toBe(true)
+  })
+
+  it('闭合标签跨 delta 边界被拆开仍能被识别', () => {
+    // `<think>` 开标签跨两块：含 opener → 恒不拆分；orphan 闭标签跨两块：应拆分。
+    expectLeakEquivalent(['<thi', 'nk>正常正文', '</thi', 'nk>尾部'])
+    expectLeakEquivalent(['推理内容', '</thi', 'nk>', '正文'])
+  })
+
+  it('出现 opener 后即使再有 closer 也不拆分', () => {
+    expectLeakEquivalent(['<think>推理', '</think>', '正文', '</think>再来'])
+  })
+
+  it('全角标签与半角标签等价处理', () => {
+    expectLeakEquivalent(['推理', '＜/think＞', '正文'])
+    expectLeakEquivalent(['推理', '＜/thinking＞', '正文'])
+  })
+
+  it('长文本后段才出现 orphan closer：语义仍一致', () => {
+    const chunks = Array.from({ length: 200 }, (_, i) => `第${i}段正文。`)
+    chunks.push('这段其实是推理', '</think>', '最终答案')
+    expectLeakEquivalent(chunks)
+  })
+
+  it('reset 后重新检测：opener 不会永久抑制后续 orphan', () => {
+    // 模拟 produced 被整体替换（replace/全文兜底）后重建基线。
+    const scanner = createLeakScanner()
+    scanner.needsFullSplit('<think>推理</think>正文')
+    // 新一轮：先 opener 再截断重置，随后出现 orphan 应能触发全量拆分。
+    scanner.reset()
+    let produced = ''
+    let triggered = false
+    for (const chunk of ['新一轮推理', '</think>', '答案']) {
+      produced += chunk
+      if (scanner.needsFullSplit(produced)) triggered = true
+    }
+    expect(triggered).toBe(true)
+  })
+
+  it('伪随机差分：逐字符切分的标签与正文组合全部等价', () => {
+    // 固定种子，保证可复现。覆盖标签片段、全角、中文与 ASCII 交错。
+    let seed = 0x2f6e2b1
+    const rand = () => {
+      seed = (seed * 1103515245 + 12345) & 0x7fffffff
+      return seed / 0x7fffffff
+    }
+    const atoms = [
+      '<think>', '</think>', '<thinking>', '</thinking>',
+      '＜think＞', '＜/think＞', '推', '理', '正', '文', 'a', ' ', '。',
+    ]
+    for (let run = 0; run < 300; run++) {
+      const chunks: string[] = []
+      const count = 3 + Math.floor(rand() * 12)
+      for (let i = 0; i < count; i++) {
+        const atom = atoms[Math.floor(rand() * atoms.length)]
+        // 随机把标签再切成两半，制造跨 delta 边界。
+        if (atom.length > 3 && rand() < 0.4) {
+          const cut = 1 + Math.floor(rand() * (atom.length - 2))
+          chunks.push(atom.slice(0, cut), atom.slice(cut))
+        } else {
+          chunks.push(atom)
+        }
+      }
+      expectLeakEquivalent(chunks)
+    }
+  })
+})
+
+describe('会话全部删除后的发送兜底', () => {
+  beforeEach(() => {
+    chatStreamMock.mockReset()
+    resetStore()
+  })
+
+  it('删光会话后 currentId 仍指向失效 id 时，send 自动新建会话并发到新 id，不再报会话不存在', async () => {
+    const DELETED = 'already-deleted-session'
+    // 复现截图状态：会话列表已空，但 currentId 还指向刚被删除的会话。
+    useChatStore.setState({ currentId: DELETED, sessions: [], messages: [] })
+
+    let sentSessionId = ''
+    chatStreamMock.mockImplementation(
+      async (
+        sessionId: string,
+        _content: string,
+        _images: string[],
+        _ids: string[],
+        onEvent: (event: ChatEvent) => void,
+        turnId: string,
+      ) => {
+        sentSessionId = sessionId
+        onEvent({
+          event: 'done',
+          data: {
+            meta: { turnId },
+            message: {
+              id: turnId, sessionId, role: 'assistant', content: 'ok',
+              tokenCount: 1, createdAt: 1, toolCallsJson: null, thinking: null,
+            },
+            promptTokens: 1, completionTokens: 1,
+          },
+        } as ChatEvent)
+      },
+    )
+
+    await useChatStore.getState().send('你好', {} as AppSettings)
+
+    expect(chatStreamMock).toHaveBeenCalledTimes(1)
+    expect(sentSessionId).toBe('new-session-auto')
+    expect(sentSessionId).not.toBe(DELETED)
+    const ipcModule = await import('../lib/ipc')
+    expect(ipcModule.ipc.sessionCreate).toHaveBeenCalled()
+  })
+
+  it('createSession 不复用已删除的失效 id，而是真正建新会话', async () => {
+    const DELETED = 'already-deleted-session'
+    useChatStore.setState({ currentId: DELETED, sessions: [], messages: [] })
+    const ipcModule = await import('../lib/ipc')
+    vi.mocked(ipcModule.ipc.sessionCreate).mockClear()
+
+    const newId = await useChatStore.getState().createSession()
+
+    expect(newId).toBe('new-session-auto')
+    expect(ipcModule.ipc.sessionCreate).toHaveBeenCalledTimes(1)
+    expect(useChatStore.getState().currentId).toBe('new-session-auto')
+  })
+
+  it('会话仍在列表中且为空时仍复用原会话，不新建', async () => {
+    // 守卫「空会话复用」这个原有正确行为不被修复破坏。
+    const ipcModule = await import('../lib/ipc')
+    vi.mocked(ipcModule.ipc.sessionCreate).mockClear()
+    const reused = await useChatStore.getState().createSession()
+    expect(reused).toBe(SESSION_ID)
+    expect(ipcModule.ipc.sessionCreate).not.toHaveBeenCalled()
   })
 })

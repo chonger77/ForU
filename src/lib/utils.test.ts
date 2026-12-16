@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { baseModelName, basenameOf, canonicalRepoUrl, downloadOriginUrl, formatBytes, formatGb, modelDisplayName, modelOriginUrl, previewText, quantLabel, shortModelName } from './utils'
+import { baseModelName, basenameOf, canonicalRepoUrl, displayModelName, downloadOriginUrl, formatBytes, formatGb, modelDisplayName, modelOriginUrl, previewText, quantLabel, shortModelName } from './utils'
 
 describe('shortModelName', () => {
   it('keeps Ollama namespace:tag fully visible', () => {
@@ -33,6 +33,28 @@ describe('shortModelName', () => {
     expect(shortModelName('')).toBe('未选择模型')
     expect(shortModelName(undefined)).toBe('未选择模型')
   })
+
+  it('removes GGUF shard suffixes everywhere, including chat headers', () => {
+    // 聊天消息头部直接调 shortModelName；只改模型卡片兜不住这些入口。
+    expect(shortModelName('Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf'))
+      .toBe('Qwen4-35B-A3B-UD-IQ2_XXS')
+    expect(shortModelName('local:Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf'))
+      .toBe('Qwen4-35B-A3B-UD-IQ2_XXS')
+    // 非分片的名字（含 ollama tag）不能被误伤。
+    expect(shortModelName('Qwen4-35B-A3B-of-00002')).toBe('Qwen4-35B-A3B-of-00002')
+  })
+})
+
+describe('displayModelName', () => {
+  it('strips shard and quant for dense chat headers', () => {
+    expect(displayModelName('Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf'))
+      .toBe('Qwen4-35B-A3B-UD')
+    expect(displayModelName('Spark-X2.6-4B-Q4_K_M/Spark-X2.6-4B-Q4_K_M-00001-of-00002.gguf'))
+      .toBe('Spark-X2.6-4B')
+    expect(displayModelName('Spark-X2.6-4B-Q4_K_M-00001-of-00002.gguf'))
+      .toBe('Spark-X2.6-4B')
+    expect(displayModelName('qwen2.5:7b-instruct')).toBe('qwen2.5:7b-instruct')
+  })
 })
 
 describe('baseModelName / modelDisplayName', () => {
@@ -42,6 +64,20 @@ describe('baseModelName / modelDisplayName', () => {
     // 量化与名称后缀不一致时保持原样，避免误伤正常名字。
     expect(baseModelName('Qwen2.5-7B-Instruct', 'Q4_K_M')).toBe('Qwen2.5-7B-Instruct')
     expect(baseModelName('Spark-X2.6-4B', null)).toBe('Spark-X2.6-4B')
+  })
+
+  it('strips split suffix and quant so the card title shows only the model body', () => {
+    // 截图场景：本地卡片曾用完整文件名当标题，量化已在徽标展示、分片纯属存储细节。
+    expect(baseModelName('Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf', 'IQ2_XXS'))
+      .toBe('Qwen4-35B-A3B-UD')
+    // 无分片、量化带点分隔时同样只去末尾一致的那段。
+    expect(baseModelName('Spark-X2.6-4B-Q4_K_M-00002-of-00003.gguf', 'Q4_K_M'))
+      .toBe('Spark-X2.6-4B')
+    // 量化与末尾标记不一致时不能误伤分片之外的内容。
+    expect(baseModelName('Model-35B-IQ2_XXS-00001-of-00002.gguf', 'Q4_K_M'))
+      .toBe('Model-35B-IQ2_XXS')
+    expect(baseModelName('Model-35B-IQ2_XXS-00001-of-00002.gguf', null))
+      .toBe('Model-35B-IQ2_XXS')
   })
 
   it('prefers the local file name so same-repo quants stay distinguishable', () => {

@@ -363,9 +363,14 @@ pub async fn service_stop(
     pool: &ServicePool,
     config: &ProviderConfig,
 ) -> AppResult<ProviderServiceStatus> {
+    let mut unload_failures: Vec<String> = Vec::new();
     if config.protocol == "ollama" {
         let base = config.base_url.trim_end_matches('/');
-        let _ = crate::engine::ollama::OllamaAdapter::unload_all(http, base).await;
+        match crate::engine::ollama::OllamaAdapter::unload_all(http, base).await {
+            Ok(report) => unload_failures = report.failures,
+            // 连驻留模型列表都查不到：不能报「已释放」。
+            Err(err) => unload_failures = vec![err.message().to_string()],
+        }
     }
     // 内置服务：终止外部进程（终端启动 / GUI 守护进程）。
     if matches!(config.id.as_str(), "ollama" | "lmstudio") {
@@ -379,5 +384,15 @@ pub async fn service_stop(
         let _ = Command::new("/bin/sh").arg("-c").arg(&config.stop_cmd).env("PATH", super::services::augmented_path()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
     }
     pool.stop(&config.id);
-    Ok(service_status(http, pool, config).await)
+    let mut st = service_status(http, pool, config).await;
+    // 卸载失败必须让用户看见：服务停了，但权重还占着内存。
+    if !unload_failures.is_empty() {
+        st.message = format!(
+            "{}；但 {} 个驻留模型卸载失败：{}（权重可能仍占用内存）",
+            st.message,
+            unload_failures.len(),
+            unload_failures.join("；")
+        );
+    }
+    Ok(st)
 }

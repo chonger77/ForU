@@ -23,9 +23,10 @@ describe('isCustomRuntimeVersion', () => {
     expect(isCustomRuntimeVersion('0.32.2+git')).toBe(true)
   })
 
-  it('leaves PyPI stable versions alone', () => {
+  it('leaves PyPI stable versions and llama.cpp nightlies alone', () => {
     expect(isCustomRuntimeVersion('0.32.2')).toBe(false)
     expect(isCustomRuntimeVersion('v0.9.5')).toBe(false)
+    expect(isCustomRuntimeVersion('b12728 (1.0.0-dev)')).toBe(false)
   })
 })
 
@@ -42,8 +43,17 @@ describe('isRuntimeOutdated', () => {
     expect(isRuntimeOutdated(info('v0.9.5', '0.10.0'))).toBe(true)
   })
 
+  it('compares llama.cpp nightly build numbers, not dotted semver', () => {
+    // 回归：b12728 被误判为「最新」，用户以为已升级，实际还在跑内置旧引擎。
+    expect(isRuntimeOutdated(info('b12728 (1.0.0-dev)', 'b13358'))).toBe(true)
+    expect(isRuntimeOutdated(info('b13358', 'b13358'))).toBe(false)
+    expect(isRuntimeOutdated(info('b12969', 'b12973'))).toBe(true)
+    expect(isRuntimeOutdated(info('b13358', 'v1.1.1'))).toBe(false)
+  })
+
   it('stays quiet when no online version is known or runtime is missing', () => {
     expect(isRuntimeOutdated(info('0.32.2', ''))).toBe(false)
     expect(isRuntimeOutdated({ ...info('0.32.2', '0.33.0'), installed: false })).toBe(false)
+    expect(isRuntimeOutdated(info('版本未知（未能读取二进制版本）', 'b13358'))).toBe(false)
   })
 })

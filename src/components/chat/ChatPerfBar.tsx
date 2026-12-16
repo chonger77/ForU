@@ -64,7 +64,23 @@ export function ChatPerfBar() {
         : null
 
   const accel: string[] = []
-  if (engine.backend?.startsWith('llama')) accel.push('Metal', 'Flash Attn', 'KV q8')
+  let cpuOnly = false
+  if (engine.backend?.startsWith('llama')) {
+    // 加速标签必须反映真实卸载层数：旧版无条件写 Metal，设置里残留
+    // llamaGpuLayers=0 时明明是纯 CPU 推理，用户却被误导去调采样参数。
+    if (engine.gpuLayers === 0) {
+      cpuOnly = true
+      accel.push('纯 CPU（卸载 0 层）')
+    } else {
+      accel.push('Metal', 'Flash Attn', 'KV q8')
+      if (engine.gpuLayers === -2) {
+        // 大模型不再强推 99 层，交给运行时按可用内存自动分层。
+        accel.push('自动分配')
+      } else if (engine.gpuLayers != null && engine.gpuLayers < 99) {
+        accel.push(`GPU ${engine.gpuLayers} 层`)
+      }
+    }
+  }
   if (engine.backend?.startsWith('mlx')) accel.push('Metal · MLX')
   if (engine.turbo) accel.push('极速模式')
   if (engine.draft) accel.push('投机解码')
@@ -126,7 +142,12 @@ export function ChatPerfBar() {
         </>
       ) : null}
       {accel.length > 0 ? (
-        <span className="chat-perf__accel" title={`加速：${accel.join(' · ')}`}>{accel.join(' · ')}</span>
+        <span
+          className={`chat-perf__accel${cpuOnly ? ' is-cpu' : ''}`}
+          title={cpuOnly ? '当前为纯 CPU 推理，速度会明显变慢；请在设置里把 GPU 卸载层数调大' : `加速：${accel.join(' · ')}`}
+        >
+          {accel.join(' · ')}
+        </span>
       ) : null}
       <span className="chat-perf__spacer" />
       <button

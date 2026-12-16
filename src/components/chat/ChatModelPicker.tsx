@@ -148,6 +148,7 @@ export function ChatModelPicker() {
   const startProviderService = useModelsStore((s) => s.providerStart)
   const pullProviderModels = useModelsStore((s) => s.pullProviderModels)
   const syncAllServices = useModelsStore((s) => s.syncAllServices)
+  const syncAndRefreshLocal = useModelsStore((s) => s.syncAndRefreshLocal)
   const stopEngine = useModelsStore((s) => s.stopEngine)
   const stopAll = useModelsStore((s) => s.stopAll)
   const providers = useModelsStore((s) => s.providers)
@@ -231,11 +232,7 @@ export function ChatModelPicker() {
         topK: preset.topK,
       })
     }
-    const targetName = modelDisplayName(loadTarget)
     setLoadTarget(null)
-    // 明确告诉用户「确认 = 正在按新窗口重新加载」：之前 forceReload=false 时
-    // 同模型会被后端短路跳过，窗口改了却不生效，用户完全无从察觉。
-    toast('info', `正在重新加载「${targetName}」（窗口 ${Math.round(ctx / 1024)}K）…`)
     void switchTo(loadTarget, true, ctx)
   }
 
@@ -289,8 +286,13 @@ export function ChatModelPicker() {
   }
 
   useEffect(() => {
-    if (modelOpen) void syncAllServices(true)
-  }, [modelOpen, syncAllServices])
+    if (!modelOpen) return
+    // 打开「选择模型」面板即刷新：syncAllServices 只探测服务状态，本地 GGUF/MLX
+    // 清单不会更新——新落盘/新下载的模型此前只有进模型库页才会被 scan 识别。
+    // 这里补上磁盘扫描 + 本地列表刷新，与服务探测并行，点开即可看到最新模型。
+    void syncAndRefreshLocal()
+    void syncAllServices(true)
+  }, [modelOpen, syncAllServices, syncAndRefreshLocal])
 
   // 离开对话页时收起弹层：展开状态存在全局 ui store，不能留给下一次进入。
   useEffect(() => () => setModelOpen(false), [setModelOpen])

@@ -1,4 +1,4 @@
-import { isValidElement, memo, useEffect, useRef, useState, type ComponentProps } from 'react'
+import { isValidElement, memo, useEffect, useMemo, useRef, useState, type ComponentProps } from 'react'
 import type { ReactNode } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
@@ -8,6 +8,7 @@ import { errorMessage, ipc } from '../../lib/ipc'
 import { useChatStore } from '../../stores/chat'
 import { useUiStore } from '../../stores/ui'
 import { getHighlightRehypePlugins, needsHighlight, prefetchMarkdownHighlight, useHighlightPlugin } from '../../lib/markdownHighlight'
+import { splitMarkdownBlocks } from '../../lib/markdownBlocks'
 import { useGithubAccelStore } from '../../stores/githubAccel'
 
 function languageOf(children: ReactNode): string {
@@ -303,33 +304,71 @@ function MarkdownTable({ children, ...rest }: TableProps) {
 const REMARK_PLUGINS = [remarkGfm]
 const COMPONENTS = { pre: Pre, a: MarkdownLink, table: MarkdownTable }
 
+type RehypePlugins = NonNullable<ComponentProps<typeof ReactMarkdown>['rehypePlugins']>
+/** 「不跑高亮」用的空插件数组：必须是模块级常量，每次 render 新建会废掉 memo。 */
+const NO_REHYPE: RehypePlugins = []
+
+/**
+ * 单个顶层 Markdown 块。
+ *
+ * memo 之后，已经写完的块内容不再变化 → 永远不会重新解析。这是把流式期间的
+ * Markdown 开销从「整篇 × 每次提交」压到「当前块 × 每次提交」的关键。
+ */
+const MarkdownBlock = memo(function MarkdownBlock({
+  text,
+  deferHighlight,
+}: {
+  text: string
+  /** 正在流式增长的那一块：推迟到写完再上高亮。 */
+  deferHighlight: boolean
+}) {
+  const wantsHighlight = needsHighlight(text)
+  const plugin = useHighlightPlugin(wantsHighlight && !deferHighlight)
+  // 正在增长的块每 token 都要重解析一次；带上 highlight.js（37 种语言）会把
+  // 每帧成本抬高一个量级，所以流式期间这一块先不跑高亮。
+  const rehypePlugins = !deferHighlight && plugin ? getHighlightRehypePlugins() : NO_REHYPE
+  return (
+    <ReactMarkdown
+      remarkPlugins={REMARK_PLUGINS}
+      rehypePlugins={rehypePlugins}
+      components={COMPONENTS}
+    >
+      {text}
+    </ReactMarkdown>
+  )
+})
+
 /**
  * Markdown 渲染。
- * 用 React.memo 包住：内容不变就不必重新解析整篇 Markdown 与重新高亮代码。
  *
- * streaming=true 时跳过代码语法高亮：流式期间每个 token 都重渲染整篇，
- * 若同时跑 highlight.js 的 37 种语言会明显掉帧。正文仍在实时格式化
- * （标题/加粗/列表/代码块框即时可见），生成结束自动补上高亮。
+ * 正文按顶层块切开（见 lib/markdownBlocks）：react-markdown v10 没有内部记忆化，
+ * 每次 render 都会把整篇重新 parse 并重建 React 树。流式期间若整篇重解析，
+ * 一篇 L 字的回答会被反复解析 O(L) 次（整体 O(L²)），是掉帧主因。
+ * 按块渲染后，已完成的块永不重解析，只有正在增长的那一块随 token 重解析。
+ *
+ * 高亮策略：块写完即可上高亮（不再等整篇流完），这样生成结束时不需要把整篇
+ * 再解析+高亮一遍，避免「回答刚结束就卡一下」。
  */
 export const Markdown = memo(function Markdown({ content, streaming = false }: { content: string; streaming?: boolean }) {
-  const hasCode = needsHighlight(content)
-  const plugin = useHighlightPlugin(hasCode && !streaming)
+  const blocks = useMemo(() => splitMarkdownBlocks(content), [content])
+  const hasCode = useMemo(() => blocks.some((block) => needsHighlight(block)), [blocks])
+  const plugin = useHighlightPlugin(hasCode)
 
   useEffect(() => {
-    // 出现代码块时立刻按需加载高亮插件；加载完成后本组件会自动重渲染补上高亮。
-    // 流式期间不预取，避免与高频重渲染争抢主线程。
-    if (hasCode && !streaming && !plugin) prefetchMarkdownHighlight()
-  }, [hasCode, streaming, plugin])
+    // 出现代码块时立刻按需加载高亮插件；加载完成后相关块会自动重渲染补上高亮。
+    if (hasCode && !plugin) prefetchMarkdownHighlight()
+  }, [hasCode, plugin])
 
+  const lastIndex = blocks.length - 1
   return (
     <div className="markdown">
-      <ReactMarkdown
-        remarkPlugins={REMARK_PLUGINS}
-        rehypePlugins={streaming ? [] : getHighlightRehypePlugins()}
-        components={COMPONENTS}
-      >
-        {content}
-      </ReactMarkdown>
+      {blocks.map((text, index) => (
+        <MarkdownBlock
+          key={index}
+          text={text}
+          deferHighlight={streaming && index === lastIndex}
+        />
+      ))}
     </div>
   )
 })

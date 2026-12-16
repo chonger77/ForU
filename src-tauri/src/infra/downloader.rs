@@ -1992,26 +1992,23 @@ async fn run_bundle_download(
         // GGUF 目录只注册主权重：视觉投影由同目录扫描自动追加 --mmproj，
         // MTP / LoRA 等附属权重不能单独运行，留在目录里即可。
         // 一个目录里选了多个量化时逐个注册，否则第二个量化会被藏起来。
-        let mains = scanner::gguf_main_paths(&dir);
+        let mains = scanner::gguf_main_entries(&dir);
         if !mains.is_empty() {
             let mut first: Option<(String, String)> = None;
             for main in &mains {
-                let name = main
-                    .file_name()
-                    .and_then(|value| value.to_str())
-                    .unwrap_or(bundle_name)
-                    .to_string();
+                let name = main.name.clone();
                 let record = ModelRecord {
                     id: format!("local:{name}"),
                     source: "download".to_string(),
-                    path: Some(main.to_string_lossy().to_string()),
+                    path: Some(main.path.to_string_lossy().to_string()),
                     quant: scanner::infer_quant(&name),
                     params_b: scanner::infer_params(&name),
                     format: "gguf".to_string(),
-                    size_bytes: Some(file_len(main).await as i64),
+                    // 分片组的体积是所有分片之和，不能只算首片。
+                    size_bytes: Some(main.size as i64),
                     sha256: None,
                     added_at: now_ms(),
-                    has_projector: scanner::has_mmproj_for_file(&main.to_string_lossy()),
+                    has_projector: scanner::has_mmproj_for_file(&main.path.to_string_lossy()),
                     repo: req.repo.clone(),
                     origin_url: source_url_of(req),
                     name: name.clone(),

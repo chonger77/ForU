@@ -6,6 +6,7 @@ import type {
   DownloadRequest,
   EngineStatus,
   ExternalModels,
+  ModelLaunchOverrides,
   ModelRecord,
   OnlineModel,
   ProviderConfig,
@@ -301,8 +302,9 @@ interface ModelsState {
   setEngine: (engine: EngineStatus) => void
   /** 主动探测细分状态（安装/启动/连接/模型），用于刷新入口。 */
   diagnosePhase: () => Promise<void>
-  /** 加载模型；ctxOverride 仅对 GGUF（内置 llama.cpp）生效，null = 自动档位。 */
-  switchTo: (model: ModelRecord, forceReload?: boolean, ctxOverride?: number | null) => Promise<void>
+  /** 加载模型；ctxOverride 仅对 GGUF（内置 llama.cpp）生效，null = 自动档位；
+   *  launch 是本次/该模型专用的加载参数，仅作用于此模型，不污染其它模型。 */
+  switchTo: (model: ModelRecord, forceReload?: boolean, ctxOverride?: number | null, launch?: ModelLaunchOverrides | null) => Promise<void>
   startDownload: (req: DownloadRequest) => Promise<void>
   /** 轮询后端实时进度，兜底 Channel 事件丢失导致的进度卡 0。 */
   pollDownloads: () => Promise<void>
@@ -621,7 +623,16 @@ export const useModelsStore = create<ModelsState>((set, get) => ({
       const engine = await ipc.engineStatus().catch(() => null)
       if (engine) set({ engine, activeId: engine.modelId ?? null, busyId: null })
       await get().syncAllServices(true)
-      useUiStore.getState().toast('info', '已停止引擎并释放模型')
+      // 引擎状态里带「卸载失败」提示时不能再报成功：权重其实还占着内存，
+      // 一句「已释放模型」会让用户以为内存已经还回去了。
+      // 只认 phase=stopped 的消息：其它阶段的 message 是加载进度/报错文案，
+      // 残留下来会被误报成停止失败。
+      const note = engine?.phase === 'stopped' ? engine?.message?.trim() : ''
+      if (note) {
+        useUiStore.getState().toast('error', note)
+      } else {
+        useUiStore.getState().toast('info', '已停止引擎并释放模型')
+      }
     } catch (error) {
       useUiStore.getState().toast('error', `停止失败：${errorMessage(error)}`)
     }
@@ -662,10 +673,21 @@ export const useModelsStore = create<ModelsState>((set, get) => ({
     // 必须用 engineStopAll 而非 engineStop：后者只停当前槽位，watchdog 重建 /
     // 多实例遗留的进程会继续占着几 GB 统一内存，表现为「关停了但内存没释放」。
     let reaped = 0
+    let engineFailed = false
     try {
       reaped = await ipc.engineStopAll()
     } catch (error) {
+      engineFailed = true
       failed.push(`引擎：${errorMessage(error)}`)
+    }
+    // 引擎状态里的「卸载失败」提示也要汇总：权重还占着内存，一键关停不能
+    // 报「全部成功」就完事。只认 phase=stopped 的消息（其它阶段是加载文案），
+    // 且引擎步骤本身已经失败时不重复报——那次的错误信息已经写进去了。
+    if (!engineFailed) {
+      const stoppedEngine = await ipc.engineStatus().catch(() => null)
+      if (stoppedEngine?.phase === 'stopped' && stoppedEngine.message?.trim()) {
+        failed.push(stoppedEngine.message.trim())
+      }
     }
 
     // 2) 停所有正在运行的内置服务（ollama / lmstudio）。
@@ -674,6 +696,8 @@ export const useModelsStore = create<ModelsState>((set, get) => ({
       try {
         const st = await ipc.serviceStop(kind)
         set((state) => ({ services: { ...state.services, [kind]: st } }))
+        // 驻留模型卸载失败：服务停了但权重还占着内存，必须汇总给用户。
+        if (st.message?.trim()) failed.push(st.message.trim())
       } catch (error) {
         failed.push(`${kind}：${errorMessage(error)}`)
       }
@@ -686,6 +710,7 @@ export const useModelsStore = create<ModelsState>((set, get) => ({
       try {
         const st = await ipc.providerServiceStop(config)
         set((state) => ({ providerStatusById: { ...state.providerStatusById, [config.id]: st } }))
+        if (/卸载失败/.test(st.message ?? '')) failed.push(`${config.name}：${st.message}`)
       } catch (error) {
         failed.push(`${config.name}：${errorMessage(error)}`)
       }
@@ -879,7 +904,7 @@ export const useModelsStore = create<ModelsState>((set, get) => ({
     }
   },
 
-  switchTo: async (model, forceReload = false, ctxOverride = null) => {
+  switchTo: async (model, forceReload = false, ctxOverride = null, launch = null) => {
     // 抢占式切换：旧的加载不必等它结束，直接发起新目标。后端 engineSwitch 内部
     // 会先 stop 再加载，并保证 generation 单调递增，旧加载结果不会覆盖新目标。
     // 用 token 保证「只有最后一次点击」能改写 busyId/状态，避免旧请求 finally
@@ -892,6 +917,7 @@ export const useModelsStore = create<ModelsState>((set, get) => ({
         ...toTarget(model),
         forceReload,
         ctxOverride: ctxOverride ?? null,
+        launch: launch ?? null,
       })
       if (token !== switchToken) return // 已被后续点击抢占，丢弃这次结果
       set({ engine: status, activeId: model.id })

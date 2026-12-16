@@ -61,6 +61,9 @@ pub struct SessionConfig {
     // ---- 可拓展采样参数：None / 空 = 跟随全局；Some = 会话级覆盖 ----
     #[serde(default)]
     pub top_k: Option<u32>,
+    /// min_p：相对于最高概率的采样阈值；None = 跟随全局/模型默认。
+    #[serde(default)]
+    pub min_p: Option<f32>,
     #[serde(default)]
     pub presence_penalty: Option<f32>,
     #[serde(default)]
@@ -94,6 +97,7 @@ impl Default for SessionConfig {
             agent_permission: default_agent_permission(),
             agent_auto_approve: false,
             top_k: None,
+            min_p: None,
             presence_penalty: None,
             frequency_penalty: None,
             repeat_penalty: None,
@@ -300,6 +304,26 @@ pub struct AppSettings {
     /// 尽量压榨吐字速度。内存占用更高，加载失败会自动回退标准参数。
     #[serde(default)]
     pub turbo_mode: bool,
+    /// llama.cpp 权重加载模式：auto / mmap / none / mlock / mmap+mlock / dio。
+    /// auto 与 mmap 允许操作系统按需换页，权重大于物理内存时也能加载。
+    #[serde(default = "default_llama_load_mode")]
+    pub llama_load_mode: String,
+    /// llama.cpp 张量懒加载：auto / on / off；on 只在 mmap 模式下生效。
+    #[serde(default = "default_llama_lazy_mode")]
+    pub llama_lazy_mode: String,
+    /// 卸载到 GPU/Metal 的层数；0 = 纯 CPU，99 = 全部（默认）。
+    #[serde(default = "default_llama_gpu_layers")]
+    pub llama_gpu_layers: i32,
+    /// -ot 张量缓冲覆盖（如 `per_layer_token_embd=CPU`），留空表示不覆盖。
+    #[serde(default)]
+    pub llama_tensor_overrides: String,
+    /// --n-cpu-moe：MoE 模型留在 CPU 的专家层数（Qwen4-35B 等 16GB 运行的关键参数）。
+    /// 0 = 不指定，交给 llama.cpp 自动；仅对 MoE 模型有意义。
+    #[serde(default)]
+    pub llama_n_cpu_moe: i32,
+    /// 附加 llama-server 启动参数（如 `--temp 1.0 --min-p 0.01`）。
+    #[serde(default)]
+    pub llama_extra_args: String,
     /// 内置联网搜索总开关。开启后向模型注入 web_search 工具，模型可自行决定是否调用。
     #[serde(default)]
     pub search_enabled: bool,
@@ -382,6 +406,9 @@ pub struct AppSettings {
     /// top_k：每步从概率最高的 k 个候选中采样。0 = 不覆盖。
     #[serde(default)]
     pub top_k: u32,
+    /// min_p：每步按最高概率的相对阈值过滤候选；0 = 不覆盖（0.0 需显式传 null）。
+    #[serde(default)]
+    pub min_p: Option<f32>,
     /// presence_penalty：按"是否已出现过"惩罚重复主题（-2.0 ~ 2.0）。NaN/极值由 UI 约束。
     /// 用 Option 与 0 区分：None = 不覆盖；Some(0) = 显式发送 0。
     #[serde(default)]
@@ -440,6 +467,18 @@ fn default_search_result_count() -> u32 {
 
 fn default_context_messages() -> u32 {
     20
+}
+
+fn default_llama_load_mode() -> String {
+    "auto".to_string()
+}
+
+fn default_llama_lazy_mode() -> String {
+    "auto".to_string()
+}
+
+fn default_llama_gpu_layers() -> i32 {
+    99
 }
 
 fn default_api_port() -> u16 {
@@ -528,6 +567,12 @@ impl Default for AppSettings {
             models_dir: String::new(),
             thinking_enabled: default_thinking_enabled(),
             turbo_mode: false,
+            llama_load_mode: default_llama_load_mode(),
+            llama_lazy_mode: default_llama_lazy_mode(),
+            llama_gpu_layers: default_llama_gpu_layers(),
+            llama_tensor_overrides: String::new(),
+            llama_n_cpu_moe: 0,
+            llama_extra_args: String::new(),
             search_enabled: false,
             search_provider: default_search_provider(),
             search_result_count: default_search_result_count(),
@@ -553,6 +598,7 @@ impl Default for AppSettings {
             api_key: String::new(),
             close_action: default_close_action(),
             top_k: 0,
+            min_p: None,
             presence_penalty: None,
             frequency_penalty: None,
             repeat_penalty: None,
@@ -625,9 +671,14 @@ pub struct ResolvedModel {
     pub revision: String,
     /// 具体权重文件（tree 页面时为 None）。
     pub file: Option<String>,
-    /// 该仓库检测到的文件列表（用于让用户在多个变体间选择）。
+    /// 该仓库检测到的可选变体（用于让用户在多个变体间选择）。
+    /// GGUF 分片集只占一项：files[i] 是首片，实际需要下载的全部文件见 file_groups[i]。
     pub files: Vec<String>,
-    /// 与 files 一一对应的单文件体积（字节）；平台未提供时为 None。
+    /// 与 files 一一对应的实际仓库文件列表。单文件变体只有一项，
+    /// 分片变体包含 `-0000N-of-` 的所有分片。
+    #[serde(default)]
+    pub file_groups: Vec<Vec<String>>,
+    /// 与 files 一一对应的变体总体积（分片集为所有分片之和）；平台未提供时为 None。
     #[serde(default)]
     pub file_sizes: Vec<Option<u64>>,
     /// 与 files 一一对应的运行难度评估；体积未知时为 unknown 等级。
@@ -663,6 +714,9 @@ pub struct ServiceStatus {
     pub installed: bool,
     pub running: bool,
     pub launch_hint: Option<String>,
+    /// 停止服务时的结果提示（例如驻留模型卸载失败）。
+    #[serde(default)]
+    pub message: Option<String>,
 }
 
 /// 模型服务商配置：内置预设 + 用户自定义（OpenAI 兼容 / Ollama 协议）。
@@ -834,6 +888,41 @@ pub struct RuntimeInfo {
     pub note: String,
     /// 是否可以由应用内一键安装/更新（llama.cpp 需外部安装）。
     pub can_install: bool,
+}
+
+/// 运行时中心「可安装版本」的一个候选项。
+/// 由 GitHub releases.atom 实时解析而来，不再写死在前端。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeVersionOption {
+    /// 发布 tag，如 `b13359`。
+    pub version: String,
+    /// 纯数字构建号，用于排序与「支持新模型」门槛判断。
+    pub build: u64,
+    /// 发布日期（YYYY-MM-DD），来自 atom 的 <updated>。
+    pub released_at: String,
+}
+
+/// 运行时安装进度事件：让「点安装后只有转圈」变成可见的阶段 + 百分比。
+/// 结构与 DownloadEvent 一致：tag=event / content=data / 字段 camelCase。
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "event", content = "data", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum RuntimeInstallEvent {
+    /// 已确定版本、准备开始下载。
+    Starting { runtime_id: String, version: String, message: String },
+    /// 下载 / 解压 / 安装阶段推进。total 为 0 时前端只显示阶段不显示百分比。
+    Progress {
+        runtime_id: String,
+        phase: String,
+        received: u64,
+        total: u64,
+        percent: f64,
+        speed_bps: f64,
+    },
+    /// 安装完成。
+    Done { runtime_id: String, version: String },
+    /// 安装失败（前端据此结束转圈并显示原因）。
+    Failed { runtime_id: String, message: String },
 }
 
 /// 外部服务连通性探测结果。

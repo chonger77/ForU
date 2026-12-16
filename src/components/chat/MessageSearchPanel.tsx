@@ -3,6 +3,10 @@ import { highlight, searchMessages } from '../../lib/messageSearch'
 import { useChatStore } from '../../stores/chat'
 import { useUiStore } from '../../stores/ui'
 import { ArrowDownIcon, ChevronDownIcon, XIcon } from '../ui/icons'
+import type { MessageRecord } from '../../lib/types'
+
+/** 面板关闭时订阅用的稳定空数组：引用恒定 → 关闭状态下不触发任何重渲染。 */
+const NO_MESSAGES: MessageRecord[] = []
 
 /**
  * 会话内消息搜索：在当前会话的正文与思考内容里定位，命中后复用时间线的
@@ -17,7 +21,10 @@ export function MessageSearchPanel() {
   // 不能在这里用 useShallow + map 生成新对象数组：浅比较只比元素引用，
   // 每次 getSnapshot 都是全新对象，React 19 会判定快照一直在变而无限重渲染
   // （Maximum update depth exceeded，空数组时不触发，第一条消息到来时引爆）。
-  const rawMessages = useChatStore((s) => s.messages)
+  //
+  // 面板关闭时订阅一个稳定的空数组：否则关闭状态下每次 store 通知（流式期间
+  // 每 32ms 一次）都会让这个组件重渲染并重算一遍投影，纯属白费。
+  const rawMessages = useChatStore((s) => (open ? s.messages : NO_MESSAGES))
   const currentId = useChatStore((s) => s.currentId)
 
   const [query, setQuery] = useState('')

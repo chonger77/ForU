@@ -20,6 +20,28 @@ pub const SEARCH_SYSTEM_HINT: &str = "你可以调用 web_search 工具联网查
 /// IPC 节流窗口（毫秒）。
 pub const IPC_THROTTLE_MS: u64 = 16;
 
+/// 能力探测在引擎就绪后让路给用户消息的时间（毫秒）。
+///
+/// 引擎刚加载完时用户通常会立刻发第一条消息，而能力探测是一次真实推理
+/// （最长 PROBE_TIMEOUT_SECS）。若探测先抢到单槽位，这段耗时会整段加到
+/// 首字延迟上。先静默等待这段时间，让用户的消息优先进入推理队列。
+pub const PROBE_YIELD_GRACE_MS: u64 = 2_500;
+
+/// 能力探测等待推理槽位的总窗口（毫秒）。
+///
+/// 窗口内引擎一直被占用（用户在对话）就放弃本次探测：能力标签退回适配器声明值，
+/// 用户可手动「重新探测」。这样探测永远不会挡住用户的消息。
+pub const PROBE_YIELD_WINDOW_MS: u64 = 60_000;
+
+/// 能力探测重试抢槽位的间隔（毫秒）。
+pub const PROBE_YIELD_POLL_MS: u64 = 500;
+
+/// 模型就绪等待的兜底轮询间隔（毫秒）。
+///
+/// 正常情况下靠引擎状态变更通知实时唤醒；这个间隔只是通知丢失时的保险，
+/// 不参与正常路径的时延。
+pub const ENGINE_READY_POLL_MS: u64 = 250;
+
 /// 权重加载额外开销系数。
 pub const WEIGHT_OVERHEAD: f64 = 1.3;
 /// KV 缓存每元素字节数（f16）。
@@ -161,8 +183,24 @@ pub const ONNX_GENAI_VERSION: &str = "0.20.0";
 pub const MLX_VLM_VERSION: &str = "0.8.4";
 /// mlx-vlm 异步加载权重的等待上限（秒）。端口先于权重就绪，需等 /v1/models 非空。
 pub const MLX_VLM_LOAD_TIMEOUT_SECS: u64 = 180;
+/// MLX 权重就绪探测的退避区间（毫秒）。
+///
+/// 加载期长达几十秒：固定 250ms 轮询会在冷加载窗口打出上百次 /health 请求，
+/// 客户端序列化 + 本地 HTTP 栈空转属于纯 CPU 浪费。改为从 100ms 起步、指数
+/// 增长到 800ms 封顶——初期快速探测缩短「就绪 → 首字」延迟，后期降频省 CPU。
+pub const MLX_READY_POLL_MIN_MS: u64 = 100;
+pub const MLX_READY_POLL_MAX_MS: u64 = 800;
 /// 运行时版本检查 / 外部服务探测超时（秒）。
 pub const RUNTIME_PROBE_TIMEOUT_SECS: u64 = 8;
+/// 在线「检查更新」单个源的超时（秒）。版本检查只是一次 JSON 请求，
+/// 用 8 秒太久会让界面长时间转圈；4 秒足够，失败就走下一个源。
+pub const RUNTIME_VERSION_CHECK_TIMEOUT_SECS: u64 = 4;
+/// llama.cpp 随应用内置的 release tag（scripts/prepare-engines.sh 用同一值）。
+/// qwen4 的分词器支持在 b12969 才合入主线（Mac 官方包从 b12973 起可用），旧版加载
+/// Qwen4 会直接报 `unknown pre-tokenizer type: 'qwen4'`。
+pub const LLAMACPP_MIN_QWEN4_BUILD: u64 = 12973;
+/// 检查更新失败 / 离线 / GitHub latest 是无二进制的源码版时，回退到这个可安装基线。
+pub const LLAMACPP_DEFAULT_TAG: &str = "b13358";
 
 /// 默认系统提示词。这是「显示在设置界面、用户可见可改」的真实默认值，
 /// 不再有代码内隐藏的兜底提示词：应用默认值即用户看到的默认值。

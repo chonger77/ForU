@@ -6,9 +6,26 @@ import type { AttachmentRecord, MessageRecord, PendingImage } from './types'
  * 目的不是精确计费，而是在用户按下发送前给出「大概会占多少窗口」，
  * 避免本地模型静默截断历史。中文按字、英文按 ~3.6 字符/token 估算。
  */
+
+/**
+ * CJK 统一表意文字（含扩展 A 与兼容表意文字）区间的码点。
+ * 用码点区间判断而不是正则：正则 match 会为每个汉字分配一个数组元素，
+ * 而流式期间这个估算每提交一次就要重算一遍（正文还在增长），
+ * 分配压力会随回答变长而放大。逐字符扫一遍不产生任何临时对象。
+ */
+function isCjkCode(code: number): boolean {
+  return (
+    (code >= 0x3400 && code <= 0x9fff) || // CJK 扩展 A + 基本区
+    (code >= 0xf900 && code <= 0xfaff) // CJK 兼容表意文字
+  )
+}
+
 export function estimateTextTokens(text: string): number {
   if (!text) return 0
-  const cjk = (text.match(/[\u3400-\u9fff\uf900-\ufaff]/g) ?? []).length
+  let cjk = 0
+  for (let i = 0; i < text.length; i++) {
+    if (isCjkCode(text.charCodeAt(i))) cjk++
+  }
   const rest = Math.max(0, text.length - cjk)
   return Math.ceil(cjk * 0.95 + rest / 3.6)
 }
@@ -77,9 +94,10 @@ export function estimatePromptBreakdown({
   const staged = attachments.filter((item) => stagedAttachmentIds.includes(item.id))
   const attachmentTokens = staged.reduce((sum, item) => sum + item.chunkCount * CHUNK_TOKENS, 0)
   const systemTokens = estimateTextTokens(systemPrompt) + estimateTextTokens(summaryText)
+  const draftTokens = estimateTextTokens(draft)
 
   const total = recentTokens + historyImageTokens
-    + estimateTextTokens(draft)
+    + draftTokens
     + pendingImages.length * IMAGE_TOKENS
     + systemTokens
     + attachmentTokens
@@ -87,7 +105,7 @@ export function estimatePromptBreakdown({
   return {
     recent: recentTokens,
     historyImages: historyImageTokens,
-    draft: estimateTextTokens(draft),
+    draft: draftTokens,
     pendingImages: pendingImages.length * IMAGE_TOKENS,
     system: systemTokens,
     attachments: attachmentTokens,

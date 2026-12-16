@@ -48,6 +48,30 @@ pub enum LoadDecision {
     Reject { reason: String, required_bytes: u64, usable_bytes: u64 },
 }
 
+/// 权重加载方式。mmap / lazy 模式下权重文件按需从磁盘换页，不要求整份模型
+/// 常驻物理内存；`none` / `mlock` 则必须把权重全部读入内存。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WeightMode {
+    #[default]
+    Resident,
+    Paged,
+}
+
+/// mmap 模式下，除 KV 缓存外仍需在内存中的运行时/激活预算。
+const PAGED_RUNTIME_RESERVE: u64 = 2 * 1024 * 1024 * 1024;
+
+/// 可以用于 KV 缓存的内存预算。
+fn kv_budget(weight_bytes: u64, usable_bytes: u64, mode: WeightMode) -> u64 {
+    match mode {
+        WeightMode::Resident => {
+            let weight_req = (weight_bytes as f64 * WEIGHT_OVERHEAD).ceil() as u64;
+            usable_bytes.saturating_sub(weight_req)
+        }
+        // 权重按页换入换出，预算只留给用户明确分配的 KV；留 20% 给激活与系统抖动。
+        WeightMode::Paged => (usable_bytes as f64 * 0.8) as u64,
+    }
+}
+
 fn round_gib(bytes: u64) -> f64 {
     (bytes as f64 / 1024.0 / 1024.0 / 1024.0 * 10.0).round() / 10.0
 }
@@ -156,10 +180,16 @@ pub fn estimate_kv_bytes_at(ctx: u64) -> u64 {
 /// 所有档位都放不下时回退 DEFAULT_CTX：此时瓶颈是权重本身，再降 ctx 也救不了，
 /// 保持与旧行为一致，交由 macOS 统一内存按需换页兜底。
 pub fn choose_ctx_tier(weight_bytes: u64, usable_bytes: u64) -> u64 {
-    let weight_req = (weight_bytes as f64 * WEIGHT_OVERHEAD).ceil() as u64;
+    choose_ctx_tier_with_mode(weight_bytes, usable_bytes, WeightMode::Resident)
+}
+
+/// 与 `choose_ctx_tier` 相同，但按权重加载方式选择预算口径。
+/// mmap 页面不计入常驻预算，因此大模型在 16 GiB 机器上也能拿到 8K/16K 窗口，
+/// 而不是被权重×1.3 挤压到 512 tokens。
+pub fn choose_ctx_tier_with_mode(weight_bytes: u64, usable_bytes: u64, mode: WeightMode) -> u64 {
+    let budget = kv_budget(weight_bytes, usable_bytes, mode);
     for tier in CTX_TIERS {
-        let required = weight_req.saturating_add(estimate_kv_bytes_at(tier));
-        if usable_bytes > 0 && required <= usable_bytes {
+        if budget > 0 && estimate_kv_bytes_at(tier) <= budget {
             return tier;
         }
     }
@@ -182,11 +212,27 @@ pub fn cap_ctx_by_kv_budget(
     weight_bytes: u64,
     usable_bytes: u64,
 ) -> u64 {
+    cap_ctx_by_kv_budget_with_mode(
+        requested,
+        kv_bytes_per_token,
+        weight_bytes,
+        usable_bytes,
+        WeightMode::Resident,
+    )
+}
+
+/// `cap_ctx_by_kv_budget` 的可换页版本：mmap 权重不占 KV 预算。
+pub fn cap_ctx_by_kv_budget_with_mode(
+    requested: u64,
+    kv_bytes_per_token: u64,
+    weight_bytes: u64,
+    usable_bytes: u64,
+    mode: WeightMode,
+) -> u64 {
     if kv_bytes_per_token == 0 || requested == 0 {
         return requested;
     }
-    let weight_req = (weight_bytes as f64 * WEIGHT_OVERHEAD).ceil() as u64;
-    let budget = usable_bytes.saturating_sub(weight_req);
+    let budget = kv_budget(weight_bytes, usable_bytes, mode);
     let max_ctx = budget / kv_bytes_per_token;
     if max_ctx >= requested {
         return requested;
@@ -210,21 +256,53 @@ pub fn required_bytes(weight_bytes: u64, kv_bytes: u64) -> u64 {
 /// 可用内存暂时紧张时不硬拦截——真实的 OOM 由引擎给出明确错误，
 /// 好过用不准确的预估值误杀本可运行的模型（如 16 GiB 上加载 7B）。
 pub fn evaluate_load(profile: &HardwareProfile, weight_bytes: u64, kv_bytes: u64) -> LoadDecision {
+    evaluate_load_with_mode(profile, weight_bytes, kv_bytes, WeightMode::Resident)
+}
+
+/// 按权重加载方式判定是否允许加载。
+///
+/// 驻留模式（none / mlock）：权重必须完整进入内存，沿用「权重×1.3 + KV」严格口径。
+/// 换页模式（auto / mmap / mmap+mlock / dio）：权重由 mmap 按需读入，物理内存只需
+/// 装得下 KV 与运行时；这正是其它壳子能在 16 GiB 机器上加载 20+ GiB 模型的原因。
+/// 超量换页会变慢，但不应该在加载前就被误杀。
+pub fn evaluate_load_with_mode(
+    profile: &HardwareProfile,
+    weight_bytes: u64,
+    kv_bytes: u64,
+    mode: WeightMode,
+) -> LoadDecision {
     let required = required_bytes(weight_bytes, kv_bytes);
     let physical = profile.total_memory_bytes;
-    if physical > 0 && required > physical {
-        LoadDecision::Reject {
-            reason: format!(
+    let (resident, message) = match mode {
+        WeightMode::Resident => (
+            required,
+            format!(
                 "内存不足：模型约需 {}，超过本机物理内存 {}。请改用量化更小的模型。",
                 human_gb(required),
                 human_gb(physical)
             ),
+        ),
+        WeightMode::Paged => {
+            let resident = kv_bytes.saturating_add(PAGED_RUNTIME_RESERVE);
+            (
+                resident,
+                format!(
+                    "内存不足：KV 缓存与运行时约需 {}，超过本机物理内存 {}。请调小上下文窗口。",
+                    human_gb(resident),
+                    human_gb(physical)
+                ),
+            )
+        }
+    };
+    if physical > 0 && resident > physical {
+        LoadDecision::Reject {
+            reason: message,
             required_bytes: required,
             usable_bytes: profile.usable_memory_bytes,
         }
     } else {
         LoadDecision::Allow {
-            headroom_bytes: physical.saturating_sub(required),
+            headroom_bytes: physical.saturating_sub(resident),
         }
     }
 }
@@ -270,7 +348,7 @@ pub fn assess_fit(weight_bytes: u64, profile: &HardwareProfile) -> FitAssessment
             "impossible",
             "难以运行",
             format!(
-                "模型约需 {req} 内存，超过本机物理内存 {}，基本无法加载。建议换体积更小的量化版本（如 Q4 / Q3）。",
+                "模型约需 {req} 内存，超过本机物理内存 {}。可在「设置 → 模型 → 引擎高级参数」启用 mmap/lazy 按需加载后尝试；仍放不下时建议换更小的量化（如 Q4 / Q3）。",
                 human_gb(physical)
             ),
         )
@@ -406,6 +484,40 @@ mod tests {
             }
             LoadDecision::Allow { .. } => panic!("oversized model should be rejected"),
         }
+    }
+
+    #[test]
+    fn paged_weights_are_allowed_beyond_physical_memory() {
+        // 用户的真实场景：16 GiB 机器加载约 23 GiB 的分片模型。驻留模式必须拒绝，
+        // mmap 模式只要求 KV + 运行时放得下，应该放行。
+        let p = profile(16.0, 9.0);
+        let weight = (23 * GIB) as u64;
+        let kv = (600 * 1024 * 1024) as u64;
+        match evaluate_load_with_mode(&p, weight, kv, WeightMode::Resident) {
+            LoadDecision::Reject { .. } => {}
+            LoadDecision::Allow { .. } => panic!("resident mode must reject oversized weights"),
+        }
+        match evaluate_load_with_mode(&p, weight, kv, WeightMode::Paged) {
+            LoadDecision::Allow { headroom_bytes } => assert!(headroom_bytes > 0),
+            LoadDecision::Reject { reason, .. } => panic!("mmap mode should allow: {reason}"),
+        }
+    }
+
+    #[test]
+    fn paged_mode_keeps_large_context_budget() {
+        // 23 GiB 权重在 16 GiB 机器上，驻留模式的 KV 预算被权重吃光（降到 512），
+        // mmap 模式仍应保留足够窗口。
+        let weight = (23 * GIB) as u64;
+        let usable = (9.0 * GIB as f64) as u64;
+        let per_token = 512 * 1024;
+        let resident = cap_ctx_by_kv_budget_with_mode(
+            32768, per_token, weight, usable, WeightMode::Resident,
+        );
+        let paged = cap_ctx_by_kv_budget_with_mode(
+            32768, per_token, weight, usable, WeightMode::Paged,
+        );
+        assert_eq!(resident, 512);
+        assert!(paged >= 8192, "paged ctx = {paged}");
     }
 
     #[test]

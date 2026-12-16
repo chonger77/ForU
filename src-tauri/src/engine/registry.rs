@@ -2,16 +2,19 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Mutex, OnceLock, RwLock};
+use std::time::Instant;
 
 use serde::Serialize;
+use tauri::ipc::Channel;
 
 use crate::constants::{
-    MLX_VLM_VERSION, MISTRALRS_VERSION, ONNX_GENAI_VERSION, RUNTIME_PROBE_TIMEOUT_SECS,
+    LLAMACPP_DEFAULT_TAG, LLAMACPP_MIN_QWEN4_BUILD, MLX_VLM_VERSION, MISTRALRS_VERSION,
+    ONNX_GENAI_VERSION, RUNTIME_PROBE_TIMEOUT_SECS, RUNTIME_VERSION_CHECK_TIMEOUT_SECS,
 };
 use crate::error::{AppError, AppResult};
 use crate::platform::HardwareProfile;
-use crate::types::RuntimeConfig;
+use crate::types::{RuntimeConfig, RuntimeInstallEvent, RuntimeVersionOption};
 
 pub const RUNTIME_CONFIG_KEY: &str = "runtime.config";
 
@@ -117,7 +120,10 @@ fn github_download_urls(url: &str, proxy: &str) -> Vec<String> {
     let mut urls = vec![url.to_string()];
     let prefix = proxy.trim().trim_end_matches('/');
     if !prefix.is_empty() && url.starts_with("https://github.com/") {
-        urls.push(format!("{}/{}", prefix, url.trim_start_matches("https://")));
+        let proxied = format!("{}/{}", prefix, url.trim_start_matches("https://"));
+        // 用户显式配置了代理说明直连不通：代理优先，避免每次先在直连上耗满
+        // 超时才轮到代理（「检查更新一直转圈」）。无代理时保持直连。
+        urls.insert(0, proxied);
     }
     urls
 }
@@ -222,8 +228,6 @@ pub fn recommend(profile: &HardwareProfile) -> CatalogModel {
     choice
 }
 
-use std::sync::OnceLock;
-
 /// 应用内置资源根目录（由 AppState 初始化时设置）。
 /// dev 模式 = src-tauri/，打包模式 = Contents/Resources/。
 static RESOURCE_DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -285,6 +289,15 @@ pub fn resolve_binary(names: &[&str], data_dir: &Path) -> Option<PathBuf> {
         } else {
             "mlx"
         };
+        // 应用内「一键安装/升级」的版本放在内置之前：用户在运行时中心升级后必须真正
+        // 用上新二进制，否则会出现「显示已升级、实际仍跑内置旧版」的错觉。dylib 同目录
+        // 一起安装，@rpath 才能解析。注意这只对 llama.cpp 生效，避免影响其它运行时。
+        if name.contains("llama") {
+            let user_installed = data_dir.join("runtime/llama").join(name);
+            if user_installed.is_file() {
+                return Some(user_installed);
+            }
+        }
         candidates.extend(bundled_candidates(resource_dir(), None, bundled_subdir, name));
         // 兜底：可执行文件同目录及其 Resources/（release 与 dev target 目录均适用）。
         // macOS 上 current_exe() 返回的是启动路径；若通过 ~/.local/bin/foru 软链
@@ -851,6 +864,64 @@ fn mistralrs_asset() -> Option<&'static str> {
     }
 }
 
+/// llama.cpp 官方 release 压缩包后缀（平台相关）。
+fn llamacpp_asset_ext() -> Option<&'static str> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64" | "x86_64") => Some("tar.gz"),
+        ("linux", "x86_64" | "aarch64") => Some("tar.gz"),
+        ("windows", "x86_64") => Some("zip"),
+        _ => None,
+    }
+}
+
+/// llama.cpp 官方 release 平台标识，与 prepare-engines.sh 命名保持一致。
+fn llamacpp_platform_tag() -> Option<&'static str> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => Some("macos-arm64"),
+        ("macos", "x86_64") => Some("macos-x64"),
+        ("linux", "x86_64") => Some("ubuntu-x64"),
+        ("linux", "aarch64") => Some("ubuntu-arm64"),
+        ("windows", "x86_64") => Some("win-cpu-x64"),
+        _ => None,
+    }
+}
+
+/// 由 tag 拼出 llama.cpp 官方 release 资源名：llama-b12728-bin-macos-arm64.tar.gz。
+fn llamacpp_asset(tag: &str) -> Option<String> {
+    let platform = llamacpp_platform_tag()?;
+    let ext = llamacpp_asset_ext()?;
+    Some(format!("llama-{tag}-bin-{platform}.{ext}"))
+}
+
+/// GitHub latest 可能是没有预编译资产的源码标记（如 v1.1.1），不能拿去拼
+/// `llama-<tag>-bin-<平台>`，否则一键升级永远 404。只接受 >= 最低可用构建的
+/// `bNNNN`，其余回退到已验证基线。
+fn installable_llamacpp_tag(tag: &str) -> String {
+    let tag = tag.trim();
+    let build = tag
+        .strip_prefix('b')
+        .or_else(|| tag.strip_prefix('B'))
+        .and_then(|digits| digits.parse::<u64>().ok());
+    match build {
+        Some(value) if value >= LLAMACPP_MIN_QWEN4_BUILD => format!("b{value}"),
+        _ => LLAMACPP_DEFAULT_TAG.to_string(),
+    }
+}
+
+/// 规范化用户填写的 llama.cpp 版本号：接受 `b12728` / `12728`，统一成 `b12728`。
+fn normalize_llamacpp_tag(version: Option<&str>) -> String {
+    let raw = version
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(LLAMACPP_DEFAULT_TAG);
+    let digits = raw.strip_prefix('b').or_else(|| raw.strip_prefix('B')).unwrap_or(raw);
+    if digits.is_empty() {
+        LLAMACPP_DEFAULT_TAG.to_string()
+    } else {
+        format!("b{digits}")
+    }
+}
+
 /// 安装/升级 mistral.rs：从 GitHub Release 拉预编译包，直连失败可走代理镜像。
 /// version 形如 `v0.9.5`；留空使用默认固定版本。
 pub async fn install_mistralrs(
@@ -949,6 +1020,278 @@ pub async fn install_mistralrs(
     let _ = std::fs::remove_file(&archive);
     log::info!("mistral.rs 安装完成: {:?}", binary);
     Ok(binary)
+}
+
+/// 把 llama.cpp 官方包里的 llama-server 与全部动态库复制到目标目录。
+///
+/// macOS / Linux 包解压后是 `llama-bXXXX/` 目录，内含 `llama-server` 与一堆
+/// `@rpath` dylib；Windows zip 里是 `llama-server.exe` + `*.dll`。两类都必须
+/// 整体同目录拷贝，否则 llama-server 启动即因找不到动态库退出。
+/// 返回真正的可执行文件路径。此函数是同步 IO，由调用方放进 spawn_blocking。
+fn copy_llamacpp_bundle(extract_dir: &Path, install_dir: &Path) -> AppResult<PathBuf> {
+    // 官方 release 包把文件放在 llama-bXXXX/ 子目录里；也兼容直接摊平的包。
+    let mut source_root = extract_dir.to_path_buf();
+    if let Ok(entries) = std::fs::read_dir(extract_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir()
+                && path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("llama-"))
+            {
+                source_root = path;
+                break;
+            }
+        }
+    }
+    let exe_name = if cfg!(windows) { "llama-server.exe" } else { "llama-server" };
+    let src_exe = source_root.join(exe_name);
+    if !src_exe.is_file() {
+        return Err(AppError::Engine(format!(
+            "llama.cpp 安装包中未找到 {exe_name}（解压目录: {:?}）",
+            source_root
+        )));
+    }
+    std::fs::create_dir_all(install_dir)
+        .map_err(|e| AppError::Engine(format!("创建 llama.cpp 运行时目录失败: {e}")))?;
+    // 先清理旧版动态库，避免升级后新旧 dylib 混在同一目录导致加载错版本。
+    if let Ok(entries) = std::fs::read_dir(install_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let is_lib = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".dylib") || n.ends_with(".dll"));
+            if is_lib {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+    let dst_exe = install_dir.join(exe_name);
+    std::fs::copy(&src_exe, &dst_exe)
+        .map_err(|e| AppError::Engine(format!("复制 llama-server 失败: {e}")))?;
+    let mut copied_libs = 0usize;
+    if let Ok(entries) = std::fs::read_dir(&source_root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let is_lib = name.ends_with(".dylib") || name.ends_with(".dll");
+            if is_lib && path.is_file() {
+                std::fs::copy(&path, install_dir.join(name))
+                    .map_err(|e| AppError::Engine(format!("复制依赖库 {name} 失败: {e}")))?;
+                copied_libs += 1;
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dst_exe, std::fs::Permissions::from_mode(0o755));
+    }
+    log::info!(
+        "llama.cpp 安装完成: {:?}（复制 {} 个依赖库）",
+        dst_exe,
+        copied_libs
+    );
+    Ok(dst_exe)
+}
+
+/// 应用内一键安装/升级 llama.cpp：从 GitHub Release 拉官方预编译包，直连失败走代理。
+/// version 形如 `b12728` 或 `12728`；留空使用内置基线版本。安装到
+/// `data_dir/runtime/llama/`，优先级高于随应用内置的副本（见 resolve_binary）。
+/// 带进度事件的安装：把下载拆成流式，逐块回报字节数/速度；解压阶段单独上报。
+/// `on_event` 传 None 时静默安装（供运行时中心之外的自动触发场景使用）。
+pub async fn install_llamacpp_with_progress(
+    data_dir: &Path,
+    version: Option<&str>,
+    force: bool,
+    on_event: Option<&Channel<RuntimeInstallEvent>>,
+) -> AppResult<PathBuf> {
+    let emit = |event: RuntimeInstallEvent| {
+        if let Some(channel) = on_event {
+            let _ = channel.send(event);
+        }
+    };
+    let tag = normalize_llamacpp_tag(version);
+    emit(RuntimeInstallEvent::Starting {
+        runtime_id: "llamacpp".into(),
+        version: tag.clone(),
+        message: format!("正在准备 {tag} 安装包…"),
+    });
+    let asset = llamacpp_asset(&tag).ok_or_else(|| {
+        AppError::Engine(
+            "当前平台暂无 llama.cpp 预编译包；可用环境变量 LOCAL_LLM_LLAMA_SERVER 指定自编译二进制"
+                .into(),
+        )
+    })?;
+    let install_dir = data_dir.join("runtime/llama");
+    let binary = install_dir.join(if cfg!(windows) { "llama-server.exe" } else { "llama-server" });
+    if binary.is_file() && !force {
+        return Ok(binary);
+    }
+    let url = format!(
+        "https://github.com/ggml-org/llama.cpp/releases/download/{tag}/{asset}"
+    );
+    let proxy = runtime_config()
+        .read()
+        .ok()
+        .map(|c| c.github_proxy.clone())
+        .unwrap_or_default();
+    let urls = github_download_urls(&url, &proxy);
+
+    let client = http_client()?;
+    let mut last_error = String::new();
+    let mut bytes: Option<Vec<u8>> = None;
+    for candidate in &urls {
+        log::info!("下载 llama.cpp: {candidate}");
+        match client.get(candidate).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                let total = resp.content_length().unwrap_or(0);
+                let started = Instant::now();
+                let mut last_emit = Instant::now();
+                let mut received = 0u64;
+                let mut buf: Vec<u8> = Vec::with_capacity(total.min(64 * 1024 * 1024) as usize);
+                let mut stream = resp.bytes_stream();
+                let mut stream_error = None;
+                while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
+                    match chunk {
+                        Ok(part) => {
+                            received += part.len() as u64;
+                            buf.extend_from_slice(&part);
+                            // 每 150ms 至多一次进度事件，避免高频 IPC 冲垮界面。
+                            if last_emit.elapsed().as_millis() >= 150 {
+                                last_emit = Instant::now();
+                                let elapsed = started.elapsed().as_secs_f64();
+                                let percent = if total > 0 {
+                                    (received as f64 / total as f64 * 100.0).min(100.0)
+                                } else {
+                                    0.0
+                                };
+                                emit(RuntimeInstallEvent::Progress {
+                                    runtime_id: "llamacpp".into(),
+                                    phase: "download".into(),
+                                    received,
+                                    total,
+                                    percent,
+                                    speed_bps: if elapsed > 0.0 { received as f64 / elapsed } else { 0.0 },
+                                });
+                            }
+                        }
+                        Err(e) => { stream_error = Some(e.to_string()); break; }
+                    }
+                }
+                if let Some(e) = stream_error {
+                    last_error = format!("读取安装包失败: {e}");
+                    continue;
+                }
+                if buf.is_empty() {
+                    last_error = "下载内容为空".into();
+                    continue;
+                }
+                // 收尾：明确推一次 100%，让用户看到「下载完成 → 解压」的转换。
+                emit(RuntimeInstallEvent::Progress {
+                    runtime_id: "llamacpp".into(),
+                    phase: "download".into(),
+                    received,
+                    total: if total > 0 { total } else { received },
+                    percent: 100.0,
+                    speed_bps: 0.0,
+                });
+                bytes = Some(buf);
+                break;
+            }
+            Ok(resp) => last_error = format!("HTTP {}", resp.status()),
+            Err(e) => last_error = e.to_string(),
+        }
+    }
+    let bytes = bytes.ok_or_else(|| {
+        AppError::Engine(format!(
+            "下载 llama.cpp 失败（直连{}代理均不可用）: {last_error}。可在运行时中心配置 GitHub 代理后重试",
+            if urls.len() > 1 { "与" } else { "" }
+        ))
+    })?;
+
+    emit(RuntimeInstallEvent::Progress {
+        runtime_id: "llamacpp".into(),
+        phase: "extract".into(),
+        received: 0,
+        total: 0,
+        percent: 0.0,
+        speed_bps: 0.0,
+    });
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or_default();
+    let tmp = std::env::temp_dir().join(format!("foru-llamacpp-{}-{nonce}", tag));
+    let archive = tmp.join(&asset);
+    let extract_dir = tmp.join("extract");
+    std::fs::create_dir_all(&extract_dir)
+        .map_err(|e| AppError::Engine(format!("创建临时目录失败: {e}")))?;
+    std::fs::write(&archive, &bytes)
+        .map_err(|e| AppError::Engine(format!("写入 llama.cpp 安装包失败: {e}")))?;
+    // 解压与拷贝是同步 IO + 子进程，放阻塞线程池，避免占住 tokio worker。
+    let archive_copy = archive.clone();
+    let extract_copy = extract_dir.clone();
+    let install_copy = install_dir.clone();
+    let binary = tokio::task::spawn_blocking(move || {
+        let is_zip = asset.ends_with(".zip");
+        let status = if is_zip {
+            // Windows 用 PowerShell Expand-Archive；macOS/Linux 的 unzip 也能解 zip。
+            #[cfg(windows)]
+            {
+                std::process::Command::new("powershell")
+                    .args(["-NoProfile", "-Command", "Expand-Archive",
+                        "-Force", "-Path"])
+                    .arg(&archive_copy)
+                    .arg("-DestinationPath")
+                    .arg(&extract_copy)
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::piped())
+                    .status()
+            }
+            #[cfg(not(windows))]
+            {
+                std::process::Command::new("unzip")
+                    .arg("-o").arg(&archive_copy).arg("-d").arg(&extract_copy)
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::piped())
+                    .status()
+            }
+        } else {
+            std::process::Command::new("tar")
+                .arg("-xzf").arg(&archive_copy).arg("-C").arg(&extract_copy)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .status()
+        }
+        .map_err(|e| AppError::Engine(format!("解压 llama.cpp 失败: {e}")))?;
+        if !status.success() {
+            return Err(AppError::Engine("解压 llama.cpp 失败，请检查下载是否完整后重试".into()));
+        }
+        copy_llamacpp_bundle(&extract_copy, &install_copy)
+    })
+    .await
+    .map_err(|e| AppError::Engine(format!("解压 llama.cpp 任务失败: {e}")))??;
+    let _ = std::fs::remove_dir_all(&tmp);
+    // 写入安装标记：某些环境（动态库路径、企业安全软件拦截子进程）下，
+    // 直接跑 `--version` 会失败，探测只能拿到空串。标记文件让「下载后版本
+    // 还是显示未知」不再发生——它记录的是我们刚刚装下去的确切版本。
+    let _ = std::fs::write(install_dir.join("version.txt"), tag.as_bytes());
+    invalidate_runtime_probe("llamacpp");
+    emit(RuntimeInstallEvent::Done {
+        runtime_id: "llamacpp".into(),
+        version: tag,
+    });
+    Ok(binary)
+}
+
+/// 读取安装时写入的版本标记（bNNNN）。探测 `--version` 失败时的兜底来源。
+pub fn llamacpp_installed_tag(data_dir: &Path) -> String {
+    std::fs::read_to_string(data_dir.join("runtime/llama/version.txt"))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
 }
 
 /// 确保 mistral.rs 可用：缺失时按运行时中心配置自动安装。
@@ -1234,9 +1577,18 @@ pub fn runtime_version(id: &str, data_dir: &Path) -> String {
         )
     };
     match id {
-        "llamacpp" => runtime_path(id, data_dir)
-            .map(|p| run_version(&p, &["--version"]))
-            .unwrap_or_default(),
+        "llamacpp" => {
+            let live = runtime_path(id, data_dir)
+                .map(|p| run_version(&p, &["--version"]))
+                .unwrap_or_default();
+            if live.is_empty() {
+                // 子进程可能因动态库/沙箱限制失败；回退到安装时写入的标记，
+                // 避免「明明装了 b13358 却显示版本未知」。
+                llamacpp_installed_tag(data_dir)
+            } else {
+                live
+            }
+        }
         "mistralrs" => runtime_path(id, data_dir)
             .map(|p| run_version(&p, &["--version"]))
             .unwrap_or_default(),
@@ -1322,9 +1674,183 @@ async fn runtime_version_live(id: &str, data_dir: &Path) -> String {
         .unwrap_or_default()
 }
 
+/// llama.cpp 可安装版本列表的进程内缓存。
+/// GitHub Releases JSON API 未认证时每小时仅 60 次，频繁点「检查更新」会触发限流，
+/// 这正是「检查更新一直转圈」的根因。改用 releases.atom（静态、无 API 配额），
+/// 再叠一层 10 分钟缓存，打开运行时中心/展开版本列表都不会重复打网络。
+static LLAMACPP_VERSIONS_CACHE: OnceLock<Mutex<(Instant, Vec<RuntimeVersionOption>)>> =
+    OnceLock::new();
+const LLAMACPP_VERSIONS_TTL_SECS: u64 = 600;
+
+/// 从 GitHub releases.atom 解析 llama.cpp 版本列表。
+/// atom 每条 <entry> 形如：
+///   <title>b13359</title> … <updated>2026-12-16T03:15:01Z</updated>
+/// 只取 `bNNNN` 且构建号 >= 支持新模型门槛的条目，按构建号倒序，保留最近若干条。
+fn parse_llamacpp_atom(xml: &str) -> Vec<RuntimeVersionOption> {
+    let mut items: Vec<RuntimeVersionOption> = Vec::new();
+    for chunk in xml.split("<entry>").skip(1) {
+        let title = chunk
+            .split("<title>")
+            .nth(1)
+            .and_then(|rest| rest.split("</title>").next())
+            .unwrap_or("")
+            .trim();
+        let build = title
+            .strip_prefix('b')
+            .or_else(|| title.strip_prefix('B'))
+            .and_then(|digits| digits.parse::<u64>().ok());
+        let Some(build) = build else { continue };
+        if build < LLAMACPP_MIN_QWEN4_BUILD {
+            continue;
+        }
+        let released_at = chunk
+            .split("<updated>")
+            .nth(1)
+            .and_then(|rest| rest.split("</updated>").next())
+            .unwrap_or("")
+            .trim()
+            .chars()
+            .take(10) // 2026-12-16T03:15:01Z → 2026-12-16
+            .collect();
+        items.push(RuntimeVersionOption {
+            version: format!("b{build}"),
+            build,
+            released_at,
+        });
+    }
+    items.sort_by(|a, b| b.build.cmp(&a.build));
+    items.dedup_by(|a, b| a.build == b.build);
+    items.truncate(12);
+    items
+}
+
+/// 过滤掉「只有发布说明、预编译包尚未上传」的版本。
+///
+/// GitHub 的 atom feed 在 release 创建瞬间就出现条目，但二进制资产往往几分钟后
+/// 才上传完。实测 b13359/b13360 出现过「列表里有、点安装 404」。这里对每个候选
+/// 的资产 URL 做一次 HEAD（跟随代理、短超时），只保留返回成功或有重定向的版本。
+/// 全部失败（离线/代理不通）时返回原列表，交由安装阶段的错误提示兜底。
+async fn filter_installable_versions(
+    client: &reqwest::Client,
+    proxy: &str,
+    items: Vec<RuntimeVersionOption>,
+) -> Vec<RuntimeVersionOption> {
+    // 全被过滤（HEAD 被代理拦成 405 等）时退回原列表，交给安装阶段兜底报错。
+    let original = items.clone();
+    let mut handles = Vec::with_capacity(items.len());
+    for item in &items {
+        let Some(asset) = llamacpp_asset(&item.version) else {
+            handles.push(None);
+            continue;
+        };
+        let url = format!(
+            "https://github.com/ggml-org/llama.cpp/releases/download/{}/{asset}",
+            item.version
+        );
+        let candidates = github_download_urls(&url, proxy);
+        let client = client.clone();
+        handles.push(Some(tokio::spawn(async move {
+            for candidate in candidates {
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(RUNTIME_VERSION_CHECK_TIMEOUT_SECS),
+                    client.head(&candidate).send(),
+                )
+                .await
+                {
+                    // 200 直接有包；3xx 是 GitHub → objects.githubusercontent.com 的正常重定向。
+                    Ok(Ok(resp)) if resp.status().is_success() || resp.status().is_redirection() => {
+                        return true;
+                    }
+                    _ => continue,
+                }
+            }
+            false
+        })));
+    }
+    let mut result = Vec::new();
+    for (item, handle) in items.into_iter().zip(handles) {
+        let available = match handle {
+            Some(h) => h.await.unwrap_or(true), // 任务异常时保守保留，交由安装兜底
+            None => true,
+        };
+        if available {
+            result.push(item);
+        }
+    }
+    // 若全被过滤掉（例如 HEAD 被代理统一拦成 405），退回原列表，避免空列表。
+    if result.is_empty() {
+        return original;
+    }
+    result
+}
+
+/// 拉取 llama.cpp 实时版本列表（10 分钟缓存）。
+/// `client` 用 AppState 共享客户端；atom 走 github.com，可套用户配置的下载代理。
+pub async fn llamacpp_versions(client: &reqwest::Client) -> Vec<RuntimeVersionOption> {
+    let cache = LLAMACPP_VERSIONS_CACHE.get_or_init(|| Mutex::new((Instant::now(), Vec::new())));
+    {
+        if let Ok(guard) = cache.lock() {
+            let (fetched_at, items) = &*guard;
+            if !items.is_empty() && fetched_at.elapsed().as_secs() < LLAMACPP_VERSIONS_TTL_SECS {
+                return items.clone();
+            }
+        }
+    }
+
+    let proxy = runtime_config()
+        .read()
+        .ok()
+        .map(|c| c.github_proxy.clone())
+        .unwrap_or_default();
+    let atom_url = "https://github.com/ggml-org/llama.cpp/releases.atom";
+    for candidate in github_download_urls(atom_url, &proxy) {
+        let resp = match tokio::time::timeout(
+            std::time::Duration::from_secs(RUNTIME_VERSION_CHECK_TIMEOUT_SECS),
+            client.get(&candidate).send(),
+        )
+        .await
+        {
+            Ok(Ok(resp)) if resp.status().is_success() => resp,
+            _ => continue,
+        };
+        let Ok(xml) = resp.text().await else { continue };
+        let items = parse_llamacpp_atom(&xml);
+        if items.is_empty() {
+            continue;
+        }
+        // atom 会在预编译包上传前就列出 tag（实测 b13359/b13360 只有发布说明、
+        // 资产仍是 404）。逐个探测资产存在性，只把真正能装的展示给用户，
+        // 避免「点安装最新版 → HTTP 404」。12 个版本并发探测，短超时。
+        let items = filter_installable_versions(client, &proxy, items).await;
+        if items.is_empty() {
+            continue;
+        }
+        if let Ok(mut guard) = cache.lock() {
+            *guard = (Instant::now(), items.clone());
+        }
+        return items;
+    }
+    // 网络失败时退回缓存里的旧数据（过期总比空列表好，用户仍能看到版本并手动安装）。
+    cache
+        .lock()
+        .ok()
+        .map(|guard| guard.1.clone())
+        .unwrap_or_default()
+}
+
 /// 在线检查上游最新版本：GitHub Releases / PyPI JSON。
 /// 失败时返回空串，界面显示「检查失败」而不是误报「已是最新」。
 pub async fn check_latest(client: &reqwest::Client, id: &str) -> String {
+    // llama.cpp 走 releases.atom：GitHub JSON API 未认证限流会直接让「检查更新」失败/转圈，
+    // 且 latest 常是无二进制资产的源码版 v1.1.1。atom 里的 bNNNN 才是真正可安装的构建。
+    if id == "llamacpp" {
+        return llamacpp_versions(client)
+            .await
+            .into_iter()
+            .next()
+            .map(|v| v.version)
+            .unwrap_or_default();
+    }
     let urls: Vec<String> = match id {
         "mistralrs" => vec![
             "https://api.github.com/repos/EricLBuehler/mistral.rs/releases/latest".into(),
@@ -1346,9 +1872,9 @@ pub async fn check_latest(client: &reqwest::Client, id: &str) -> String {
     };
     for url in urls {
         // AppState.http 没有整体超时（下载大文件需要长连接），这里单独加短超时，
-        // 避免版本检查时界面长时间卡住。
+        // 避免版本检查时界面长时间卡住。版本检查只是一次 JSON 请求，用 4 秒即可。
         let resp = match tokio::time::timeout(
-            std::time::Duration::from_secs(RUNTIME_PROBE_TIMEOUT_SECS),
+            std::time::Duration::from_secs(RUNTIME_VERSION_CHECK_TIMEOUT_SECS),
             client.get(&url).send(),
         )
         .await
@@ -1368,7 +1894,11 @@ pub async fn check_latest(client: &reqwest::Client, id: &str) -> String {
             json.pointer("/info/version").and_then(|v| v.as_str())
         };
         if let Some(v) = version {
-            return v.trim().to_string();
+            let tag = v.trim().to_string();
+            if id == "llamacpp" {
+                return installable_llamacpp_tag(&tag);
+            }
+            return tag;
         }
     }
     String::new()
@@ -1377,6 +1907,77 @@ pub async fn check_latest(client: &reqwest::Client, id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_llamacpp_atom_returns_live_sorted_installable_versions() {
+        let xml = r#"<?xml version="1.0"?>
+<feed><title>llama.cpp Releases</title>
+<entry><id>b13359</id><updated>2026-12-16T03:15:01Z</updated><title>b13359</title></entry>
+<entry><id>v1.1.1</id><updated>2026-12-15T01:00:00Z</updated><title>v1.1.1</title></entry>
+<entry><id>b12728</id><updated>2026-11-01T01:00:00Z</updated><title>b12728</title></entry>
+<entry><id>b13358</id><updated>2026-12-15T10:00:00Z</updated><title>b13358</title></entry>
+</feed>"#;
+        let versions = parse_llamacpp_atom(xml);
+        // 源码版 v1.1.1 与低于 Qwen4 门槛的 b12728 都被过滤，按 build 倒序。
+        assert_eq!(versions.len(), 2);
+        assert_eq!(versions[0].version, "b13359");
+        assert_eq!(versions[0].released_at, "2026-12-16");
+        assert_eq!(versions[1].version, "b13358");
+    }
+
+    #[test]
+    fn llamacpp_tag_normalization_accepts_b_prefix_and_plain_digits() {
+        assert_eq!(normalize_llamacpp_tag(Some("b12728")), "b12728");
+        assert_eq!(normalize_llamacpp_tag(Some("12728")), "b12728");
+        assert_eq!(normalize_llamacpp_tag(Some("  B13000 ")), "b13000");
+        assert_eq!(normalize_llamacpp_tag(None), LLAMACPP_DEFAULT_TAG);
+        assert_eq!(normalize_llamacpp_tag(Some("")), LLAMACPP_DEFAULT_TAG);
+    }
+
+    #[test]
+    fn installable_llamacpp_tag_rejects_source_only_latest_release() {
+        // GitHub latest 现在是 v1.1.1，但 release 里只有 nightly-tag.txt，
+        // 拿它拼资产名会 404，必须回退到可安装基线。
+        assert_eq!(installable_llamacpp_tag("v1.1.1"), LLAMACPP_DEFAULT_TAG);
+        assert_eq!(installable_llamacpp_tag(" b12728 "), LLAMACPP_DEFAULT_TAG);
+        assert_eq!(installable_llamacpp_tag("b12973"), "b12973");
+        assert_eq!(installable_llamacpp_tag("B13358"), "b13358");
+    }
+
+    #[test]
+    fn llamacpp_asset_matches_current_platform_when_supported() {
+        // 支持的平台上能拼出资源名，且一定含 tag 与 bin 段；不支持的平台返回 None。
+        if let Some(asset) = llamacpp_asset("b12728") {
+            assert!(asset.starts_with("llama-b12728-bin-"));
+            assert!(asset.ends_with(".tar.gz") || asset.ends_with(".zip"));
+        } else {
+            assert!(llamacpp_platform_tag().is_none());
+        }
+    }
+
+    #[test]
+    fn copy_llamacpp_bundle_keeps_server_and_libs_together() {
+        let root = std::env::temp_dir().join(format!(
+            "foru-llamacpp-bundle-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let src = root.join("llama-b99999");
+        let dst = root.join("installed");
+        std::fs::create_dir_all(&src).unwrap();
+        let exe = if cfg!(windows) { "llama-server.exe" } else { "llama-server" };
+        std::fs::write(src.join(exe), b"fake-binary").unwrap();
+        let lib = if cfg!(windows) { "ggml.dll" } else { "libggml.dylib" };
+        std::fs::write(src.join(lib), b"fake-lib").unwrap();
+        let result = copy_llamacpp_bundle(&root, &dst).unwrap();
+        assert!(result.is_file(), "应返回安装后的可执行文件");
+        assert!(dst.join(exe).is_file());
+        assert!(dst.join(lib).is_file(), "依赖库必须与主程序同目录，@rpath 才能解析");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     /// mlx-vlm 版本比较：installed >= required 才算满足（按数字段逐段比较）。
 
@@ -1553,12 +2154,13 @@ mod tests {
     }
 
     #[test]
-    fn github_proxy_is_fallback_only() {
+    fn github_proxy_is_preferred_when_configured() {
         let url = "https://github.com/owner/repo/releases/download/v1/a.tar.gz";
         let urls = github_download_urls(url, "https://ghproxy.net");
         assert_eq!(urls.len(), 2);
-        assert_eq!(urls[0], url);
-        assert_eq!(urls[1], "https://ghproxy.net/github.com/owner/repo/releases/download/v1/a.tar.gz");
+        // 用户显式配置了代理说明直连不通：代理优先，避免先在直连上耗满超时。
+        assert_eq!(urls[0], "https://ghproxy.net/github.com/owner/repo/releases/download/v1/a.tar.gz");
+        assert_eq!(urls[1], url);
         assert_eq!(github_download_urls(url, "  ").len(), 1);
     }
 

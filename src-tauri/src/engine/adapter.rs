@@ -145,6 +145,8 @@ pub struct ChatReq<'a> {
     // ---- 可拓展采样参数：全部 Option 三态，None = 不写入 body，沿用模型默认 ----
     /// top_k（Ollama options.top_k / OpenAI 兼容 top_k）。
     pub top_k: Option<u32>,
+    /// min_p（相对最高概率的采样阈值；0.0 = 显式关闭）。
+    pub min_p: Option<f32>,
     /// presence_penalty（OpenAI 标准；Ollama options.presence_penalty）。
     pub presence_penalty: Option<f32>,
     /// frequency_penalty（OpenAI 标准；Ollama options.frequency_penalty）。

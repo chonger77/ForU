@@ -54,6 +54,8 @@ import type {
   ResolvedModel,
   RuntimeConfig,
   RuntimeInfo,
+  RuntimeInstallEvent,
+  RuntimeVersionOption,
   ServiceProbeResult,
   SessionConfig,
   SessionDetail,
@@ -487,8 +489,16 @@ export const ipc = {
   runtimeConfig: () => invoke<RuntimeConfig>('runtime_config_get'),
   saveRuntimeConfig: (config: RuntimeConfig) => invoke<RuntimeConfig>('runtime_config_set', { config }),
   runtimeCheckUpdates: () => invoke<RuntimeInfo[]>('runtime_check_updates'),
-  runtimeInstall: (id: string, version?: string) =>
-    invoke<RuntimeInfo>('runtime_install', { id, version: version ?? null }),
+  runtimeLlamacppVersions: () => invoke<RuntimeVersionOption[]>('runtime_llamacpp_versions'),
+  runtimeInstall: (
+    id: string,
+    version: string | undefined,
+    onEvent: (event: RuntimeInstallEvent) => void,
+  ) => {
+    const channel = new Channel<RuntimeInstallEvent>()
+    channel.onmessage = onEvent
+    return invoke<RuntimeInfo>('runtime_install', { id, version: version ?? null, onEvent: channel })
+  },
   runtimeProbeService: (id: string) => invoke<ServiceProbeResult>('runtime_probe_service', { id }),
   runtimeArchSupport: () => invoke<ArchSupport[]>('runtime_arch_support'),
 

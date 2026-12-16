@@ -21,6 +21,19 @@ export const TPS_WINDOW_MS = 3000
  *
  * 仅用于「生成中」的实时趋势；结束后一律以引擎返回的精确 token 数为准。
  */
+/**
+ * 仅用字符码范围判断，不调用正则：这是流式期每个 delta 都会走的热路径，
+ * `/[A-Za-z0-9]/.test(ch)` 会对单个字符走一遍正则引擎（含状态机初始化），
+ * 在高速输出下累积成可观的 JS 主线程开销。字符码直接比较无此成本。
+ */
+function isAsciiAlnum(cp: number): boolean {
+  return (
+    (cp >= 0x30 && cp <= 0x39) || // 0-9
+    (cp >= 0x41 && cp <= 0x5a) || // A-Z
+    (cp >= 0x61 && cp <= 0x7a)    // a-z
+  )
+}
+
 export function estimateTokens(text: string): number {
   if (!text) return 0
   let cjk = 0
@@ -34,7 +47,7 @@ export function estimateTokens(text: string): number {
       (cp >= 0xac00 && cp <= 0xd7af) ||
       (cp >= 0x3400 && cp <= 0x4dbf)
     ) cjk++
-    else if (/[A-Za-z0-9]/.test(ch)) asciiWord++
+    else if (isAsciiAlnum(cp)) asciiWord++
     else other++
   }
   return cjk * 0.9 + asciiWord * 0.28 + other * 0.3
@@ -85,6 +98,10 @@ export class ThroughputMeter {
   private endedAt: number | null = null
   private lastAt: number | null = null
   private samples: Sample[] = []
+  /** 滑动窗口头指针：prune 只推进它，不再 shift（shift 是 O(n) 搬移）。 */
+  private sampleHead = 0
+  /** 窗口内 token 数的累加和：instantaneous 直接取用，不再全量 reduce。 */
+  private windowSum = 0
   private chars = 0
   private total = 0
   private estimatedTotal = 0
@@ -109,6 +126,7 @@ export class ThroughputMeter {
     this.lastAt = now
     this.chunkCount++
     this.samples.push({ t: now, n: tokens })
+    this.windowSum += tokens
     this.prune(now)
     const inst = this.instantaneous(now)
     if (inst > this.peakRaw) this.peakRaw = inst
@@ -131,7 +149,7 @@ export class ThroughputMeter {
       this.peak = this.peakRaw
     }
     // 生成结束后瞬时速率不再有意义，清空窗口。
-    this.samples.length = 0
+    this.clearWindow()
   }
 
   /** 标记取消：冻结计时，保留已有统计。 */
@@ -139,7 +157,7 @@ export class ThroughputMeter {
     if (this.endedAt === null) {
       this.endedAt = this.lastAt ?? this.clock()
       if (this.startedAt === null) this.startedAt = this.endedAt
-      this.samples.length = 0
+      this.clearWindow()
     }
   }
 
@@ -159,17 +177,37 @@ export class ThroughputMeter {
     }
   }
 
+  /** 清空滑动窗口并复位头指针/累加和，避免复用时残留旧样本。 */
+  private clearWindow(): void {
+    this.samples.length = 0
+    this.sampleHead = 0
+    this.windowSum = 0
+  }
+
   private prune(now: number): void {
     const cutoff = now - TPS_WINDOW_MS
-    while (this.samples.length > 0 && this.samples[0].t < cutoff) this.samples.shift()
+    const samples = this.samples
+    let head = this.sampleHead
+    // 只推进头指针并从累加和中扣除过期样本；不再 shift 搬移整个数组。
+    while (head < samples.length && samples[head].t < cutoff) {
+      this.windowSum -= samples[head].n
+      head++
+    }
+    if (head === this.sampleHead) return
+    this.sampleHead = head
+    // 头指针走过一半就压缩一次：摊还后每次出窗仍是 O(1)，同时控制数组长度，
+    // 避免长时间高速输出（数千 token）让已过期样本无限堆积。
+    if (head * 2 >= samples.length) {
+      samples.splice(0, head)
+      this.sampleHead = 0
+    }
   }
 
   private instantaneous(now: number): number {
-    if (this.samples.length === 0) return 0
+    if (this.sampleHead >= this.samples.length) return 0
     // 用窗口左边界到 now 的真实跨度作为分母；首个样本后速率逐步收敛。
-    const span = Math.max(now - this.samples[0].t, 250)
-    const sum = this.samples.reduce((acc, s) => acc + s.n, 0)
-    return (sum / span) * 1000
+    const span = Math.max(now - this.samples[this.sampleHead].t, 250)
+    return (this.windowSum / span) * 1000
   }
 }
 

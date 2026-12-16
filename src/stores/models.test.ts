@@ -1,15 +1,18 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-const { startDownloadMock, toastMock } = vi.hoisted(() => ({
+const { startDownloadMock, toastMock, modelScanMock } = vi.hoisted(() => ({
   startDownloadMock: vi.fn(),
   toastMock: vi.fn(),
+  modelScanMock: vi.fn(async () => []),
 }))
 
 vi.mock('../lib/ipc', () => ({
   ipc: {
     activeDownloads: async () => [],
+    models: () => modelScanMock(),
+    scanModels: () => modelScanMock(),
     modelList: async () => [],
-    modelScan: async () => [],
+    modelScan: () => modelScanMock(),
     modelCatalog: async () => [],
     modelRecommend: async () => ({ recommended: null, usableGb: 0, recommendedTierGb: 0 }),
     modelExternal: async () => ({ ollama: [], lmstudio: [] }),
@@ -83,5 +86,46 @@ describe('下载任务列表：重新下载就地重跑', () => {
     expect(rows[0].received).toBe(0)
     // 重新下载期间不应再挂着「已下载」标记
     expect(rows[0].modelId).toBeUndefined()
+  })
+})
+
+describe('本地模型刷新：打开选择模型面板走同一套扫描链路', () => {
+  beforeEach(() => {
+    toastMock.mockReset()
+    modelScanMock.mockReset()
+    modelScanMock.mockResolvedValue([])
+    useModelsStore.setState({ local: [], downloads: {} } as never)
+  })
+
+  it('syncAndRefreshLocal 扫描磁盘并把结果写入 local 列表', async () => {
+    const fresh = [
+      { id: 'local:new.gguf', name: 'new.gguf', source: 'local', path: '/m/new.gguf',
+        sizeBytes: 1024, format: 'gguf', modifiedMs: 1 },
+    ]
+    modelScanMock.mockResolvedValue(fresh as never)
+
+    const ok = await useModelsStore.getState().syncAndRefreshLocal()
+
+    expect(ok).toBe(true)
+    expect(modelScanMock).toHaveBeenCalledTimes(1)
+    expect(useModelsStore.getState().local).toHaveLength(1)
+    expect(useModelsStore.getState().local[0].id).toBe('local:new.gguf')
+  })
+
+  it('扫描失败时返回 false 并兜底读取现有库，不让列表空白', async () => {
+    modelScanMock.mockRejectedValueOnce(new Error('scan failed'))
+    modelScanMock.mockResolvedValueOnce([
+      { id: 'local:old.gguf', name: 'old.gguf', source: 'local', path: '/m/old.gguf',
+        sizeBytes: 2048, format: 'gguf', modifiedMs: 1 },
+    ] as never)
+
+    const ok = await useModelsStore.getState().syncAndRefreshLocal()
+
+    expect(ok).toBe(false)
+    expect(toastMock).toHaveBeenCalled()
+    // refreshLocal() 异步兜底：等待微任务让其 set 落地。
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(useModelsStore.getState().local[0].id).toBe('local:old.gguf')
   })
 })

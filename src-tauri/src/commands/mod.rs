@@ -95,8 +95,12 @@ pub async fn engine_stop(state: State<'_, AppState>) -> AppResult<()> {
 /// 返回被回收的残留进程数量，便于前端提示用户。
 #[tauri::command]
 pub async fn engine_stop_all(state: State<'_, AppState>) -> AppResult<usize> {
-    state.engine.unload().await?;
+    // 先回收残留进程：这才是「一键关停」的主要目的（watchdog 重建、多实例
+    // 遗留的进程都拿不到）。不能因为当前槽位的卸载失败就跳过回收——残留
+    // 进程照样占着几 GB 内存。
+    let unload_result = state.engine.unload().await;
     let reaped = crate::engine::reaper::reap_all_owned(&state.paths.data_dir);
+    unload_result?;
     Ok(reaped)
 }
 

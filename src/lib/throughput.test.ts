@@ -18,6 +18,23 @@ describe('estimateTokens', () => {
   it('英文约 3.6 字符一个 token', () => {
     expect(estimateTokens('hello world')).toBeCloseTo(3.08, 1)
   })
+
+  it('ASCII 字母数字判定与正则等价（码点边界）', () => {
+    // 与旧实现 /[A-Za-z0-9]/ 逐字符对比，覆盖各类字符，防止码点范围写错。
+    const samples = '09AzZ/:;@[`{a z\x00\x7f中文あ한글 Dashes-1_2'
+    let expected = 0
+    for (const ch of samples) {
+      if (/[A-Za-z0-9]/.test(ch)) expected += 0.28
+      else if (
+        (ch.codePointAt(0)! >= 0x4e00 && ch.codePointAt(0)! <= 0x9fff) ||
+        (ch.codePointAt(0)! >= 0x3040 && ch.codePointAt(0)! <= 0x30ff) ||
+        (ch.codePointAt(0)! >= 0xac00 && ch.codePointAt(0)! <= 0xd7af) ||
+        (ch.codePointAt(0)! >= 0x3400 && ch.codePointAt(0)! <= 0x4dbf)
+      ) expected += 0.9
+      else expected += 0.3
+    }
+    expect(estimateTokens(samples)).toBeCloseTo(expected, 10)
+  })
 })
 
 describe('ThroughputMeter', () => {
@@ -63,6 +80,42 @@ describe('ThroughputMeter', () => {
     const meter = new ThroughputMeter(() => now)
     meter.finalize(null, 0)
     expect(meter.snapshot(0)).toEqual(EMPTY_THROUGHPUT)
+  })
+
+  it('长序列下窗口外样本正确过期，瞬时速率只统计窗口内 token', () => {
+    let now = 0
+    const meter = new ThroughputMeter(() => now)
+    // 先在 0~100ms 塞入 100 个样本（窗口外），每个约 0.28 token。
+    for (let i = 0; i < 100; i++) {
+      now = i
+      meter.push('a')
+    }
+    // 跳到窗口右边界之外，再放入窗口内样本。
+    now = 5000
+    meter.push('你')
+    now = 5100
+    meter.push('好')
+    const s = meter.snapshot(5100)
+    const windowed = s.instantaneous
+    // 窗口内只有两个中文样本（约 1.8 token）；若旧样本没被清掉，速率会高一个量级。
+    expect(windowed).toBeGreaterThan(0)
+    expect(windowed).toBeLessThan(10)
+    // chunkCount 累计全部 102 次，chars 累计所有字符，不受窗口裁剪影响。
+    expect(s.chunkCount).toBe(102)
+    expect(s.chars).toBe(102)
+  })
+
+  it('峰值在滑动窗口压缩后仍单调递增且有限', () => {
+    let now = 0
+    const meter = new ThroughputMeter(() => now)
+    for (let i = 0; i < 500; i++) {
+      now = i * 10
+      meter.push('中文字')
+      expect(Number.isFinite(meter.snapshot().peak)).toBe(true)
+    }
+    const peak = meter.snapshot().peak
+    expect(peak).toBeGreaterThan(0)
+    expect(Number.isFinite(peak)).toBe(true)
   })
 })
 

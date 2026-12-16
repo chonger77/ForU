@@ -47,22 +47,31 @@ impl OllamaAdapter {
     }
 
     /// 当前驻留内存的模型（`/api/ps`），用于精确卸载，避免整机内存被占用。
-    pub async fn running_models(http: &reqwest::Client, base_url: &str) -> Vec<String> {
-        let Ok(resp) = http
+    ///
+    /// 「查不到」与「没有驻留模型」必须区分开：前者说明 Ollama 没响应，
+    /// 这时对外报「已释放 0 个模型、全部成功」就是在骗用户——内存可能压根
+    /// 没释放过。
+    pub async fn running_models(
+        http: &reqwest::Client,
+        base_url: &str,
+    ) -> AppResult<Vec<String>> {
+        let resp = http
             .get(format!("{base_url}/api/ps"))
             .timeout(std::time::Duration::from_millis(1500))
             .send()
             .await
-        else {
-            return Vec::new();
-        };
+            .map_err(|e| AppError::Engine(format!("查询 Ollama 驻留模型失败：{e}")))?;
         if !resp.status().is_success() {
-            return Vec::new();
+            return Err(AppError::Engine(format!(
+                "查询 Ollama 驻留模型失败（{}）",
+                resp.status()
+            )));
         }
-        let Ok(value) = resp.json::<Value>().await else {
-            return Vec::new();
-        };
-        value
+        let value = resp
+            .json::<Value>()
+            .await
+            .map_err(|e| AppError::Engine(format!("解析 Ollama 驻留模型列表失败：{e}")))?;
+        Ok(value
             .get("models")
             .and_then(|v| v.as_array())
             .map(|arr| {
@@ -75,7 +84,7 @@ impl OllamaAdapter {
                     })
                     .collect()
             })
-            .unwrap_or_default()
+            .unwrap_or_default())
     }
 
     /// 立即卸载一个驻留模型：`keep_alive: 0` 是 Ollama 官方的卸载方式。
@@ -88,25 +97,55 @@ impl OllamaAdapter {
             return Ok(());
         }
         let body = json!({ "model": model, "keep_alive": 0, "prompt": "" });
-        let _ = http
+        let resp = http
             .post(format!("{base_url}/api/generate"))
             .json(&body)
             .timeout(std::time::Duration::from_secs(8))
             .send()
-            .await;
-        Ok(())
+            .await
+            .map_err(|e| AppError::Engine(format!("卸载 Ollama 模型失败：{e}")))?;
+        // 必须看状态码：此前无论请求成败都返回 Ok(())，于是「停止引擎」
+        // 永远显示成功，但权重其实还留在 Ollama 守护进程里，内存没释放。
+        // 404 = 模型已经不在驻留列表里，视为已卸载。
+        let status = resp.status();
+        if status.is_success() || status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(());
+        }
+        let text = resp.text().await.unwrap_or_default();
+        Err(AppError::Engine(format!(
+            "卸载 Ollama 模型失败（{status}）：{}",
+            text.trim()
+        )))
     }
 
-    /// 卸载全部驻留模型，返回卸载数量。
-    pub async fn unload_all(http: &reqwest::Client, base_url: &str) -> AppResult<usize> {
-        let models = Self::running_models(http, base_url).await;
-        let mut count = 0;
+    /// 卸载全部驻留模型，返回卸载结果。
+    ///
+    /// 单个模型卸载失败不能中断整轮清扫：否则后面的驻留模型永远不会被卸载，
+    /// 而用户看到的还是「已卸载 0 个模型」。失败的逐个记日志，**并一并返回给
+    /// 调用方**——只写日志的话，用户点了「停止服务」却看不到权重其实还占着内存。
+    pub async fn unload_all(http: &reqwest::Client, base_url: &str) -> AppResult<UnloadReport> {
+        let models = Self::running_models(http, base_url).await?;
+        let mut report = UnloadReport::default();
         for model in &models {
-            Self::unload_model(http, base_url, model).await?;
-            count += 1;
+            match Self::unload_model(http, base_url, model).await {
+                Ok(()) => report.unloaded += 1,
+                Err(err) => {
+                    log::warn!("卸载 Ollama 模型 {model} 失败: {}", err.message());
+                    report.failures.push(format!("{model}：{}", err.message()));
+                }
+            }
         }
-        Ok(count)
+        Ok(report)
     }
+}
+
+/// 卸载全部驻留模型的结果。
+#[derive(Debug, Clone, Default)]
+pub struct UnloadReport {
+    /// 成功卸载的模型数量。
+    pub unloaded: usize,
+    /// 卸载失败的模型及原因（用户可见，不能只写日志）。
+    pub failures: Vec<String>,
 }
 
 /// 把 Ollama 外部服务的连接类错误翻译成中文可操作提示。
@@ -393,7 +432,12 @@ impl EngineAdapter for OllamaAdapter {
                 )));
             }
             while let Some(pos) = buffer.find('\n') {
-                let line: String = buffer.drain(..pos + 1).collect();
+                // split_off 一次 memcpy 换出这一行；drain(..).collect() 是逐字符
+                // 拷贝，在解码热路径上每行都要走一遍。
+                let line: String = {
+                    let tail = buffer.split_off(pos + 1);
+                    std::mem::replace(&mut buffer, tail)
+                };
                 if consume_ollama_line(
                     &line,
                     &mut done,
@@ -519,6 +563,9 @@ fn build_chat_body_with_stream(
     // 可拓展采样参数：Ollama 把它们都放在 options 对象里。
     if let Some(top_k) = req.top_k {
         options.insert("top_k".into(), json!(top_k));
+    }
+    if let Some(v) = req.min_p {
+        options.insert("min_p".into(), json!(v));
     }
     if let Some(v) = req.presence_penalty {
         options.insert("presence_penalty".into(), json!(v));

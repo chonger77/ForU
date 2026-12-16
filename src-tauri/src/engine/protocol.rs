@@ -29,14 +29,25 @@ const CONTROL_MARKERS: &[&str] = &[
     "<｜begin▁of▁sentence｜>",
 ];
 
+/// 全部思考标签（开场 + 闭合），常量数组。
+///
+/// tag_prefix_suffix_len 在**每个 delta** 上都会调用一次；此前它每次都新建
+/// 一个 Vec 再收集 8 个标签——纯浪费的堆分配，出现在解码热路径上。
+const ALL_TAGS: [&str; 8] = [
+    "<thinking>",
+    "</thinking>",
+    "<think>",
+    "</think>",
+    "＜thinking＞",
+    "＜/thinking＞",
+    "＜think＞",
+    "＜/think＞",
+];
+
 /// 尾部有多少字节仍可能是某个标签的开头：只保留这部分继续等下一块，
 /// 其余文字立即交出去，避免正常回答被无谓缓冲到流结束。
 fn tag_prefix_suffix_len(text: &str) -> usize {
-    let tags: Vec<&str> = THINK_PAIRS
-        .iter()
-        .flat_map(|(open, close)| [*open, *close])
-        .collect();
-    let max_tag = tags.iter().map(|tag| tag.len()).max().unwrap_or(0);
+    let max_tag = ALL_TAGS.iter().map(|tag| tag.len()).max().unwrap_or(0);
     let mut pos = text.len().saturating_sub(max_tag.saturating_sub(1));
     while pos < text.len() && !text.is_char_boundary(pos) {
         pos += 1;
@@ -44,7 +55,7 @@ fn tag_prefix_suffix_len(text: &str) -> usize {
     let mut keep = 0;
     while pos < text.len() {
         let suffix = &text[pos..];
-        if tags.iter().any(|tag| tag.starts_with(suffix)) {
+        if ALL_TAGS.iter().any(|tag| tag.starts_with(suffix)) {
             keep = text.len() - pos;
         }
         pos += 1;
@@ -133,7 +144,13 @@ impl Reasoner {
         }
         let cut = self.pending.len() - tag_prefix_suffix_len(&self.pending);
         if cut > 0 {
-            let flush: String = self.pending.drain(..cut).collect();
+            // split_off 一次 memcpy 换出前缀；drain(..).collect() 是逐字符拷贝
+            // （String 的 Extend<char> 每次 push 一个字符并做边界检查），
+            // 这段在每个 delta 上都要走一遍。
+            let flush: String = {
+                let tail = self.pending.split_off(cut);
+                std::mem::replace(&mut self.pending, tail)
+            };
             if self.close.is_some() {
                 thinking.push_str(&flush);
             } else {

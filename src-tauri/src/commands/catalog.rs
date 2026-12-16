@@ -1,5 +1,7 @@
 //! 在线模型目录与外部服务控制命令。
 
+use std::collections::HashSet;
+
 use tauri::{AppHandle, State};
 
 use crate::engine::{catalog, compat};
@@ -44,6 +46,79 @@ fn downloadable_variants(
     } else {
         (format, variants)
     }
+}
+
+/// 把完整的 GGUF 分片集归为单个可选变体。
+///
+/// HF 上同一量化常被拆成 `-00001-of-00002.gguf` / `-00002-of-00002.gguf`，
+/// 旧逻辑按文件逐条列出，用户会看到两行同名量化、体积各算一半，勾选时还容易
+/// 只下其中一片。这里按「目录 + 去掉分片后缀的规范名 + 分片总数」归组，
+/// 只有序号连续且集齐所有分片时才合并；缺片的仓库仍逐文件展示。
+/// 返回的顺序与原始 variants 中首次出现的位置一致。
+fn group_gguf_variants(
+    variants: &[String],
+    sizes: &[Option<u64>],
+) -> (Vec<String>, Vec<Vec<String>>, Vec<Option<u64>>) {
+    let mut acc: Vec<(String, usize, Vec<(usize, usize, String)>)> = Vec::new();
+    for (position, path) in variants.iter().enumerate() {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let Some((stem, index, total)) = crate::infra::scanner::gguf_split_info(name) else {
+            continue;
+        };
+        let dir = &path[..path.len() - name.len()];
+        let key = format!("{dir}|{stem}");
+        if let Some(found) = acc.iter_mut().find(|(key_found, total_found, _)| {
+            *key_found == key && *total_found == total
+        }) {
+            found.2.push((index, position, path.clone()));
+        } else {
+            acc.push((key, total, vec![(index, position, path.clone())]));
+        }
+    }
+
+    let mut complete: Vec<(usize, Vec<String>, Vec<usize>)> = Vec::new();
+    for (_, total, mut members) in acc {
+        members.sort_by_key(|(index, _, _)| *index);
+        let full = members.len() == total
+            && members
+                .iter()
+                .enumerate()
+                .all(|(slot, (index, _, _))| *index == slot + 1);
+        if !full {
+            continue;
+        }
+        complete.push((
+            members[0].1,
+            members.iter().map(|(_, _, path)| path.clone()).collect(),
+            members.iter().map(|(_, position, _)| *position).collect(),
+        ));
+    }
+    complete.sort_by_key(|(first, _, _)| *first);
+    let grouped_positions: HashSet<usize> = complete
+        .iter()
+        .flat_map(|(_, _, positions)| positions.iter().copied())
+        .collect();
+
+    let mut representatives = Vec::with_capacity(variants.len());
+    let mut groups: Vec<Vec<String>> = Vec::with_capacity(variants.len());
+    let mut group_sizes = Vec::with_capacity(variants.len());
+    for (position, path) in variants.iter().enumerate() {
+        if let Some((_, files, positions)) = complete.iter().find(|(first, _, _)| *first == position) {
+            let size = if positions.iter().all(|index| sizes[*index].is_some()) {
+                Some(positions.iter().map(|index| sizes[*index].unwrap_or(0)).sum())
+            } else {
+                None
+            };
+            representatives.push(files[0].clone());
+            groups.push(files.clone());
+            group_sizes.push(size);
+        } else if !grouped_positions.contains(&position) {
+            representatives.push(path.clone());
+            groups.push(vec![path.clone()]);
+            group_sizes.push(sizes[position]);
+        }
+    }
+    (representatives, groups, group_sizes)
 }
 
 /// 粘贴模型链接 → 解析出来源/仓库/文件，列出可下载变体并判定本机是否支持。
@@ -149,7 +224,7 @@ pub async fn catalog_resolve(
         reason = issue;
     }
     // variants 可能只包含 bundle 子集，按路径查回体积，保证与 files 严格一一对应。
-    let file_sizes: Vec<Option<u64>> = variants
+    let mut file_sizes: Vec<Option<u64>> = variants
         .iter()
         .map(|variant| {
             entries
@@ -158,6 +233,20 @@ pub async fn catalog_resolve(
                 .and_then(|entry| entry.size_bytes)
         })
         .collect();
+
+    // GGUF 分片归组：一个量化档位（含 N 个分片）只占一个变体，
+    // 体积按整组相加，下载时再把 file_groups[i] 里的分片全部取回同一目录。
+    let (grouped_variants, file_groups, grouped_sizes) = if format == "gguf" {
+        group_gguf_variants(&variants, &file_sizes)
+    } else {
+        (
+            variants.clone(),
+            variants.iter().map(|path| vec![path.clone()]).collect(),
+            file_sizes.clone(),
+        )
+    };
+    variants = grouped_variants;
+    file_sizes = grouped_sizes;
 
     // 运行难度预估（类似 LM Studio）：GGUF 的每个变体是独立权重，逐个评估；
     // MLX / safetensors / ONNX 是多分片目录，分片相加后作为一份权重整体评估。
@@ -192,6 +281,7 @@ pub async fn catalog_resolve(
     let variants: Vec<String> = order.iter().map(|&index| variants[index].clone()).collect();
     let file_sizes: Vec<Option<u64>> = order.iter().map(|&index| file_sizes[index]).collect();
     let fitness: Vec<_> = order.iter().map(|&index| fitness[index].clone()).collect();
+    let file_groups: Vec<Vec<String>> = order.iter().map(|&index| file_groups[index].clone()).collect();
 
     // 主模型推荐：量化档位优先 + 体积，跳过明显放不下的变体（投影不算主模型）。
     let mut runnable_indices: Vec<usize> = variants
@@ -278,8 +368,13 @@ pub async fn catalog_resolve(
             )
         })
         .map(|detail| detail.path.clone());
+    // 推荐的如果是分片变体，组内每个分片都标「推荐」，明细页不会只标其中一片。
+    let recommended_group_files: HashSet<String> = recommended_main_index
+        .and_then(|index| file_groups.get(index))
+        .map(|files| files.iter().cloned().collect())
+        .unwrap_or_default();
     for detail in &mut file_details {
-        detail.recommended = recommended_main.as_deref() == Some(detail.path.as_str())
+        detail.recommended = recommended_group_files.contains(&detail.path)
             || recommended_draft.as_deref() == Some(detail.path.as_str())
             || recommended_projector.as_deref() == Some(detail.path.as_str());
     }
@@ -299,6 +394,7 @@ pub async fn catalog_resolve(
         // 默认选中推荐的主模型，而不是排序后的第一个（可能是不合适的量化）。
         file: recommended_main.or_else(|| variants.first().cloned()),
         files: variants,
+        file_groups,
         file_sizes,
         fitness,
         file_details,
@@ -541,7 +637,27 @@ pub async fn embedding_check(state: State<'_, AppState>, model: String) -> AppRe
 
 #[cfg(test)]
 mod tests {
-    use super::{build_recommendation, downloadable_variants, draft_quant_rank, main_quant_rank};
+    use super::{
+        build_recommendation, downloadable_variants, draft_quant_rank, group_gguf_variants,
+        main_quant_rank,
+    };
+
+    #[test]
+    fn gguf_shards_become_one_variant_with_all_files_and_total_size() {
+        // 仅测试夹具：产品逻辑按文件名模式通用归组，不含任何硬编码模型名。
+        let variants = vec![
+            "UD-IQ2_XXS/model-IQ2_XXS-00001-of-00002.gguf".to_string(),
+            "UD-IQ2_XXS/model-IQ2_XXS-00002-of-00002.gguf".to_string(),
+            "UD-Q4_K_M/model-Q4_K_M.gguf".to_string(),
+        ];
+        let sizes = vec![Some(100), Some(20), Some(60)];
+        let (representatives, groups, group_sizes) = group_gguf_variants(&variants, &sizes);
+
+        assert_eq!(representatives, vec![variants[0].clone(), variants[2].clone()]);
+        assert_eq!(groups[0], vec![variants[0].clone(), variants[1].clone()]);
+        assert_eq!(groups[1], vec![variants[2].clone()]);
+        assert_eq!(group_sizes, vec![Some(120), Some(60)]);
+    }
 
     #[test]
     fn recommendation_prefers_balanced_quant_and_explains_f16_bf16() {

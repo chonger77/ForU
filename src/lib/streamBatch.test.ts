@@ -135,4 +135,42 @@ describe('CommitBuffer', () => {
     expect(emitted).toEqual(['first', 'second'])
     buffer.dispose()
   })
+
+  it('immediate 的首个增量立刻提交，不等合并窗口', () => {
+    vi.useFakeTimers()
+    const emitted: string[] = []
+    const buffer = new CommitBuffer<string>({
+      delayMs: 32,
+      emit: (value) => emitted.push(value),
+    })
+
+    // 首字是用户最敏感的一帧：不能让它再等一个 32ms 的合并窗口。
+    buffer.commit('首', { immediate: true })
+    expect(emitted).toEqual(['首'])
+    expect(buffer.hasPending).toBe(false)
+
+    // 之后的增量仍走合并窗口，不破坏批处理。
+    buffer.commit('首字')
+    buffer.commit('首字加')
+    expect(emitted).toEqual(['首'])
+    vi.advanceTimersByTime(32)
+    expect(emitted).toEqual(['首', '首字加'])
+    buffer.dispose()
+  })
+
+  it('immediate 提交会顺带清掉已排定的定时器，不会重复提交', () => {
+    vi.useFakeTimers()
+    const emitted: string[] = []
+    const buffer = new CommitBuffer<string>({
+      delayMs: 32,
+      emit: (value) => emitted.push(value),
+    })
+
+    buffer.commit('a')
+    buffer.commit('ab', { immediate: true })
+    expect(emitted).toEqual(['ab'])
+    vi.advanceTimersByTime(1000)
+    expect(emitted).toEqual(['ab'])
+    buffer.dispose()
+  })
 })

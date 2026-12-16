@@ -27,6 +27,16 @@ export interface ChatSummaryRecord {
 
 export interface MessageRecord {
   id: string
+  /**
+   * 前端渲染键（可选，仅前端产生）。
+   *
+   * 流式占位气泡先用本地 id（local-assistant-xxx），生成结束后后端会把它换成
+   * 落库主键。业务 id 变化是必须的（后续编辑/删除/重发都靠它），但拿它当
+   * React key 会让整颗气泡在生成结束的瞬间被卸载重建：Markdown 子树、工具
+   * 卡片、思考块全部重来一遍，虚拟列表的测量缓存也跟着失效。
+   * 这个字段在生成结束前后保持不变，专门用作 React key。
+   */
+  localKey?: string
   sessionId: string
   role: 'user' | 'assistant' | 'system' | 'tool'
   content: string
@@ -98,6 +108,7 @@ export interface SessionConfig {
   agentAutoApprove: boolean
   /** 可拓展采样参数：undefined/0 = 跟随全局；其余为会话级覆盖。 */
   topK?: number
+  minP?: number | null
   presencePenalty?: number | null
   frequencyPenalty?: number | null
   repeatPenalty?: number | null
@@ -195,8 +206,11 @@ export interface ResolvedModel {
   repo: string
   revision: string
   file: string | null
+  /** 可选变体列表：GGUF 分片组的首片只占一项。 */
   files: string[]
-  /** 与 files 一一对应的单文件体积（字节）；平台未提供时为 null。 */
+  /** 与 files 一一对应的实际仓库文件；分片变体包含全部分片。 */
+  fileGroups?: string[][]
+  /** 与 files 一一对应的变体总体积（分片为合计）；平台未提供时为 null。 */
   fileSizes?: (number | null)[]
   /** 与 files 一一对应的运行难度评估。 */
   fitness?: FitAssessment[]
@@ -311,6 +325,8 @@ export interface EngineStatus {
   draft?: boolean
   /** 本次加载是否启用了极速模式（更大 batch / 一次性读入内存）。 */
   turbo?: boolean
+  /** 本次加载实际下发的 --n-gpu-layers；null/缺省 = 不适用或未加载；-2 = 自动 fit。 */
+  gpuLayers?: number | null
   /** 加载阶段序号（0 起）；配合 loadingTotal 画分段进度条。 */
   loadingStage?: number | null
   /** 加载阶段总数。 */
@@ -352,6 +368,18 @@ export interface AppSettings {
   thinkingEnabled: boolean
   /** 极速模式（实验性）：加大 llama.cpp batch、一次性读入内存（--load-mode none）；失败自动回退。 */
   turboMode?: boolean
+  /** llama.cpp 权重加载模式；auto/mmap 允许按需换页，权重大于物理内存也能加载。 */
+  llamaLoadMode?: 'auto' | 'mmap' | 'none' | 'mlock' | 'mmap+mlock' | 'dio'
+  /** llama.cpp 张量懒加载；on 需要 mmap。 */
+  llamaLazyMode?: 'auto' | 'on' | 'off'
+  /** 卸载到 GPU/Metal 的层数；0 = 纯 CPU，99 = 全部。 */
+  llamaGpuLayers?: number
+  /** -ot 张量缓冲覆盖，例如 per_layer_token_embd=CPU。 */
+  llamaTensorOverrides?: string
+  /** --n-cpu-moe：MoE 模型留在 CPU 的专家层数；0 = 交给 llama.cpp 自动。 */
+  llamaNCpuMoe?: number
+  /** 附加 llama-server 启动参数，例如 --temp 1.0 --min-p 0.01。 */
+  llamaExtraArgs?: string
   /** 内置联网搜索总开关。开启后模型可自动调用 web_search。 */
   searchEnabled: boolean
   /** 搜索来源。 */
@@ -402,6 +430,8 @@ export interface AppSettings {
   closeAction: 'hide' | 'quit'
   /** 可拓展采样参数（仅在 custom 模式生效；0/null/空 = 不覆盖模型默认）。 */
   topK: number
+  /** min_p：相对最高概率的采样阈值；null = 不覆盖。 */
+  minP: number | null
   presencePenalty: number | null
   frequencyPenalty: number | null
   repeatPenalty: number | null
@@ -433,6 +463,8 @@ export interface ServiceStatus {
   running: boolean
   /** 可执行的启动命令或 App 路径。 */
   launchHint: string | null
+  /** 停止服务时的结果提示（例如驻留模型卸载失败，权重可能仍占用内存）。 */
+  message?: string | null
 }
 
 /** MCP 服务器配置：用户显式添加的本地 stdio 工具服务。 */
@@ -593,6 +625,21 @@ export interface SwitchTarget {
   forceReload?: boolean | null
   /** 加载时手动指定的上下文窗口（仅 GGUF / 内置 llama.cpp 生效）；空 = 自动。 */
   ctxOverride?: number | null
+  /** 本次加载专用的 llama.cpp 参数（按模型保存，仅作用于该模型）。 */
+  launch?: ModelLaunchOverrides | null
+}
+
+/**
+ * 单个模型的 llama.cpp 加载参数。全部可选：未指定的字段回落到智能默认。
+ * loadMode 的 `lowmem` 是 UI 语义值：展开为 mmap + 懒加载，并按模型大小自动决定
+ * 是否把逐层词嵌入 / MoE 专家放到 CPU（小模型不会被拖慢）。
+ */
+export interface ModelLaunchOverrides {
+  loadMode?: 'auto' | 'none' | 'mmap' | 'mlock' | 'mmap+mlock' | 'dio' | 'lowmem' | null
+  gpuLayers?: number | null
+  tensorOverrides?: string | null
+  nCpuMoe?: number | null
+  extraArgs?: string | null
 }
 
 /** 每个流式事件都带请求/会话/轮次 ID，用于丢弃过期或串会话的事件。 */
@@ -852,6 +899,11 @@ export type ChatEvent =
       data: { meta: ChatEventMeta; text: string; thinking: string }
     }
   | { event: 'notice'; data: { meta: ChatEventMeta; message: string } }
+  | {
+      /** 等待阶段：模型加载中（loading）/ 已就绪等待首 token（waiting）。 */
+      event: 'waiting'
+      data: { meta: ChatEventMeta; stage: 'loading' | 'waiting' | string; message: string }
+    }
   | { event: 'roundLimit'; data: { meta: ChatEventMeta; message: string } }
   | {
       event: 'approvalRequest'
@@ -1012,7 +1064,10 @@ export interface RequestTrace {
   hasTools: boolean
   messageCount: number
   startedAtMs: number
+  /** 引擎侧首字延迟（ms）：锚点在引擎就绪之后，只含 prefill 与首字。 */
   ttftMs: number | null
+  /** 端到端首字延迟（ms）：从按下发送到首个可见 token，含模型加载与提示词组装。 */
+  ttftTotalMs: number | null
   durationMs: number
   promptTokens: number | null
   completionTokens: number | null
@@ -1096,6 +1151,33 @@ export interface RuntimeInfo {
   note: string
   canInstall: boolean
 }
+
+/** 运行时中心「可安装版本」候选项，来自 GitHub releases.atom 实时解析。 */
+export interface RuntimeVersionOption {
+  /** 发布 tag，如 b13359 */
+  version: string
+  /** 纯数字构建号，用于排序与门槛判断 */
+  build: number
+  /** 发布日期 YYYY-MM-DD */
+  releasedAt: string
+}
+
+/** 运行时安装进度事件（后端 Channel，结构见 Rust RuntimeInstallEvent）。 */
+export type RuntimeInstallEvent =
+  | { event: 'starting'; data: { runtimeId: string; version: string; message: string } }
+  | {
+      event: 'progress'
+      data: {
+        runtimeId: string
+        phase: string
+        received: number
+        total: number
+        percent: number
+        speedBps: number
+      }
+    }
+  | { event: 'done'; data: { runtimeId: string; version: string } }
+  | { event: 'failed'; data: { runtimeId: string; message: string } }
 
 /** 单个模型架构（model_type）在本机 MLX 运行时里的支持情况。 */
 export interface ArchSupport {

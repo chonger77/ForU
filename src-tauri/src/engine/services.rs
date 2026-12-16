@@ -347,6 +347,7 @@ pub async fn status(kind: &str, http: &Client, pool: &ServicePool) -> ServiceSta
         installed,
         running,
         launch_hint,
+        message: None,
     }
 }
 
@@ -469,12 +470,17 @@ pub async fn stop(kind: &str, http: &Client, pool: &ServicePool) -> AppResult<Se
     }
     let base = format!("http://127.0.0.1:{OLLAMA_PORT}");
     // 无论服务由谁启动，先通过 API 卸载驻留模型——这是释放内存/显存的关键步骤。
-    let unloaded = if kind == "ollama" {
-        crate::engine::ollama::OllamaAdapter::unload_all(http, &base)
-            .await
-            .unwrap_or(0)
+    let report = if kind == "ollama" {
+        match crate::engine::ollama::OllamaAdapter::unload_all(http, &base).await {
+            Ok(report) => report,
+            // 连驻留模型列表都查不到：不能报「已释放」，得说清楚失败原因。
+            Err(err) => crate::engine::ollama::UnloadReport {
+                unloaded: 0,
+                failures: vec![err.message().to_string()],
+            },
+        }
     } else {
-        0
+        crate::engine::ollama::UnloadReport::default()
     };
     // 停止由本应用启动的进程。
     let owned_stopped = pool.stop(kind);
@@ -482,9 +488,21 @@ pub async fn stop(kind: &str, http: &Client, pool: &ServicePool) -> AppResult<Se
     // 即使进程保留，驻留模型已在上面卸载，内存/显存已释放。
     let external_stopped = terminate_external(kind);
     log::info!(
-        "停止 {kind}：卸载 {unloaded} 个驻留模型；本应用进程={owned_stopped}，外部进程={external_stopped}"
+        "停止 {kind}：卸载 {} 个驻留模型；本应用进程={owned_stopped}，外部进程={external_stopped}",
+        report.unloaded
     );
-    Ok(status(kind, http, pool).await)
+    let mut st = status(kind, http, pool).await;
+    // 卸载失败必须让用户看见：服务虽然停了，但权重还占着内存——只写日志等于
+    // 让用户以为内存已经释放。
+    if !report.failures.is_empty() {
+        st.message = Some(format!(
+            "已卸载 {} 个驻留模型，但 {} 个卸载失败：{}（权重可能仍占用内存）",
+            report.unloaded,
+            report.failures.len(),
+            report.failures.join("；")
+        ));
+    }
+    Ok(st)
 }
 
 #[cfg(test)]

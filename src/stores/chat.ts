@@ -213,8 +213,11 @@ function localMessage(
   role: MessageRecord['role'],
   content: string,
 ): MessageRecord {
+  const id = `local-${role}-${crypto.randomUUID()}`
   return {
-    id: `local-${role}-${crypto.randomUUID()}`,
+    id,
+    // 渲染键与业务 id 同源：生成结束后业务 id 会换成后端主键，渲染键保持不变。
+    localKey: id,
     sessionId,
     role,
     content,
@@ -408,6 +411,12 @@ interface ChatState {
   ttftMs: number | null
   /** 本轮发送时刻（performance.now）。首个 token 到达前用于展示「已等待 N 秒」。 */
   streamStartedAt: number | null
+  /**
+   * 首 token 前的等待阶段文案（后端 Waiting 事件）：模型加载中 / 已就绪生成中。
+   * null = 后端尚未上报（或已开始输出）。占位气泡据此给出比秒数更有意义的状态。
+   */
+  waitStage: 'loading' | 'waiting' | null
+  waitMessage: string | null
   promptTokens: number | null
   completionTokens: number | null
   /** 命中提示缓存的 token 数；运行时不上报时为 null（界面显示「未提供」）。 */
@@ -563,15 +572,15 @@ function settleToolCalls(calls: ToolCallEntry[], status: 'done' | 'failed'): Too
 }
 
 /** 思考标签的闭合/开场写法：模型可能只输出闭合标签（开场标签在模板里）。 */
-const THINK_CLOSERS = ['</thinking>', '</think>', '＜/thinking＞', '＜/think＞']
-const THINK_OPENERS = ['<thinking>', '<think>', '＜thinking＞', '＜think＞']
+export const THINK_CLOSERS = ['</thinking>', '</think>', '＜/thinking＞', '＜/think＞']
+export const THINK_OPENERS = ['<thinking>', '<think>', '＜thinking＞', '＜think＞']
 
 /**
  * 拆出「孤儿闭合标签」：没有开场标签、却出现 `</think>` 时，
  * 标签前的内容其实是模型推理，标签本身不该出现在正文里。
  * 返回 null 表示没有该问题（含正常成对标签的情况，交给后端解析）。
  */
-function splitOrphanThink(text: string): { thinking: string; content: string } | null {
+export function splitOrphanThink(text: string): { thinking: string; content: string } | null {
   if (THINK_OPENERS.some((tag) => text.includes(tag))) return null
   let at = -1
   let matched = ''
@@ -584,6 +593,52 @@ function splitOrphanThink(text: string): { thinking: string; content: string } |
   }
   if (at < 0) return null
   return { thinking: text.slice(0, at), content: text.slice(at + matched.length) }
+}
+
+/**
+ * 重叠窗口长度 = 最长思考标签字符数 - 1。增量扫描只在新到达文本上做检测，
+ * 保留这段重叠可捕获「跨 delta 边界被拆开」的标签（如 `<thi` + `nk>`）。
+ */
+const LEAK_SCAN_OVERLAP =
+  Math.max(...THINK_OPENERS.map((t) => t.length), ...THINK_CLOSERS.map((t) => t.length)) - 1
+
+/**
+ * 思考标签泄漏的增量检测器。
+ *
+ * splitOrphanThink(produced) 原本在每个 delta 都对累积全文跑 4 次 opener +
+ * 4 次 closer 的全串搜索，随输出增长为 O(n²)：长回答后段每个 token 都要
+ * 反复扫描上万字符。本检测器只在新到达文本（含重叠窗口）上判断「是否可能
+ * 出现标签」，绝大多数无标签的 delta 因此从 8 次全串扫描降为 4 次短串扫描；
+ * 只有真正出现标签候选时才让调用方对 produced 做一次全量 split（低频）。
+ *
+ * 语义与「每个 delta 调用一次 splitOrphanThink(当时的 produced)」完全一致：
+ * - produced 一旦出现过 opener，恒不拆分（正常思考流走 thinking 通道）；
+ * - 否则出现 closer 时返回 true，由调用方全量 split，成功后 reset 重建基线。
+ */
+export function createLeakScanner() {
+  let scannedUpTo = 0
+  let openerSeen = false
+
+  return {
+    /** produced 被整体替换/截断后调用，重新建立扫描基线。 */
+    reset() {
+      scannedUpTo = 0
+      openerSeen = false
+    },
+    /** delta 追加到 produced 后调用；true 表示应对 produced 做一次全量 splitOrphanThink。 */
+    needsFullSplit(produced: string): boolean {
+      // 从重叠窗口起点扫描，覆盖跨 delta 边界被拆开的标签。
+      const from = Math.max(0, scannedUpTo - LEAK_SCAN_OVERLAP)
+      const fresh = produced.slice(from)
+      if (!openerSeen && THINK_OPENERS.some((tag) => fresh.includes(tag))) {
+        openerSeen = true
+      }
+      scannedUpTo = produced.length
+      // 有 opener → splitOrphanThink 恒返回 null，无需全量扫描。
+      if (openerSeen) return false
+      return THINK_CLOSERS.some((tag) => fresh.includes(tag))
+    },
+  }
 }
 
 /** 历史消息兜底：把历史上被当成正文落库的推理搬到思考字段。 */
@@ -646,6 +701,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
   error: null,
   ttftMs: null,
   streamStartedAt: null,
+  waitStage: null,
+  waitMessage: null,
   promptTokens: null,
   completionTokens: null,
   cachedTokens: null,
@@ -713,6 +770,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
       pendingApproval: null,
       ttftMs: null,
       streamStartedAt: null,
+      waitStage: null,
+      waitMessage: null,
       promptTokens: null,
       completionTokens: null,
       cachedTokens: null,
@@ -766,13 +825,15 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   createSession: async () => {
     // 空会话复用：还没发过消息就反复点「新对话」，不再堆新的空会话，直接留在当前。
+    // 关键：只复用「确实存在于会话列表中」的空会话。删光会话后 currentId 可能仍
+    // 指向已删除的 id（不在 sessions 里），此时必须新建，否则会把失效 id 当成
+    // 空会话复用，导致后续发送报「会话不存在」。
     const cur = get().currentId
-    if (cur && !get().streaming && get().messages.length === 0) {
-      const rec = get().sessions.find((s) => s.id === cur)
-      if (!rec || (rec.messageCount ?? 0) === 0) {
-        void ipc.setOpenSession(cur)
-        return cur
-      }
+    const curRec = cur ? get().sessions.find((s) => s.id === cur) : null
+    if (curRec && !get().streaming && get().messages.length === 0
+      && (curRec.messageCount ?? 0) === 0) {
+      void ipc.setOpenSession(curRec.id)
+      return curRec.id
     }
     const epoch = ++sessionEpoch
     try {
@@ -812,6 +873,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
         pendingApproval: null,
         ttftMs: null,
         streamStartedAt: null,
+        waitStage: null,
+        waitMessage: null,
         promptTokens: null,
         completionTokens: null,
         cachedTokens: null,
@@ -1152,6 +1215,13 @@ export const useChatStore = create<ChatState>((set, get) => ({
       return { ok: false, error: '没有可发送的内容', startedAt: sendStartedAt }
     }
     let sessionId = override?.sessionId ?? get().currentId
+    // 会话失效兜底：currentId 可能仍指向一个已被删除的会话（例如用户删光了
+    // 全部会话），此时直接发送会被后端以「会话不存在」拒绝。发送前校验它是否
+    // 仍在会话列表中，失效则视为无会话，交给下方自动新建，避免把错误抛给用户。
+    // 注意 override（编辑/重发/排队补发）携带的会话也要校验，防止补发到失效会话。
+    if (sessionId && !get().sessions.some((s) => s.id === sessionId)) {
+      sessionId = null
+    }
     // 新会话不在侧栏列表中，结束时需全量拉一次把它带进来；已有会话则在
     // 本函数内增量更新摘要，不必每轮重拉（避免 300 行 × 2 子查询 + 侧栏整树重渲染）。
     const wasNewSession = !get().sessions.some((s) => s.id === sessionId)
@@ -1195,6 +1265,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     const assistantMessage: MessageRecord = {
       ...localMessage(sessionId, 'assistant', ''),
       id: assistantId,
+      localKey: assistantId,
       thinkingLevel,
     }
     // 文件夹附件随本条消息发出：把会话归入以文件夹命名的分组。
@@ -1221,6 +1292,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
       error: null,
       ttftMs: null,
       streamStartedAt: now(),
+      waitStage: null,
+      waitMessage: null,
       promptTokens: null,
       completionTokens: null,
       cachedTokens: null,
@@ -1249,6 +1322,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
     const startedAt = performance.now()
     throughputMeter = new ThroughputMeter()
+    const leakScanner = createLeakScanner()
     let firstOutput = true
     let produced = ''
     let producedThinking = ''
@@ -1274,32 +1348,38 @@ export const useChatStore = create<ChatState>((set, get) => ({
     const buffer = new CommitBuffer<{ content?: string; thinking?: string; thinkingDurationMs?: number | null }>({
       delayMs: 32,
       emit: (patch) => {
+        // 兜底：用户切走会话后，本轮缓冲里可能还留着未提交的增量。此时若还
+        // 把它提交进「当前会话」的消息数组，会凭空改写另一条会话的消息，
+        // 还会让 messages 引用变化触发一串无谓重渲染。
+        if (get().currentId !== sessionId || get().streamId !== assistantId) return
         const snapshot = throughputMeter?.snapshot() ?? EMPTY_THROUGHPUT
         set((state) => {
           const next: Partial<ChatState> = { throughput: snapshot }
-          let messages = state.messages
-          if (patch.content !== undefined) {
-            const content = patch.content
-            messages = messages.map((m) =>
-              m.id === assistantId ? { ...m, content } : m,
-            )
-          }
           if (patch.thinking !== undefined) {
-            const thinking = patch.thinking
-            next.thinking = thinking
-            // 思考也要落在消息上：只写全局 thinking 时，一旦报错/取消把
-            // streamId 清空，气泡就拿不到已生成的推理，整段思考凭空消失。
-            messages = messages.map((m) =>
-              m.id === assistantId ? { ...m, thinking } : m,
-            )
+            // 思考也要落在全局：只写消息时，报错/取消清空 streamId 后气泡
+            // 拿不到推理；只写全局时，同理。两者都写才能兜住异常结束。
+            next.thinking = patch.thinking
           }
-          if (patch.thinkingDurationMs !== undefined) {
-            const thinkingDurationMs = patch.thinkingDurationMs
-            messages = messages.map((m) =>
-              m.id === assistantId ? { ...m, thinkingDurationMs } : m,
-            )
+          // 单次遍历同时应用三个字段。原先每帧对整条数组 map 三次（每个字段
+          // 一次），merge 回填使三个字段几乎总是同时存在 → 三次全量遍历 +
+          // 两个中间数组。这里合并为一次遍历、一次对象构造。
+          if (
+            patch.content === undefined &&
+            patch.thinking === undefined &&
+            patch.thinkingDurationMs === undefined
+          ) {
+            return next
           }
-          next.messages = messages
+          next.messages = state.messages.map((m) => {
+            if (m.id !== assistantId) return m
+            const updated = { ...m }
+            if (patch.content !== undefined) updated.content = patch.content
+            if (patch.thinking !== undefined) updated.thinking = patch.thinking
+            if (patch.thinkingDurationMs !== undefined) {
+              updated.thinkingDurationMs = patch.thinkingDurationMs
+            }
+            return updated
+          })
           return next
         })
       },
@@ -1363,11 +1443,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
       }
       switch (event.event) {
         case 'delta': {
+          // 首个可见 token：立刻提交，不等合并窗口。首字是用户最敏感的一帧，
+          // 让它再等一个 32ms 窗口纯属浪费（后端节流已经保证首帧零延迟）。
+          const isFirst = firstOutput
           if (firstOutput) {
             firstOutput = false
             // 首 token 延迟取「第一个可见 token（正文或思考）到达的时刻」，
             // 与批量提交时刻、usage 帧时刻无关。
-            set({ ttftMs: Math.round(performance.now() - startedAt) })
+            set({ ttftMs: Math.round(performance.now() - startedAt), waitStage: null, waitMessage: null })
           }
           // 首个正文 token 到达时结算思考耗时（此前若有思考阶段）。
           if (thinkingStartAt !== null && thinkingDurationMs === null) {
@@ -1378,38 +1461,53 @@ export const useChatStore = create<ChatState>((set, get) => ({
           throughputMeter?.push(event.data.text)
           // 模型只输出闭合思考标签时，标签前的内容是推理：搬去 thinking，
           // 否则会像普通回答一样直接显示出来（还会带一个 </think> 尾巴）。
-          const leaked = splitOrphanThink(produced)
+          // 增量检测：仅在新增文本（含跨边界重叠窗口）出现标签候选时才做全量
+          // 拆分，避免每个 token 都重复扫描已经确认无标签的整段 produced。
+          const leaked = leakScanner.needsFullSplit(produced) ? splitOrphanThink(produced) : null
           if (leaked) {
             producedThinking += leaked.thinking
             produced = leaked.content
-            buffer.commit({ content: produced })
+            // produced 被截断，旧扫描游标指向的位置已失效。
+            leakScanner.reset()
+            buffer.commit({ content: produced }, { immediate: isFirst })
             if (producedThinking) buffer.commit({ thinking: producedThinking })
           } else {
-            buffer.commit({ content: produced })
+            buffer.commit({ content: produced }, { immediate: isFirst })
           }
           break
         }
         case 'thinking': {
+          const isFirst = firstOutput
           if (firstOutput) {
             firstOutput = false
-            set({ ttftMs: Math.round(performance.now() - startedAt) })
+            set({ ttftMs: Math.round(performance.now() - startedAt), waitStage: null, waitMessage: null })
           }
           // 只记首个思考 token 的时间点，用于计算思考总耗时。
           if (thinkingStartAt === null) thinkingStartAt = performance.now()
           producedThinking += event.data.text
           // 思考过程的 token 也计入吞吐，避免思考型模型速率显示为 0。
           throughputMeter?.push(event.data.text)
-          buffer.commit({ thinking: producedThinking })
+          buffer.commit({ thinking: producedThinking }, { immediate: isFirst })
           break
         }
         case 'replace': {
           // 非流式重试修复了逐 token 解码乱码：整段替换，不追加。
           produced = event.data.text
           producedThinking = event.data.thinking
+          leakScanner.reset()
           firstOutput = false
           buffer.commit({ content: produced, thinking: producedThinking })
           // 整段替换是低频路径：立即提交，不必等下一个合并窗口。
           buffer.flush()
+          break
+        }
+        case 'waiting': {
+          // 首 token 前的等待阶段：先在占位气泡里显示「模型加载中… / 正在生成」，
+          // 比只有「已等待 N 秒」更能解释为什么还没出字。
+          set({
+            waitStage: event.data.stage === 'loading' ? 'loading' : 'waiting',
+            waitMessage: event.data.message || null,
+          })
           break
         }
         case 'notice': {
@@ -1505,40 +1603,55 @@ export const useChatStore = create<ChatState>((set, get) => ({
             ? Math.max(0, event.data.promptTokens)
             : get().promptTokens
           const finalCompletion = exactCompletion ?? get().completionTokens
-          set((state) => ({
-            messages: state.messages.some((m) => m.id === assistantId)
-              ? state.messages.map((m) =>
-                  m.id === assistantId
-                    ? {
-                        ...event.data.message,
-                        tokenCount: exactCompletion,
-                        thinkingLevel: event.data.message.thinkingLevel ?? m.thinkingLevel ?? null,
-                        thinkingDurationMs: thinkingDurationMs ?? event.data.message.thinkingDurationMs,
-                      }
-                    : m,
-                )
-              // 竞态兜底：生成期间切走又切回时，占位气泡可能没赶上数据库加载，
-              // 直接把最终消息补进列表，避免本轮回复凭空丢失。
-              : [...state.messages, {
-                  ...event.data.message,
-                  tokenCount: exactCompletion,
-                  thinkingDurationMs: thinkingDurationMs ?? event.data.message.thinkingDurationMs,
-                }],
-            promptTokens: finalPrompt,
-            completionTokens: finalCompletion,
-            cachedTokens: event.data.cachedTokens != null
-              ? Math.max(0, event.data.cachedTokens)
-              : null,
-            // 只保留最近 12 轮：足够看出「是否在持续吃紧」，又不会无限增长。
-            contextTrend: finalPrompt != null && finalPrompt > 0
-              ? [...state.contextTrend, finalPrompt].slice(-12)
-              : state.contextTrend,
-            throughput: finalThroughput,
-            streaming: false,
-            streamId: null,
-            streamSessionId: null,
-            pendingApproval: null,
-          }))
+          set((state) => {
+            // 一次遍历定位目标消息：此前 some() + map() 是两趟全数组扫描。
+            const index = state.messages.findIndex((m) => m.id === assistantId)
+            const nextMessage: MessageRecord = {
+              ...event.data.message,
+              // 渲染键保持不变：后端给的是落库主键（后续编辑/删除/重发都靠它），
+              // 但 React key 不能跟着变，否则整颗气泡会在生成结束的瞬间被
+              // 卸载重建（Markdown 子树、工具卡片、思考块全部重来一遍）。
+              localKey:
+                (index >= 0 ? state.messages[index].localKey : undefined) ??
+                event.data.message.id,
+              tokenCount: exactCompletion,
+              thinkingDurationMs: thinkingDurationMs ?? event.data.message.thinkingDurationMs,
+            }
+            const messages =
+              index >= 0
+                ? state.messages.map((m, i) =>
+                    i === index
+                      ? {
+                          ...nextMessage,
+                          thinkingLevel:
+                            event.data.message.thinkingLevel ?? m.thinkingLevel ?? null,
+                        }
+                      : m,
+                  )
+                // 竞态兜底：生成期间切走又切回时，占位气泡可能没赶上数据库加载，
+                // 直接把最终消息补进列表，避免本轮回复凭空丢失。
+                : [...state.messages, nextMessage]
+            return {
+              messages,
+              promptTokens: finalPrompt,
+              completionTokens: finalCompletion,
+              cachedTokens: event.data.cachedTokens != null
+                ? Math.max(0, event.data.cachedTokens)
+                : null,
+              // 只保留最近 12 轮：足够看出「是否在持续吃紧」，又不会无限增长。
+              contextTrend:
+                finalPrompt != null && finalPrompt > 0
+                  ? [...state.contextTrend, finalPrompt].slice(-12)
+                  : state.contextTrend,
+              throughput: finalThroughput,
+              streaming: false,
+              streamId: null,
+              streamSessionId: null,
+              waitStage: null,
+              waitMessage: null,
+              pendingApproval: null,
+            }
+          })
           // 首轮对话完成后，用当前已加载模型归纳一个真正概括内容的标题，
           // 替换发送时 deriveTitle 的本地兜底标题。异步且不阻塞对话。
           if (shouldAutoTitle && produced.trim()) {
@@ -1557,7 +1670,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
             const final = event.data.message
             set((state) => ({
               messages: state.messages.map((m) => (m.id === assistantId
-                ? { ...final, thinkingLevel: final.thinkingLevel ?? m.thinkingLevel ?? null }
+                ? {
+                    ...final,
+                    // 渲染键保持不变（与 done 分支同理）。
+                    localKey: m.localKey ?? m.id,
+                    thinkingLevel: final.thinkingLevel ?? m.thinkingLevel ?? null,
+                  }
                 : m)),
             }))
           } else {
@@ -1570,6 +1688,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
             streamId: null,
             streamSessionId: null,
             throughput: stoppedThroughput,
+            waitStage: null,
+            waitMessage: null,
             pendingApproval: null,
           })
           break
@@ -1581,6 +1701,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
           const serverPartial = event.data.partial
           if (serverPartial && serverPartial.length > produced.length) {
             produced = serverPartial
+            leakScanner.reset()
             buffer.commit({ content: produced })
           }
           // 先刷出缓冲区：已生成的部分内容必须保留，
@@ -1597,6 +1718,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
             streamSessionId: null,
             error: sendError,
             throughput: errorThroughput,
+            waitStage: null,
+            waitMessage: null,
             pendingApproval: null,
           })
           break
@@ -1636,6 +1759,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
           streamSessionId: null,
           error: sendError,
           throughput: catchThroughput,
+          waitStage: null,
+          waitMessage: null,
         })
       }
     } finally {
