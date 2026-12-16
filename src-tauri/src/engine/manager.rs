@@ -627,6 +627,8 @@ impl EngineManager {
         let config = super::providers::find(&self.db, id)
             .await?
             .ok_or_else(|| AppError::Engine(format!("找不到服务商「{id}」，请先在模型库中配置")))?;
+        // 密钥只从 Secret Service 取（find 返回的 config.api_key 恒为空）。
+        let config = super::providers::hydrate(&self.db, config).await?;
         super::providers::validate_base_url(&config.base_url)?;
         let base = config.base_url.trim_end_matches('/').to_string();
         if config.protocol == "ollama" {
@@ -1225,6 +1227,20 @@ impl EngineManager {
                 })?;
                 // 再次校验：历史 KV 里的旧配置可能绕过 save() 校验，切换时兜底拦截。
                 super::providers::validate_base_url(&conn.base_url)?;
+                // P1.1-B：密钥只从 Secret Service 取，不信任 target 里可能残留的明文。
+                // label 即 provider id；取不到（NotFound）时留空，由请求自身报鉴权错误。
+                let provider_key = {
+                    let db = self.db.clone();
+                    let label = conn.label.clone();
+                    db::call(&db, move |c| {
+                        match crate::config::secrets::get_secret_detailed(c, "provider", &label) {
+                            Ok(v) => Ok(Some(v)),
+                            Err(e) if e.kind == crate::config::secrets::SecretErrorKind::NotFound => Ok(None),
+                            Err(e) => Err(AppError::Secret(e.kind.as_str().to_string())),
+                        }
+                    })
+                    .await?
+                };
                 let base = conn.base_url.trim_end_matches('/').to_string();
                 let model = target
                     .model_id
@@ -1239,7 +1255,7 @@ impl EngineManager {
                         preset: "custom".into(),
                         protocol: conn.protocol.clone(),
                         base_url: base.clone(),
-                        api_key: conn.api_key.clone().unwrap_or_default(),
+                        api_key: provider_key.clone().unwrap_or_default(),
                         models_path: String::new(),
                         health_path: health.clone(),
                         start_cmd: String::new(),
@@ -1261,7 +1277,7 @@ impl EngineManager {
                     Arc::new(OpenAiCompat::new(
                         self.http.clone(),
                         base,
-                        conn.api_key.clone().filter(|k| !k.is_empty()),
+                        provider_key.filter(|k| !k.is_empty()),
                         &model,
                         &conn.label,
                     ))

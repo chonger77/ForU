@@ -144,6 +144,7 @@ describe('配置客户端', () => {
       'secretDelete',
       'secretExists',
       'secretBackend',
+      'secretStatus',
     ]) {
       expect(typeof (configClient as Record<string, unknown>)[method]).toBe('function')
     }

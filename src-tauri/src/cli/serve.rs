@@ -3,7 +3,7 @@
 //! 与 GUI 的 setup 流程共用同一套组件（EngineManager / ApiServer / DB），
 //! 只是不构建 Tauri 窗口、不注册 IPC 命令。AppHandle 传 None，事件推送被跳过。
 
-use std::io::{IsTerminal, Read, Write};
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -121,7 +121,32 @@ pub(crate) fn init_runtime() -> AppResult<CliRuntime> {
     Ok(CliRuntime { db, engine })
 }
 
+/// CLI 专用 API Key 在 Secret Service 中的作用域与名称。
+const CLI_KEY_SCOPE: &str = "user";
+const CLI_KEY_NAME: &str = "cliApiKey";
+
+/// 从 Secret Service 读取 CLI 专用 Key（严格语义）。
+/// NotFound → Ok(None)（从未配置）；其它错误 → 明确返回，绝不静默当空。
+fn read_cli_key_strict(conn: &rusqlite::Connection) -> AppResult<Option<String>> {
+    use crate::config::secrets::{get_secret_detailed, SecretErrorKind};
+    match get_secret_detailed(conn, CLI_KEY_SCOPE, CLI_KEY_NAME) {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind == SecretErrorKind::NotFound => Ok(None),
+        Err(error) => Err(AppError::Secret(error.kind.as_str().to_string())),
+    }
+}
+
+/// 首次初始化 CLI Key：生成并写入 Secret Service（不写 KV）。
+fn init_cli_key(conn: &rusqlite::Connection) -> AppResult<String> {
+    let generated = uuid::Uuid::new_v4().simple().to_string();
+    crate::config::secrets::set_secret(conn, CLI_KEY_SCOPE, CLI_KEY_NAME, &generated)?;
+    Ok(generated)
+}
+
 /// 读取生效的 API 配置。CLI 参数优先于持久化设置。
+///
+/// P1.1-B：CLI Key 只从 Secret Service 读取，不再明文写回 SQLite；
+/// 已有凭据读取失败（后端不可用/损坏）直接报错，不生成新 Key。
 pub(crate) fn resolve_api_config(rt: &CliRuntime, args: &ServeArgs) -> AppResult<ApiConfig> {
     let settings = {
         let conn = rt
@@ -132,37 +157,23 @@ pub(crate) fn resolve_api_config(rt: &CliRuntime, args: &ServeArgs) -> AppResult
     };
 
     let port = args.port.unwrap_or(settings.api_port);
-    // CLI 与服务共用同一个设置库：这里绝不能把「本进程启动了服务」写成全局
-    // api_enabled / api_port，否则桌面端随后启动会认为自己已开服务、端口被 CLI
-    // 占用且从此不再空闲卸载引擎。CLI 自己的 Key 用独立 KV 持久化。
-    const CLI_API_KEY: &str = "cli.api_key";
-    let stored_cli_key = {
-        let conn = rt
+    // 命令行显式 --key 优先；其次桌面 API Key；最后 CLI 专用 Key（Secret Service）。
+    let explicit = args.key.clone().filter(|k| !k.trim().is_empty());
+    let key = if let Some(k) = explicit {
+        k
+    } else if !settings.api_key.trim().is_empty() {
+        settings.api_key.clone()
+    } else {
+        let mut conn = rt
             .db
             .lock()
             .map_err(|_| AppError::Db("数据库锁已中毒".into()))?;
-        db::kv_get(&conn, CLI_API_KEY).ok().flatten().unwrap_or_default()
+        match read_cli_key_strict(&conn)? {
+            Some(k) if !k.trim().is_empty() => k,
+            // 明确首次初始化：无任何凭据时生成一个并安全存储。
+            _ => init_cli_key(&conn)?,
+        }
     };
-    let mut key = args
-        .key
-        .clone()
-        .filter(|k| !k.trim().is_empty())
-        .or_else(|| {
-            (!settings.api_key.trim().is_empty())
-                .then(|| settings.api_key.clone())
-        })
-        .or_else(|| (!stored_cli_key.trim().is_empty()).then_some(stored_cli_key));
-    if key.as_deref().is_none_or(|k| k.trim().is_empty()) {
-        // GUI 里开启 API 服务时会自动生成 Key；CLI 独立启动时也需要一致的兜底。
-        let generated = uuid::Uuid::new_v4().simple().to_string();
-        let conn = rt
-            .db
-            .lock()
-            .map_err(|_| AppError::Db("数据库锁已中毒".into()))?;
-        db::kv_set(&conn, CLI_API_KEY, &generated)?;
-        key = Some(generated);
-    }
-    let key = key.unwrap_or_default();
     Ok(ApiConfig {
         port,
         key,
@@ -481,15 +492,15 @@ fn probe_service(port: u16) -> bool {
     response.contains("\"status\"") && response.contains("\"ok\"") && response.contains("\"engine\"")
 }
 
-/// 终端直连时展示完整 Key 便于复制；输出被重定向（如后台日志）时只留首尾，
-/// 避免把本机凭据写进无需明文的文件里。
+/// 控制台展示一律脱敏（P1.1-B：API Key 不输出到控制台或日志）。
+/// 完整 Key 只能从应用内管理界面主动查看/复制。
 fn display_key(key: &str) -> String {
     let chars: Vec<char> = key.chars().collect();
-    if std::io::stdout().is_terminal() || chars.len() <= 12 {
-        return key.to_string();
+    if chars.len() <= 8 {
+        return "••••".to_string();
     }
-    let head: String = chars[..6].iter().collect();
-    let tail: String = chars[chars.len() - 4..].iter().collect();
+    let head: String = chars[..4].iter().collect();
+    let tail: String = chars[chars.len() - 2..].iter().collect();
     format!("{head}…{tail}")
 }
 
@@ -499,23 +510,22 @@ fn next_port(port: u16) -> u16 {
 }
 
 /// 供 launch 使用：读取端口与 API Key。
+///
+/// P1.1-B：不再明文写回 `kv['settings']`。桌面 API Key 由 `load()` 从
+/// Secret Service 读回；确实为空时按「首次初始化」生成一个 CLI 专用 Key
+/// 并安全存储，读取失败则明确报错。
 pub(crate) fn load_api_credentials() -> AppResult<(u16, String)> {
     let paths = AppPaths::resolve_headless()?;
     let mut conn = db::open(&paths.db_path)?;
     migrations::run(&mut conn)?;
     let settings = crate::commands::settings::load(&conn);
-    let key = if settings.api_key.trim().is_empty() {
-        let generated = uuid::Uuid::new_v4().simple().to_string();
-        let mut updated = settings.clone();
-        updated.api_key = generated.clone();
-        db::kv_set(
-            &conn,
-            crate::commands::settings::SETTINGS_KEY,
-            &serde_json::to_string(&updated)?,
-        )?;
-        generated
+    let key = if !settings.api_key.trim().is_empty() {
+        settings.api_key.clone()
     } else {
-        settings.api_key
+        match read_cli_key_strict(&conn)? {
+            Some(k) if !k.trim().is_empty() => k,
+            _ => init_cli_key(&conn)?,
+        }
     };
     Ok((settings.api_port, key))
 }

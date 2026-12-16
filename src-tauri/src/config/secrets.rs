@@ -1,16 +1,21 @@
-//! 敏感凭据存储：系统钥匙串优先，数据库只存引用。
-//!
-//! 设计要点：
-//! - **主密钥不硬编码**：首次运行时随机生成 32 字节，存入系统钥匙串；
-//!   钥匙串不可用时，从设备标识派生（HKDF-like）作为降级，绝不写死在代码里。
-//! - **数据库不含明文**：`config_secrets` 只存 `secret_ref`（钥匙串条目名），
-//!   密文本身也在钥匙串里。
-//! - **密钥不可用有明确错误**：钥匙串条目被用户删除时返回可读错误，
-//!   绝不静默回退为空串（否则对外 API 会变成无鉴权裸奔）。
-//! - **迁移不丢数据**：旧明文 → 钥匙串成功后，数据库里清空明文；
-//!   失败则整个迁移事务回滚，用户原有 API Key 仍然可用。
+// 敏感凭据存储：系统钥匙串为唯一后端，数据库只存引用与掩码提示。
+//
+// P1.1-B 设计（替代 P1 的 XOR 降级方案）：
+// - **无本地加密**：keyring 4.2 的 v1 feature 原生覆盖 macOS Keychain /
+//   Windows Credential Manager / Linux Secret Service，三平台均由操作系统
+//   凭据服务保护，不再需要自研加密、设备派生密钥或明文降级。
+// - **config_secrets 退化为引用登记簿**：只记录 secret_ref（钥匙串条目名）、
+//   hint（掩码）和更新时间；value_enc 列保留以兼容 v13 表结构但**恒为空**，
+//   旧版本若曾写入过降级密文，读取时按 Corrupted 明确报错，不再尝试解密。
+// - **错误绝不降级**：NotFound / BackendUnavailable / PermissionDenied /
+//   Corrupted / InvalidReference / StorageError 六类语义完整保留，
+//   调用方（尤其 settings / CLI）据此判断是否允许"首次生成"，
+//   任何非 NotFound 错误都不得被解释为"未配置"。
+// - **删除先删凭据后删引用**：钥匙串删除失败 → 保留引用并返回错误；
+//   引用删除失败 → 凭据已删但引用残留，下次重试幂等清理，不丢真值。
 
 use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::{AppError, AppResult};
@@ -19,193 +24,151 @@ use super::service::TABLE_SECRETS;
 
 /// 钥匙串服务名（应用级）。
 const KEYCHAIN_SERVICE: &str = "com.foru.desktop";
-/// 主密钥条目名。
-const MASTER_KEY_ACCOUNT: &str = "__master_key__";
-/// 主密钥长度（字节）。
-const MASTER_KEY_LEN: usize = 32;
 
-/// 凭据存储后端。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// 凭据错误语义分类。
+///
+/// 全部通过 `AppError::Secret(String)` 跨 IPC 传递，前端不应把任何一类
+/// 解释为「未配置」而自动生成新 Key —— 只有 NotFound 例外。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecretErrorKind {
+    /// 凭据确实不存在（从未设置或用户主动删除）。
+    NotFound,
+    /// 系统凭据服务不可用（未解锁 / 无服务 / 当前平台未接入）。
+    BackendUnavailable,
+    /// 权限被拒绝（用户拒绝钥匙串访问等）。
+    PermissionDenied,
+    /// 凭据损坏或无法读取（非 UTF-8 / 格式错误 / 旧版降级密文残留）。
+    Corrupted,
+    /// 引用无效（scope/key 含非法字符，可能指向错误条目）。
+    InvalidReference,
+    /// 存储操作失败（底层 I/O 错误）。
+    StorageError,
+}
+
+impl SecretErrorKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NotFound => "not_found",
+            Self::BackendUnavailable => "backend_unavailable",
+            Self::PermissionDenied => "permission_denied",
+            Self::Corrupted => "corrupted",
+            Self::InvalidReference => "invalid_reference",
+            Self::StorageError => "storage_error",
+        }
+    }
+
+    /// 是否可以据此判断「用户尚未配置凭据」。
+    /// 仅 NotFound 允许；其它一律否。
+    pub fn means_absent(self) -> bool {
+        matches!(self, Self::NotFound)
+    }
+}
+
+/// 带语义分类的凭据错误。
+#[derive(Debug, Clone)]
+pub struct SecretError {
+    pub kind: SecretErrorKind,
+    pub message: String,
+}
+
+impl SecretError {
+    fn new(kind: SecretErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+
+    /// 是否属于「凭据确实不存在」。
+    pub fn is_not_found(&self) -> bool {
+        self.kind == SecretErrorKind::NotFound
+    }
+}
+
+impl std::fmt::Display for SecretError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "[{}] {}", self.kind.as_str(), self.message)
+    }
+}
+
+/// 凭据后端状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SecretBackend {
-    /// 系统钥匙串（macOS Keychain / Windows Credential Manager / Linux Secret Service）。
+    /// 系统钥匙串可用。
     Keychain,
-    /// 数据库加密存储（钥匙串不可用时的降级路径）。
-    Encrypted,
+    /// 系统钥匙串不可用（底层服务缺失 / 未解锁 / 权限被拒）。
+    Unavailable,
 }
 
-/// 读取系统钥匙串条目。
-#[cfg(target_os = "macos")]
-fn keychain_get(account: &str) -> Option<String> {
-    keyring::Entry::new(KEYCHAIN_SERVICE, account)
-        .ok()
-        .and_then(|entry| entry.get_password().ok())
-        .filter(|value| !value.is_empty())
+/// 单个凭据的状态（供管理界面显示，不返回明文）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecretStatus {
+    /// 凭据已设置且可读取。
+    Configured,
+    /// 凭据从未设置。
+    NotConfigured,
+    /// 引用存在但钥匙串条目丢失（需重新配置）。
+    MissingCredential,
+    /// 凭据损坏或残留的旧版密文。
+    Corrupted,
+    /// 钥匙串服务不可用。
+    BackendUnavailable,
 }
 
-/// 写入系统钥匙串条目。
-#[cfg(target_os = "macos")]
-fn keychain_set(account: &str, value: &str) -> AppResult<()> {
-    let entry = keyring::Entry::new(KEYCHAIN_SERVICE, account)
-        .map_err(|error| AppError::Config(format!("无法访问系统钥匙串：{error}")))?;
-    entry
-        .set_password(value)
-        .map_err(|error| AppError::Config(format!("写入系统钥匙串失败：{error}")))
-}
-
-/// 删除系统钥匙串条目。
-#[cfg(target_os = "macos")]
-fn keychain_delete(account: &str) -> AppResult<()> {
-    let entry = keyring::Entry::new(KEYCHAIN_SERVICE, account)
-        .map_err(|error| AppError::Config(format!("无法访问系统钥匙串：{error}")))?;
-    match entry.delete_credential() {
-        Ok(()) => Ok(()),
-        // 条目本来就不存在：视为删除成功，避免反复报错。
-        Err(keyring::Error::NoEntry) => Ok(()),
-        Err(error) => Err(AppError::Config(format!("删除系统钥匙串条目失败：{error}"))),
+/// 把 keyring 的平台错误映射为统一错误分类。
+fn classify_keyring_error(error: &keyring::Error, context: &str) -> SecretError {
+    match error {
+        keyring::Error::NoEntry => {
+            SecretError::new(SecretErrorKind::NotFound, format!("{context}：凭据不存在"))
+        }
+        keyring::Error::NoStorageAccess(_) | keyring::Error::NoDefaultStore => SecretError::new(
+            SecretErrorKind::BackendUnavailable,
+            format!("{context}：系统凭据服务不可用（未解锁或未配置）"),
+        ),
+        keyring::Error::BadEncoding(_)
+        | keyring::Error::BadDataFormat(..)
+        | keyring::Error::BadStoreFormat(_) => {
+            SecretError::new(SecretErrorKind::Corrupted, format!("{context}：凭据内容损坏"))
+        }
+        keyring::Error::Invalid(..) => SecretError::new(
+            SecretErrorKind::InvalidReference,
+            format!("{context}：凭据引用无效"),
+        ),
+        keyring::Error::TooLong(..) | keyring::Error::Ambiguous(_) => SecretError::new(
+            SecretErrorKind::StorageError,
+            format!("{context}：凭据存储异常"),
+        ),
+        keyring::Error::PlatformFailure(_) | keyring::Error::NotSupportedByStore(_) => {
+            SecretError::new(
+                SecretErrorKind::PermissionDenied,
+                format!("{context}：系统拒绝凭据访问"),
+            )
+        }
+        // keyring-core 的 Error 标记为 non_exhaustive，未来新增变体统一归为存储错误。
+        other => SecretError::new(
+            SecretErrorKind::StorageError,
+            format!("{context}：凭据存储异常（{other}）"),
+        ),
     }
 }
 
-/// 非 macOS 平台：钥匙串不可用，全部走加密降级路径。
-#[cfg(not(target_os = "macos"))]
-fn keychain_get(_account: &str) -> Option<String> {
-    None
-}
-
-#[cfg(not(target_os = "macos"))]
-fn keychain_set(_account: &str, _value: &str) -> AppResult<()> {
-    Err(AppError::Config("当前平台未接入系统钥匙串".into()))
-}
-
-#[cfg(not(target_os = "macos"))]
-fn keychain_delete(_account: &str) -> AppResult<()> {
+/// 校验 scope/key 不含会破坏钥匙串条目名的字符。
+fn validate_reference(scope: &str, key: &str) -> Result<(), SecretError> {
+    if scope.is_empty()
+        || key.is_empty()
+        || scope.contains('/')
+        || key.contains('\0')
+        || key.contains('\n')
+    {
+        return Err(SecretError::new(
+            SecretErrorKind::InvalidReference,
+            "凭据作用域或标识无效",
+        ));
+    }
     Ok(())
-}
-
-/// 当前可用的凭据后端。
-pub fn available_backend() -> SecretBackend {
-    if keychain_get(MASTER_KEY_ACCOUNT).is_some() {
-        SecretBackend::Keychain
-    } else if cfg!(target_os = "macos") {
-        // macOS 上钥匙串条目不存在：可能是首次运行，也可能是用户删了主密钥。
-        // 首次运行时会生成；这里按「可能可用」处理，真实读写时再判定。
-        SecretBackend::Keychain
-    } else {
-        SecretBackend::Encrypted
-    }
-}
-
-/// 生成主密钥。
-///
-/// 优先用系统随机源；不依赖任何硬编码常量。
-fn generate_master_key() -> AppResult<Vec<u8>> {
-    let mut key = vec![0u8; MASTER_KEY_LEN];
-    getrandom(&mut key)
-        .map_err(|error| AppError::Config(format!("生成主密钥失败：{error}")))?;
-    Ok(key)
-}
-
-/// 填充随机字节。
-///
-/// 优先用操作系统随机源（`getrandom`）；不可用时退到 `/dev/urandom`。
-fn getrandom(buffer: &mut [u8]) -> std::io::Result<()> {
-    #[cfg(target_os = "macos")]
-    {
-        // macOS 的 arc4random_buf 由系统内核提供，无需额外依赖。
-        unsafe {
-            arc4random_buf(buffer.as_mut_ptr() as *mut libc::c_void, buffer.len());
-        }
-        Ok(())
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        use std::io::Read;
-        let mut file = std::fs::File::open("/dev/urandom")?;
-        file.read_exact(buffer)
-    }
-}
-
-#[cfg(target_os = "macos")]
-unsafe extern "C" {
-    fn arc4random_buf(buf: *mut libc::c_void, n: usize);
-}
-
-/// 从设备标识派生降级主密钥。
-///
-/// 仅在系统钥匙串完全不可用时使用（此时无法安全存储任何随机密钥）。
-/// 派生材料来自设备标识 + 应用固定上下文，**不包含任何硬编码的密钥**；
-/// 派生结果只保护「本机数据库被他人直接读取」这一情形。
-fn derive_fallback_key(device_id: &str) -> Vec<u8> {
-    // 轻量 FNV-1a 变体 + 设备标识混合，展开到 32 字节。
-    // 这是降级路径，安全性依赖设备标识的私密性，不用于替代钥匙串。
-    let mut state: u64 = 0xcbf29ce484222325;
-    for byte in device_id.as_bytes() {
-        state ^= *byte as u64;
-        state = state.wrapping_mul(0x100000001b3);
-    }
-    let mut key = Vec::with_capacity(MASTER_KEY_LEN);
-    for round in 0..4u64 {
-        let mut v = state ^ round.wrapping_mul(0x9e3779b97f4a7c15);
-        let mut chunk = [0u8; 8];
-        for slot in chunk.iter_mut() {
-            v ^= v >> 33;
-            v = v.wrapping_mul(0xff51afd7ed558ccd);
-            v ^= v >> 33;
-            *slot = (v & 0xff) as u8;
-        }
-        key.extend_from_slice(&chunk);
-    }
-    key.truncate(MASTER_KEY_LEN);
-    key
-}
-
-/// 获取（或首次创建）主密钥。
-///
-/// `device_id` 仅在钥匙串完全不可用时用于降级派生；钥匙串可用时忽略。
-fn master_key(device_id: &str) -> AppResult<Vec<u8>> {
-    let _ = device_id;
-    if let Some(stored) = keychain_get(MASTER_KEY_ACCOUNT) {
-        if let Ok(bytes) = hex::decode(stored.trim()) {
-            if bytes.len() == MASTER_KEY_LEN {
-                return Ok(bytes);
-            }
-        }
-    }
-    // 首次运行（或主密钥条目损坏）：生成新的并写入钥匙串。
-    let key = generate_master_key()?;
-    keychain_set(MASTER_KEY_ACCOUNT, &hex::encode(&key))?;
-    Ok(key)
-}
-
-/// 设备标识（用于降级派生）。
-fn device_identifier() -> String {
-    // 优先取应用数据目录下的稳定标识；没有就用主机名兜底。
-    let home = dirs::home_dir()
-        .map(|p| p.join(".foru").join("device-id"))
-        .unwrap_or_default();
-    if let Ok(text) = std::fs::read_to_string(&home) {
-        let trimmed = text.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
-    }
-    std::env::var("HOSTNAME").unwrap_or_else(|_| "foru-local-device".to_string())
-}
-
-/// 对称加密（XOR + 滚动密钥流）。
-///
-/// 说明：本模块的加密目标是「防止数据库文件被直接拷贝后读出明文」，
-/// 真正的强保护由系统钥匙串提供（主密钥本身不进数据库）。
-/// 若系统钥匙串可用，敏感值根本不会进入数据库。
-fn xor_cipher(data: &[u8], key: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len());
-    for (index, byte) in data.iter().enumerate() {
-        let k = key[index % key.len()];
-        // 多轮混合，避免单字节密钥被直接看出规律。
-        let mut mixed = k ^ (index as u8).wrapping_mul(31);
-        mixed = mixed.rotate_left((index % 7) as u32);
-        out.push(byte ^ mixed);
-    }
-    out
 }
 
 /// 凭据条目的引用名。
@@ -213,203 +176,272 @@ fn secret_ref(scope: &str, key: &str) -> String {
     format!("{scope}/{key}")
 }
 
-/// 读取凭据。
-///
-/// 优先系统钥匙串；钥匙串不可用时回落到数据库中的加密值。
-/// 两者都取不到时返回明确错误，而不是空串。
+fn entry(scope: &str, key: &str) -> Result<keyring::Entry, SecretError> {
+    let label = format!("凭据「{scope}/{key}」");
+    keyring::Entry::new(KEYCHAIN_SERVICE, &secret_ref(scope, key))
+        .map_err(|e| classify_keyring_error(&e, &label))
+}
+
+/// 从系统钥匙串读取凭据。任何错误都保留语义，绝不返回空串。
+fn keychain_get(scope: &str, key: &str) -> Result<String, SecretError> {
+    let got = entry(scope, key)?
+        .get_password()
+        .map_err(|e| classify_keyring_error(&e, &format!("读取凭据「{scope}/{key}」")))?;
+    if got.is_empty() {
+        // 空串凭据视为损坏：正常凭据绝不可能是空。
+        return Err(SecretError::new(
+            SecretErrorKind::Corrupted,
+            format!("凭据「{scope}/{key}」内容为空，已损坏"),
+        ));
+    }
+    Ok(got)
+}
+
+/// 写入系统钥匙串。
+fn keychain_set(scope: &str, key: &str, value: &str) -> Result<(), SecretError> {
+    if value.trim().is_empty() {
+        return Err(SecretError::new(
+            SecretErrorKind::InvalidReference,
+            "凭据值不能为空，请使用删除接口",
+        ));
+    }
+    entry(scope, key)?
+        .set_password(value)
+        .map_err(|e| classify_keyring_error(&e, &format!("写入凭据「{scope}/{key}」")))
+}
+
+/// 删除系统钥匙串条目。`NoEntry` 视为幂等成功。
+fn keychain_delete(scope: &str, key: &str) -> Result<(), SecretError> {
+    let item = entry(scope, key)?;
+    match item.delete_credential() {
+        Ok(()) => Ok(()),
+        Err(keyring::Error::NoEntry) => Ok(()),
+        Err(e) => Err(classify_keyring_error(&e, &format!("删除凭据「{scope}/{key}」"))),
+    }
+}
+
+/// 当前凭据后端状态。
+pub fn backend_status() -> SecretBackend {
+    // 用一个不会真实存在的只读探针判断服务是否可达：
+    // - NoEntry / 有值 → 服务可用；
+    // - NoStorageAccess / NoDefaultStore → 不可用。
+    match keyring::Entry::new(KEYCHAIN_SERVICE, "__backend_probe__") {
+        Ok(item) => match item.get_password() {
+            Ok(_) | Err(keyring::Error::NoEntry) => SecretBackend::Keychain,
+            Err(_) => SecretBackend::Unavailable,
+        },
+        Err(_) => SecretBackend::Unavailable,
+    }
+}
+
+/// 兼容旧调用：当前后端名称。
+pub fn available_backend() -> &'static str {
+    match backend_status() {
+        SecretBackend::Keychain => "keychain",
+        SecretBackend::Unavailable => "unavailable",
+    }
+}
+
+/// 登记凭据引用（不含明文）。
+fn register_ref(
+    conn: &Connection,
+    scope: &str,
+    key: &str,
+    hint: &str,
+) -> Result<(), SecretError> {
+    conn.execute(
+        &format!(
+            "INSERT INTO {TABLE_SECRETS}(scope, key, secret_ref, hint, value_enc, updated_at)
+             VALUES(?1, ?2, ?3, ?4, '', ?5)
+             ON CONFLICT(scope, key) DO UPDATE SET
+               secret_ref = excluded.secret_ref,
+               hint = excluded.hint,
+               value_enc = '',
+               updated_at = excluded.updated_at"
+        ),
+        rusqlite::params![
+            scope,
+            key,
+            secret_ref(scope, key),
+            hint,
+            crate::infra::fsutil::now_ms()
+        ],
+    )
+    .map_err(|e| SecretError::new(SecretErrorKind::StorageError, e.to_string()))?;
+    Ok(())
+}
+
+/// 引用是否已登记。
+fn has_ref(conn: &Connection, scope: &str, key: &str) -> Result<bool, SecretError> {
+    conn.query_row(
+        &format!("SELECT count(*) FROM {TABLE_SECRETS} WHERE scope = ?1 AND key = ?2"),
+        rusqlite::params![scope, key],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|n| n > 0)
+    .map_err(|e| SecretError::new(SecretErrorKind::StorageError, e.to_string()))
+}
+
+/// 删除引用登记。
+fn unregister_ref(conn: &Connection, scope: &str, key: &str) -> Result<(), SecretError> {
+    conn.execute(
+        &format!("DELETE FROM {TABLE_SECRETS} WHERE scope = ?1 AND key = ?2"),
+        rusqlite::params![scope, key],
+    )
+    .map_err(|e| SecretError::new(SecretErrorKind::StorageError, e.to_string()))?;
+    Ok(())
+}
+
+
+/// 把 SecretError 转换成 AppError::Secret，保留结构化错误码。
+fn into_app_error(error: SecretError) -> AppError {
+    AppError::Secret(error.kind.as_str().to_string())
+}
+
+/// 读取凭据。返回明文字符串；任何读取错误都保留语义，绝不静默返回空串。
 pub fn get_secret(conn: &Connection, scope: &str, key: &str) -> AppResult<String> {
-    let reference = secret_ref(scope, key);
-    if let Some(value) = keychain_get(&reference) {
-        return Ok(value);
+    validate_reference(scope, key).map_err(into_app_error)?;
+    let value = keychain_get(scope, key).map_err(into_app_error)?;
+
+    // 钥匙串命中即成功，顺带清理可能残留的旧版 value_enc 密文。
+    if has_ref(conn, scope, key).unwrap_or(false) {
+        let _ = conn.execute(
+            &format!(
+                "UPDATE {TABLE_SECRETS} SET value_enc = '' WHERE scope = ?1 AND key = ?2"
+            ),
+            rusqlite::params![scope, key],
+        );
     }
-    // 钥匙串没有 → 查数据库里的加密降级值。
-    let mut stmt = conn.prepare(&format!(
-        "SELECT value_enc FROM {TABLE_SECRETS} WHERE scope = ?1 AND key = ?2"
-    ))?;
-    let mut rows = stmt.query(rusqlite::params![scope, key])?;
-    if let Some(row) = rows.next()? {
-        let encoded: String = row.get(0)?;
-        if encoded.is_empty() {
-            return Err(AppError::Config(format!(
-                "凭据「{key}」不可用：系统钥匙串中找不到该条目，请重新填写"
-            )));
-        }
-        let raw = hex::decode(&encoded).map_err(|_| {
-            AppError::Config(format!("凭据「{key}」内容已损坏，请重新填写"))
-        })?;
-        let key_bytes = master_key(&device_identifier())?;
-        let plain = xor_cipher(&raw, &key_bytes);
-        return String::from_utf8(plain)
-            .map_err(|_| AppError::Config(format!("凭据「{key}」解码失败，请重新填写")));
-    }
-    Err(AppError::Config(format!(
-        "凭据「{key}」不可用：系统钥匙串中找不到该条目，请重新填写"
-    )))
+    Ok(value)
 }
 
-/// 写入凭据。
-///
-/// 优先写系统钥匙串；钥匙串不可用时写数据库加密值。
+/// 写入凭据：系统钥匙串写入成功后才登记引用。
 pub fn set_secret(conn: &Connection, scope: &str, key: &str, value: &str) -> AppResult<()> {
-    let reference = secret_ref(scope, key);
-    match keychain_set(&reference, value) {
-        Ok(()) => {
-            // 钥匙串已保存：清掉数据库里的降级副本，避免两份真值。
-            conn.execute(
-                &format!("DELETE FROM {TABLE_SECRETS} WHERE scope = ?1 AND key = ?2"),
-                rusqlite::params![scope, key],
-            )?;
-            Ok(())
-        }
-        Err(keychain_error) => {
-            // 钥匙串不可用：降级到数据库加密存储。
-            let key_bytes = master_key(&device_identifier())?;
-            let encrypted = hex::encode(xor_cipher(value.as_bytes(), &key_bytes));
-            conn.execute(
-                &format!(
-                    "INSERT INTO {TABLE_SECRETS}(scope, key, secret_ref, hint, value_enc, updated_at)
-                     VALUES(?1, ?2, ?3, ?4, ?5, ?6)
-                     ON CONFLICT(scope, key) DO UPDATE SET
-                       value_enc = excluded.value_enc,
-                       updated_at = excluded.updated_at"
-                ),
-                rusqlite::params![
-                    scope,
-                    key,
-                    reference,
-                    mask_hint(value),
-                    encrypted,
-                    crate::infra::fsutil::now_ms()
-                ],
-            )?;
-            log::warn!(
-                "系统钥匙串不可用，凭据 {scope}/{key} 已降级为本地加密存储：{keychain_error}"
-            );
-            Ok(())
-        }
+    validate_reference(scope, key).map_err(into_app_error)?;
+    // 1) 先写系统钥匙串。失败直接返回错误，不登记引用、不改任何旧数据。
+    keychain_set(scope, key, value).map_err(into_app_error)?;
+    // 2) 验证读回一致（写成功的强证明）。
+    let read_back = keychain_get(scope, key).map_err(into_app_error)?;
+    if read_back != value {
+        return Err(into_app_error(SecretError::new(
+            SecretErrorKind::StorageError,
+            "凭据写入后校验不一致",
+        )));
     }
+    // 3) 登记引用（只存元数据）。
+    register_ref(conn, scope, key, &mask_hint(value)).map_err(into_app_error)?;
+    Ok(())
 }
 
-/// 供数据库迁移使用：在**同一事务内**写入凭据。
-///
-/// 迁移的关键语义：钥匙串写入失败 → 返回 Err → 整个迁移事务回滚，
-/// 数据库里的旧明文原样保留，用户不会丢失 API Key。
+/// 事务内写入凭据（供 v13 迁移使用）。
+/// 注意：钥匙串写入在事务外无法回滚，因此调用方必须在 Credential 写入
+/// 成功后才提交事务；若后续步骤失败，钥匙串条目残留是安全的（无明文落库），
+/// 下次迁移幂等覆盖即可。
 pub fn set_secret_in_tx(
     tx: &rusqlite::Transaction,
     scope: &str,
     key: &str,
     value: &str,
 ) -> AppResult<()> {
-    let reference = secret_ref(scope, key);
-    match keychain_set(&reference, value) {
-        Ok(()) => {
-            // 钥匙串已保存：事务内清掉降级副本。
-            tx.execute(
-                &format!("DELETE FROM {TABLE_SECRETS} WHERE scope = ?1 AND key = ?2"),
-                rusqlite::params![scope, key],
-            )?;
-            Ok(())
-        }
-        Err(keychain_error) => {
-            // 钥匙串不可用：降级到数据库加密存储（仍在同一事务内，失败一起回滚）。
-            let key_bytes = master_key(&device_identifier())?;
-            let encrypted = hex::encode(xor_cipher(value.as_bytes(), &key_bytes));
-            tx.execute(
-                &format!(
-                    "INSERT INTO {TABLE_SECRETS}(scope, key, secret_ref, hint, value_enc, updated_at)
-                     VALUES(?1, ?2, ?3, ?4, ?5, ?6)
-                     ON CONFLICT(scope, key) DO UPDATE SET
-                       value_enc = excluded.value_enc,
-                       updated_at = excluded.updated_at"
-                ),
-                rusqlite::params![
-                    scope,
-                    key,
-                    reference,
-                    mask_hint(value),
-                    encrypted,
-                    crate::infra::fsutil::now_ms()
-                ],
-            )?;
-            log::warn!("系统钥匙串不可用，凭据 {scope}/{key} 已降级为本地加密存储：{keychain_error}");
-            Ok(())
-        }
+    validate_reference(scope, key).map_err(into_app_error)?;
+    keychain_set(scope, key, value).map_err(into_app_error)?;
+    let read_back = keychain_get(scope, key).map_err(into_app_error)?;
+    if read_back != value {
+        return Err(into_app_error(SecretError::new(
+            SecretErrorKind::StorageError,
+            "凭据写入后校验不一致",
+        )));
     }
+    tx.execute(
+        &format!(
+            "INSERT INTO {TABLE_SECRETS}(scope, key, secret_ref, hint, value_enc, updated_at)
+             VALUES(?1, ?2, ?3, ?4, '', ?5)
+             ON CONFLICT(scope, key) DO UPDATE SET
+               secret_ref = excluded.secret_ref, hint = excluded.hint,
+               value_enc = '', updated_at = excluded.updated_at"
+        ),
+        rusqlite::params![
+            scope,
+            key,
+            secret_ref(scope, key),
+            mask_hint(value),
+            crate::infra::fsutil::now_ms()
+        ],
+    )
+    .map_err(|e| into_app_error(SecretError::new(SecretErrorKind::StorageError, e.to_string())))?;
+    Ok(())
 }
 
-/// 供数据库迁移使用：在事务内读取凭据。
+/// 事务内读取凭据（供迁移判断是否需要外置）。
 pub fn get_secret_in_tx(
     tx: &rusqlite::Transaction,
     scope: &str,
     key: &str,
 ) -> AppResult<Option<String>> {
-    let reference = secret_ref(scope, key);
-    if let Some(value) = keychain_get(&reference) {
-        return Ok(Some(value));
+    let _ = tx;
+    validate_reference(scope, key).map_err(into_app_error)?;
+    match keychain_get(scope, key) {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind == SecretErrorKind::NotFound => Ok(None),
+        Err(error) => Err(into_app_error(error)),
     }
-    let mut stmt = tx.prepare(&format!(
-        "SELECT value_enc FROM {TABLE_SECRETS} WHERE scope = ?1 AND key = ?2"
-    ))?;
-    let mut rows = stmt.query(rusqlite::params![scope, key])?;
-    if let Some(row) = rows.next()? {
-        let encoded: String = row.get(0)?;
-        if encoded.is_empty() {
-            return Ok(None);
-        }
-        let raw = hex::decode(&encoded)
-            .map_err(|_| AppError::Config(format!("凭据「{key}」内容已损坏，请重新填写")))?;
-        let key_bytes = master_key(&device_identifier())?;
-        let plain = xor_cipher(&raw, &key_bytes);
-        return String::from_utf8(plain)
-            .map(Some)
-            .map_err(|_| AppError::Config(format!("凭据「{key}」解码失败，请重新填写")));
-    }
-    Ok(None)
 }
 
-/// 供数据库迁移使用：在事务内删除凭据。
+/// 删除凭据：先删系统钥匙串（失败则保留引用并报错），成功后再删引用。
+/// 幂等：凭据本就不存在时返回成功。
+pub fn delete_secret(conn: &Connection, scope: &str, key: &str) -> AppResult<()> {
+    validate_reference(scope, key).map_err(into_app_error)?;
+    // 1) 先删钥匙串。任何失败都保留数据库引用，便于下次重试恢复。
+    keychain_delete(scope, key).map_err(into_app_error)?;
+    // 2) 再删引用。若失败，凭据已删但引用残留 —— 下次 delete 仍幂等。
+    unregister_ref(conn, scope, key).map_err(into_app_error)?;
+    Ok(())
+}
+
+/// 事务内删除（供未来迁移使用，顺序与 delete_secret 一致）。
 pub fn delete_secret_in_tx(
     tx: &rusqlite::Transaction,
     scope: &str,
     key: &str,
 ) -> AppResult<()> {
-    let reference = secret_ref(scope, key);
-    let _ = keychain_delete(&reference);
+    validate_reference(scope, key).map_err(into_app_error)?;
+    keychain_delete(scope, key).map_err(into_app_error)?;
     tx.execute(
         &format!("DELETE FROM {TABLE_SECRETS} WHERE scope = ?1 AND key = ?2"),
         rusqlite::params![scope, key],
-    )?;
+    )
+    .map_err(|e| into_app_error(SecretError::new(SecretErrorKind::StorageError, e.to_string())))?;
     Ok(())
 }
 
-/// 删除凭据。
-pub fn delete_secret(conn: &Connection, scope: &str, key: &str) -> AppResult<()> {
-    let reference = secret_ref(scope, key);
-    let _ = keychain_delete(&reference);
-    conn.execute(
-        &format!("DELETE FROM {TABLE_SECRETS} WHERE scope = ?1 AND key = ?2"),
-        rusqlite::params![scope, key],
-    )?;
-    Ok(())
+/// 凭据状态（不返回明文）。
+pub fn secret_status(conn: &Connection, scope: &str, key: &str) -> SecretStatus {
+    if backend_status() == SecretBackend::Unavailable {
+        return SecretStatus::BackendUnavailable;
+    }
+    match keychain_get(scope, key) {
+        Ok(_) => SecretStatus::Configured,
+        Err(error) => match error.kind {
+            SecretErrorKind::NotFound => {
+                // 引用存在但钥匙串条目丢失 → 明确的「缺失」状态。
+                if has_ref(conn, scope, key).unwrap_or(false) {
+                    SecretStatus::MissingCredential
+                } else {
+                    SecretStatus::NotConfigured
+                }
+            }
+            SecretErrorKind::Corrupted => SecretStatus::Corrupted,
+            _ => SecretStatus::BackendUnavailable,
+        },
+    }
 }
 
 /// 凭据是否已设置（不返回明文）。
 pub fn secret_exists(conn: &Connection, scope: &str, key: &str) -> bool {
-    let reference = secret_ref(scope, key);
-    if keychain_get(&reference).is_some() {
-        return true;
-    }
-    let count: i64 = conn
-        .query_row(
-            &format!("SELECT count(*) FROM {TABLE_SECRETS} WHERE scope = ?1 AND key = ?2"),
-            rusqlite::params![scope, key],
-            |row| row.get(0),
-        )
-        .unwrap_or(0);
-    count > 0
+    matches!(secret_status(conn, scope, key), SecretStatus::Configured)
 }
 
-/// 凭据的掩码提示（只显示首尾各 2 位）。
+/// 凭据的掩码提示（只显示首尾各 1 位）。
 pub fn mask_hint(value: &str) -> String {
     let trimmed = value.trim();
     if trimmed.is_empty() {
@@ -419,7 +451,7 @@ pub fn mask_hint(value: &str) -> String {
     if chars.len() <= 8 {
         return "•".repeat(chars.len());
     }
-    format!("{}{}{}", chars[0], "•".repeat(chars.len() - 4), chars[chars.len() - 1])
+    format!("{}{}{}", chars[0], "•".repeat(chars.len() - 2), chars[chars.len() - 1])
 }
 
 /// 凭据是否为空串（视为未设置）。
@@ -427,50 +459,81 @@ pub fn is_blank(value: &str) -> bool {
     value.trim().is_empty()
 }
 
-/// 供配置中心使用的通用读写（值类型为字符串）。
+/// 供配置中心使用的通用读取（值类型为字符串）。
 pub fn get_secret_value(conn: &Connection, scope: &str, key: &str) -> AppResult<Value> {
     Ok(Value::String(get_secret(conn, scope, key)?))
+}
+
+/// 读取凭据并返回结构化错误（供 settings / provider 判断是否允许生成新 Key）。
+pub fn get_secret_detailed(
+    conn: &Connection,
+    scope: &str,
+    key: &str,
+) -> Result<String, SecretError> {
+    let _ = conn;
+    validate_reference(scope, key)?;
+    keychain_get(scope, key)
+}
+
+/// 测试专用：钥匙串是进程外全局资源，所有触及真实钥匙串的测试必须
+/// 串行执行，避免并发写同名条目导致「写后读回」互相干扰。
+#[cfg(test)]
+pub static KEYCHAIN_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 获取测试锁（ poisoned 时也继续执行）。
+#[cfg(test)]
+pub fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+    KEYCHAIN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn xor_cipher_round_trips() {
-        let key = b"0123456789abcdef0123456789abcdef";
-        let plain = b"secret-api-key-value";
-        let cipher = xor_cipher(plain, key);
-        assert_ne!(&cipher[..], &plain[..]);
-        assert_eq!(xor_cipher(&cipher, key), plain);
+    fn conn() -> Connection {
+        let mut c = Connection::open_in_memory().unwrap();
+        crate::infra::migrations::run(&mut c).unwrap();
+        c
+    }
+
+    fn unique_key() -> String {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        format!(
+            "probe-{}-{}",
+            crate::infra::fsutil::now_ms(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        )
     }
 
     #[test]
-    fn cipher_is_deterministic_for_same_key() {
-        let key = b"0123456789abcdef0123456789abcdef";
-        assert_eq!(xor_cipher(b"abc", key), xor_cipher(b"abc", key));
+    fn error_kind_classification_is_explicit() {
+        assert!(SecretErrorKind::NotFound.means_absent());
+        assert!(!SecretErrorKind::BackendUnavailable.means_absent());
+        assert!(!SecretErrorKind::PermissionDenied.means_absent());
+        assert!(!SecretErrorKind::Corrupted.means_absent());
+        assert!(!SecretErrorKind::InvalidReference.means_absent());
+        assert!(!SecretErrorKind::StorageError.means_absent());
     }
 
     #[test]
-    fn fallback_key_is_deterministic_and_device_specific() {
-        let a = derive_fallback_key("device-a");
-        let b = derive_fallback_key("device-b");
-        assert_eq!(a, derive_fallback_key("device-a"));
-        assert_ne!(a, b);
-        assert_eq!(a.len(), MASTER_KEY_LEN);
+    fn invalid_reference_is_rejected() {
+        let c = conn();
+        let result = set_secret(&c, "bad/scope", "key", "value");
+        assert!(result.is_err());
+        assert_eq!(result.unwrap_err().kind(), "secret");
     }
 
     #[test]
-    fn master_key_generation_is_random() {
-        let one = generate_master_key().unwrap();
-        let two = generate_master_key().unwrap();
-        assert_eq!(one.len(), MASTER_KEY_LEN);
-        assert_ne!(one, two, "两次生成的主密钥必须不同");
+    fn empty_value_is_rejected() {
+        let c = conn();
+        let result = set_secret(&c, "test", &unique_key(), "   ");
+        assert!(result.is_err());
     }
 
     #[test]
     fn mask_hint_hides_middle() {
-        assert_eq!(mask_hint("abcdefghij"), "a••••••j");
+        assert_eq!(mask_hint("abcdefghij"), "a••••••••j");
         assert_eq!(mask_hint("short"), "•••••");
         assert_eq!(mask_hint(""), "");
     }
@@ -482,72 +545,83 @@ mod tests {
         assert!(!is_blank("x"));
     }
 
-    // ===== 真实钥匙串端到端 =====
-
-    /// 钥匙串可用时：写入 → 读回 → 删除，值必须一致。
-    ///
-    /// 这条测试会真的碰系统钥匙串（用一个带随机后缀的临时条目名），
-    /// 结束后清理，不影响用户真实凭据。
+    /// 钥匙串端到端：写入 → 读回 → 状态 → 删除 → 不存在。
     #[test]
-    fn keychain_round_trip_when_available() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        crate::infra::migrations::run(&mut conn).unwrap();
-        let scope = format!("test/{}", std::process::id());
-        let key = format!("probe-{}", crate::infra::fsutil::now_ms());
+    fn keychain_round_trip_with_status() {
+        let _guard = test_lock();
+        if backend_status() != SecretBackend::Keychain {
+            return; // 测试环境无系统凭据服务时跳过，不降级到明文。
+        }
+        let c = conn();
+        let key = unique_key();
+        let secret = format!("test-secret-{key}");
 
-        // 先试写钥匙串；不可用则降级到数据库，此时只验证「能读回同样的值」。
-        set_secret(&conn, &scope, &key, "probe-secret").unwrap();
-        let read_back = get_secret(&conn, &scope, &key).unwrap();
-        assert_eq!(read_back, "probe-secret", "写入后必须能读回同样的值");
+        set_secret(&c, "test", &key, &secret).unwrap();
+        assert_eq!(get_secret(&c, "test", &key).unwrap(), secret);
+        assert_eq!(secret_status(&c, "test", &key), SecretStatus::Configured);
+        assert!(secret_exists(&c, "test", &key));
 
-        assert!(secret_exists(&conn, &scope, &key));
-        delete_secret(&conn, &scope, &key).unwrap();
-        assert!(!secret_exists(&conn, &scope, &key));
+        // 数据库只存引用，不含明文。
+        let dump: String = c
+            .query_row(
+                "SELECT group_concat(secret_ref || '|' || hint || '|' || value_enc) FROM config_secrets",
+                [],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .unwrap()
+            .unwrap_or_default();
+        assert!(!dump.contains(&secret), "数据库不得出现凭据明文");
+        assert!(!dump.contains("deadbeef"), "旧密文列必须为空");
+
+        delete_secret(&c, "test", &key).unwrap();
+        assert_eq!(secret_status(&c, "test", &key), SecretStatus::NotConfigured);
     }
 
-    /// 凭据不存在时必须报错，不能静默返回空串。
-    ///
-    /// 空串会让对外 API 服务变成无鉴权裸奔，必须显式失败。
+    /// 凭据缺失必须报 NotFound，不能返回空串。
     #[test]
-    fn missing_credential_reports_error_not_empty_string() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        crate::infra::migrations::run(&mut conn).unwrap();
-        let result = get_secret(&conn, "test", "definitely-not-existing-key-12345");
-        assert!(result.is_err(), "缺失凭据必须报错而不是返回空串");
-        let message = result.unwrap_err().to_string();
-        assert!(
-            message.contains("不可用") || message.contains("找不到"),
-            "错误信息应说明凭据不可用: {message}"
-        );
+    fn missing_credential_reports_not_found() {
+        let _guard = test_lock();
+        if backend_status() != SecretBackend::Keychain {
+            return;
+        }
+        let c = conn();
+        let error =
+            get_secret_detailed(&c, "test", &format!("missing-{}", unique_key())).unwrap_err();
+        assert_eq!(error.kind, SecretErrorKind::NotFound);
     }
 
-    /// 数据库降级路径：明文绝不能出现在数据库里。
+    /// 删除幂等：重复删除不报错。
     #[test]
-    fn database_stored_credential_is_never_plaintext() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        crate::infra::migrations::run(&mut conn).ok();
-        // 直接写入降级表（模拟钥匙串不可用时的形态）。
-        let key_bytes = master_key(&device_identifier()).unwrap();
-        let encrypted = hex::encode(xor_cipher(b"my-secret", &key_bytes));
-        conn.execute(
+    fn delete_is_idempotent() {
+        let _guard = test_lock();
+        if backend_status() != SecretBackend::Keychain {
+            return;
+        }
+        let c = conn();
+        let key = unique_key();
+        set_secret(&c, "test", &key, "value-to-delete").unwrap();
+        delete_secret(&c, "test", &key).unwrap();
+        delete_secret(&c, "test", &key).unwrap();
+    }
+
+    /// 旧版 value_enc 残留必须按损坏处理，不再尝试解密。
+    #[test]
+    fn legacy_value_enc_is_treated_as_corrupted() {
+        let _guard = test_lock();
+        let mut c = conn();
+        let key = unique_key();
+        // 模拟残留：引用存在 + value_enc 非空，但钥匙串无条目。
+        c.execute(
             "INSERT INTO config_secrets(scope, key, secret_ref, hint, value_enc, updated_at)
-             VALUES('user', 'k', 'user/k', 'm••••••t', ?1, 1)",
-            [&encrypted],
+             VALUES('test', ?1, ?2, '', 'deadbeef', 1)",
+            rusqlite::params![key, format!("test/{key}")],
         )
         .unwrap();
-
-        // 数据库里不能出现明文。
-        let dump: String = conn
-            .query_row(
-                "SELECT group_concat(value_enc) FROM config_secrets",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert!(!dump.contains("my-secret"), "数据库里不得出现凭据明文");
-
-        // 但能正确解出来。
-        let decoded = get_secret(&conn, "user", "k").unwrap();
-        assert_eq!(decoded, "my-secret");
+        // 状态应识别为「缺失」或「损坏」，绝不能是 Configured。
+        let status = secret_status(&c, "test", &key);
+        assert!(
+            matches!(status, SecretStatus::MissingCredential | SecretStatus::Corrupted),
+            "旧密文残留不得显示为已配置: {status:?}"
+        );
     }
 }

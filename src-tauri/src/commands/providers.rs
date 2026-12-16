@@ -28,12 +28,19 @@ pub async fn provider_delete(
     providers::delete(&state.db, &id).await
 }
 
+/// 从 Secret Service 注入真实密钥后再执行需要鉴权的操作。
+/// 前端传来的 config.api_key 恒为空（脱敏），绝不信任；密钥只从后端取。
+async fn auth_config(state: &AppState, config: ProviderConfig) -> AppResult<ProviderConfig> {
+    providers::hydrate(&state.db, config).await
+}
+
 /// 一键拉取该服务商本地已部署的模型列表（不写库，仅返回供 UI 选择）。
 #[tauri::command]
 pub async fn provider_models(
     state: State<'_, AppState>,
     config: ProviderConfig,
 ) -> AppResult<Vec<ModelRecord>> {
+    let config = auth_config(&state, config).await?;
     providers::fetch_models(&state.http, &config).await
 }
 
@@ -42,6 +49,7 @@ pub async fn provider_service_status(
     state: State<'_, AppState>,
     config: ProviderConfig,
 ) -> AppResult<ProviderServiceStatus> {
+    let config = auth_config(&state, config).await?;
     Ok(providers::service_status(&state.http, &state.services, &config).await)
 }
 
@@ -51,6 +59,7 @@ pub async fn provider_service_start(
     app: AppHandle,
     config: ProviderConfig,
 ) -> AppResult<ProviderServiceStatus> {
+    let config = auth_config(&state, config).await?;
     providers::service_start(&state.http, &state.services, &app, &config).await
 }
 
@@ -73,5 +82,6 @@ pub async fn provider_service_stop(
             log::warn!("停止服务商 {} 时重置引擎状态失败：{error}", config.id);
         }
     }
+    let config = auth_config(&state, config).await?;
     providers::service_stop(&state.http, &state.services, &config).await
 }

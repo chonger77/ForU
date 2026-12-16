@@ -52,8 +52,23 @@ export interface ConfigValidationError {
   message: string
 }
 
-/** 凭据存储后端。 */
-export type SecretBackend = 'keychain' | 'encrypted'
+/** 凭据存储后端（P1.1-B：系统钥匙串为唯一后端，无本地加密降级）。 */
+export type SecretBackend = 'keychain' | 'unavailable'
+
+/**
+ * 单个凭据的状态（不返回明文）。
+ * - configured：已设置且可读取
+ * - not_configured：从未设置
+ * - missing_credential：引用存在但钥匙串条目丢失
+ * - corrupted：凭据损坏
+ * - backend_unavailable：系统凭据服务不可用
+ */
+export type SecretStatus =
+  | 'configured'
+  | 'not_configured'
+  | 'missing_credential'
+  | 'corrupted'
+  | 'backend_unavailable'
 
 /** 构造带实例的作用域，如 `model:abc`。 */
 export function scopeKey(scope: ConfigScope, instance?: string): string {
@@ -125,7 +140,13 @@ export const configClient = {
   import: (bundle: ConfigBundle): Promise<number> =>
     invoke<number>('config_import', { bundle }),
 
-  /** 读取敏感凭据。 */
+  /**
+   * 读取敏感凭据明文。
+   *
+   * ⚠️ 仅供用户**主动**点击「查看/复制」时调用；普通页面初始化、列表渲染
+   * 一律改用 `secretStatus` / `secretExists`，不得在挂载时读取明文，
+   * 也不得把返回值存入 localStorage 或普通 store 持久化。
+   */
   secretGet: (scope: string, key: string): Promise<string> =>
     invoke<string>('secret_get', { scope, key }),
 
@@ -144,6 +165,10 @@ export const configClient = {
   /** 当前凭据存储后端。 */
   secretBackend: (): Promise<SecretBackend> =>
     invoke<SecretBackend>('secret_backend'),
+
+  /** 凭据状态（推荐普通页面使用：只返回状态，不返回明文）。 */
+  secretStatus: (scope: string, key: string): Promise<SecretStatus> =>
+    invoke<SecretStatus>('secret_status', { scope, key }),
 }
 
 /**

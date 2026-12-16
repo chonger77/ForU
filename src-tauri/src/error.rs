@@ -16,6 +16,12 @@ pub enum AppError {
     Engine(String),
     #[error("配置错误: {0}")]
     Config(String),
+    /// 凭据/系统钥匙串错误。携带结构化错误码（not_found /
+    /// backend_unavailable / permission_denied / corrupted /
+    /// invalid_reference / storage_error），调用方据此区分处理，
+    /// 仅 not_found 允许按业务规则触发「首次生成」。
+    #[error("凭据错误: {0}")]
+    Secret(String),
     #[error("下载错误: {0}")]
     Download(String),
     #[error("生成已取消")]
@@ -34,6 +40,7 @@ impl AppError {
             AppError::Http(_) => "http",
             AppError::Engine(_) => "engine",
             AppError::Config(_) => "config",
+            AppError::Secret(_) => "secret",
             AppError::Download(_) => "download",
             AppError::Cancelled => "cancelled",
             AppError::Paused => "paused",

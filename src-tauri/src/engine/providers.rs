@@ -1,6 +1,9 @@
 //! 模型服务商注册中心：内置预设 + 用户自定义（OpenAI 兼容 / Ollama 协议）。
 //!
-//! - 配置存于 KV（`providers`），无需新增数据库迁移。
+//! - 配置存于 KV（`providers`），API Key 存系统钥匙串（P1.1-B 起）。
+//! - **前端永不持有真实 API Key**：`list` 返回的 config.api_key 恒为空；
+//!   需要鉴权的操作（拉取模型 / 健康检查 / 服务启停）由命令层调用 `hydrate`
+//!   按 provider id 从 Secret Service 取回密钥，仅在内存中注入。
 //! - 「一键拉取」通过各协议的模型列表接口在应用内读取本机已部署模型。
 //! - 服务启停复用 `ServicePool` 精确管理本应用 spawn 的进程，避免误杀外部服务。
 
@@ -11,6 +14,7 @@ use reqwest::Client;
 use serde_json::Value;
 use tauri::{AppHandle, Emitter};
 
+use crate::config::secrets::{self, SecretErrorKind};
 use crate::error::{AppError, AppResult};
 use crate::infra::db::{self, Db};
 use crate::infra::fsutil::now_ms;
@@ -19,6 +23,8 @@ use crate::types::{ModelRecord, ProviderConfig, ProviderServiceStatus};
 use super::services::ServicePool;
 
 pub const PROVIDERS_KEY: &str = "providers";
+/// Provider 凭据在 Secret Service 中的作用域，条目名为 provider/{id}。
+pub const PROVIDER_SCOPE: &str = "provider";
 
 /// 内置服务商预设。用户可在设置中覆盖其 base_url / api_key / 启动命令。
 pub fn presets() -> Vec<ProviderConfig> {
@@ -54,15 +60,21 @@ pub fn presets() -> Vec<ProviderConfig> {
     ]
 }
 
-/// 读取用户自定义/覆盖的服务商配置。
+/// 读取用户自定义/覆盖的服务商配置（**不含密钥**）。
+///
+/// KV 里的 `api_key` 一律不信任、不加载：
+/// - P1.1-B 起密钥只存 Secret Service；
+/// - 万一旧库 KV 残留明文，也在读取时清空，避免流入前端或日志。
+/// 需要密钥的鉴权操作请调用 `hydrate`。
 pub async fn load_custom(db: &Db) -> AppResult<Vec<ProviderConfig>> {
     let raw: Option<String> = db::call(db, |conn| db::kv_get(conn, PROVIDERS_KEY)).await?;
     match raw {
         Some(text) => {
             let mut parsed: Vec<ProviderConfig> = serde_json::from_str(&text).unwrap_or_default();
-            // 持久化中的每一项都是用户配置；兼容新增字段前的内置项覆盖记录。
             for config in &mut parsed {
                 config.configured = true;
+                // 强制剥离：KV 中的任何 api_key 都不再作为凭据来源。
+                config.api_key = String::new();
             }
             Ok(parsed)
         }
@@ -70,9 +82,43 @@ pub async fn load_custom(db: &Db) -> AppResult<Vec<ProviderConfig>> {
     }
 }
 
+/// 保存配置到 KV。调用方保证传入项 api_key 已清空（本函数再做一次兜底剥离）。
 async fn save_custom(db: &Db, items: &[ProviderConfig]) -> AppResult<()> {
-    let value = serde_json::to_string(items)?;
+    let sanitized: Vec<ProviderConfig> = items
+        .iter()
+        .cloned()
+        .map(|mut c| {
+            c.api_key = String::new();
+            c
+        })
+        .collect();
+    let value = serde_json::to_string(&sanitized)?;
     db::call(db, move |conn| db::kv_set(conn, PROVIDERS_KEY, &value)).await
+}
+
+/// 按 provider id 从 Secret Service 取回真实密钥，注入到 config 内存中。
+///
+/// 仅供 Rust 内部鉴权操作使用（拉取模型 / 健康检查 / 服务启停），
+/// 返回值**绝不能**传给前端 IPC。
+/// - 凭据不存在 → api_key 留空（该 provider 未配置密钥，属正常）。
+/// - 后端不可用 / 凭据损坏 → 返回明确错误，绝不静默当空密钥处理。
+pub async fn hydrate(db: &Db, mut config: ProviderConfig) -> AppResult<ProviderConfig> {
+    if config.id.trim().is_empty() {
+        return Ok(config);
+    }
+    let id = config.id.clone();
+    let stored = db::call(db, move |conn| {
+        match secrets::get_secret_detailed(conn, PROVIDER_SCOPE, &id) {
+            Ok(value) => Ok(Some(value)),
+            Err(error) if error.kind == SecretErrorKind::NotFound => Ok(None),
+            Err(error) => Err(AppError::Secret(error.kind.as_str().to_string())),
+        }
+    })
+    .await?;
+    if let Some(key) = stored {
+        config.api_key = key;
+    }
+    Ok(config)
 }
 
 /// 合并内置预设与用户配置：用户项按 id 覆盖内置项。
@@ -112,13 +158,49 @@ pub fn validate_base_url(raw: &str) -> AppResult<()> {
 }
 
 /// 保存（新增或更新）一个服务商配置。
+///
+/// 密钥处理顺序（保证新旧一致、失败不留半截）：
+/// 1. 若提交了新的 api_key → 先写 Secret Service 并校验读回；
+/// 2. 成功后才保存配置到 KV（KV 内 api_key 恒为空）；
+/// 3. 若提交空 api_key → 视为「清空密钥」，删除对应凭据条目。
+/// 任何一步失败都返回错误，不动其它数据。
 pub async fn save(db: &Db, config: ProviderConfig) -> AppResult<Vec<ProviderConfig>> {
     if config.id.trim().is_empty() {
         return Err(AppError::Config("服务商 ID 不能为空".into()));
     }
     validate_base_url(&config.base_url)?;
+
+    let id = config.id.clone();
+    let new_key = config.api_key.trim().to_string();
+
+    // 1) 先处理密钥：写入成功（或明确删除）后才动配置。
+    if new_key.is_empty() {
+        // 用户清空密钥：删除凭据。NotFound 视为幂等成功。
+        let delete_id = id.clone();
+        db::call(db, move |conn| {
+            match secrets::delete_secret(conn, PROVIDER_SCOPE, &delete_id) {
+                Ok(()) => Ok(()),
+                Err(AppError::Secret(ref code)) if code == SecretErrorKind::NotFound.as_str() => {
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            }
+        })
+        .await?;
+    } else {
+        // 写入新密钥（内部已校验读回一致）。
+        let key_to_store = new_key.clone();
+        let store_id = id.clone();
+        db::call(db, move |conn| {
+            secrets::set_secret(conn, PROVIDER_SCOPE, &store_id, &key_to_store)
+        })
+        .await?;
+    }
+
+    // 2) 保存配置（剥离 api_key）。
     let mut custom = load_custom(db).await?;
     let mut config = config;
+    config.api_key = String::new();
     config.configured = true;
     if let Some(existing) = custom.iter_mut().find(|p| p.id == config.id) {
         *existing = config;
@@ -130,7 +212,19 @@ pub async fn save(db: &Db, config: ProviderConfig) -> AppResult<Vec<ProviderConf
 }
 
 /// 删除服务商配置（内置项仅恢复默认，不真正删除）。
+/// 同时清理对应凭据条目；NotFound 视为幂等成功。
 pub async fn delete(db: &Db, id: &str) -> AppResult<Vec<ProviderConfig>> {
+    // 先删凭据（失败则中止，避免留下孤儿密钥）；再删配置。
+    let secret_id = id.to_string();
+    let del_id = secret_id.clone();
+    db::call(db, move |conn| {
+        match secrets::delete_secret(conn, PROVIDER_SCOPE, &del_id) {
+            Ok(()) => Ok(()),
+            Err(AppError::Secret(ref code)) if code == SecretErrorKind::NotFound.as_str() => Ok(()),
+            Err(error) => Err(error),
+        }
+    })
+    .await?;
     let mut custom = load_custom(db).await?;
     custom.retain(|p| p.id != id);
     save_custom(db, &custom).await?;
@@ -395,4 +489,166 @@ pub async fn service_stop(
         );
     }
     Ok(st)
+}
+
+#[cfg(test)]
+mod secret_tests {
+    use super::*;
+    use crate::config::secrets::{self, SecretBackend};
+    use std::sync::{Arc, Mutex};
+
+    fn test_db() -> Db {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::infra::migrations::run(&mut conn).unwrap();
+        Arc::new(Mutex::new(conn))
+    }
+
+    fn fake_config(id: &str, api_key: &str) -> ProviderConfig {
+        ProviderConfig {
+            id: id.into(),
+            name: format!("Test {id}"),
+            preset: "custom".into(),
+            protocol: "openai".into(),
+            base_url: "http://127.0.0.1:9999".into(),
+            api_key: api_key.into(),
+            models_path: "/v1/models".into(),
+            health_path: "/health".into(),
+            start_cmd: String::new(),
+            stop_cmd: String::new(),
+            builtin: false,
+            configured: true,
+            created_at: now_ms(),
+        }
+    }
+
+    fn keychain_ready() -> bool {
+        secrets::backend_status() == SecretBackend::Keychain
+    }
+
+    fn cleanup(id: &str) {
+        if let Ok(conn) = rusqlite::Connection::open_in_memory() {
+            let _ = secrets::delete_secret(&conn, PROVIDER_SCOPE, id);
+        }
+    }
+
+    /// 保存后：KV 不含明文，list 返回值 api_key 恒空。
+    #[tokio::test]
+    async fn save_strips_key_from_config_and_list() {
+        let _guard = crate::config::secrets::test_lock();
+        if !keychain_ready() { return; }
+        let db = test_db();
+        let id = format!("probe-save-{}", now_ms());
+        let key = format!("sk-test-{}", id);
+
+        let list = save(&db, fake_config(&id, &key)).await.unwrap();
+        let saved = list.iter().find(|p| p.id == id).unwrap();
+        assert!(saved.api_key.is_empty(), "列表不得返回真实密钥");
+
+        // KV 里也不得有明文。
+        let raw = db::call(&db, |c| db::kv_get(c, PROVIDERS_KEY)).await.unwrap().unwrap();
+        assert!(!raw.contains(&key), "KV 不得出现密钥明文: {raw}");
+
+        cleanup(&id);
+    }
+
+    /// hydrate 能从 Secret Service 回读密钥，且出错语义保留。
+    #[tokio::test]
+    async fn hydrate_restores_key_from_secret_service() {
+        let _guard = crate::config::secrets::test_lock();
+        if !keychain_ready() { return; }
+        let db = test_db();
+        let id = format!("probe-hydrate-{}", now_ms());
+        let key = format!("sk-test-{}", id);
+
+        save(&db, fake_config(&id, &key)).await.unwrap();
+        let hydrated = hydrate(&db, fake_config(&id, "")).await.unwrap();
+        assert_eq!(hydrated.api_key, key, "hydrate 必须回读密钥");
+
+        // 未配置的 provider → 空密钥（NotFound 不算错误）。
+        let absent = hydrate(&db, fake_config(&format!("{id}-absent"), "")).await.unwrap();
+        assert!(absent.api_key.is_empty());
+
+        cleanup(&id);
+    }
+
+    /// 多个 Provider 密钥相互独立。
+    #[tokio::test]
+    async fn multiple_providers_have_independent_secrets() {
+        let _guard = crate::config::secrets::test_lock();
+        if !keychain_ready() { return; }
+        let db = test_db();
+        let base = now_ms();
+        let id_a = format!("probe-a-{base}");
+        let id_b = format!("probe-b-{base}");
+        let key_a = format!("sk-A-{base}");
+        let key_b = format!("sk-B-{base}");
+
+        save(&db, fake_config(&id_a, &key_a)).await.unwrap();
+        save(&db, fake_config(&id_b, &key_b)).await.unwrap();
+
+        assert_eq!(hydrate(&db, fake_config(&id_a, "")).await.unwrap().api_key, key_a);
+        assert_eq!(hydrate(&db, fake_config(&id_b, "")).await.unwrap().api_key, key_b);
+
+        cleanup(&id_a);
+        cleanup(&id_b);
+    }
+
+    /// 修改 provider 密钥：新旧一致，旧值被替换。
+    #[tokio::test]
+    async fn updating_provider_key_replaces_old() {
+        let _guard = crate::config::secrets::test_lock();
+        if !keychain_ready() { return; }
+        let db = test_db();
+        let id = format!("probe-update-{}", now_ms());
+        let key1 = format!("sk-old-{id}");
+        let key2 = format!("sk-new-{id}");
+
+        save(&db, fake_config(&id, &key1)).await.unwrap();
+        save(&db, fake_config(&id, &key2)).await.unwrap();
+        assert_eq!(hydrate(&db, fake_config(&id, "")).await.unwrap().api_key, key2);
+
+        cleanup(&id);
+    }
+
+    /// 删除 provider：凭据一并清理。
+    #[tokio::test]
+    async fn delete_removes_secret() {
+        let _guard = crate::config::secrets::test_lock();
+        if !keychain_ready() { return; }
+        let db = test_db();
+        let id = format!("probe-del-{}", now_ms());
+        let key = format!("sk-test-{id}");
+
+        save(&db, fake_config(&id, &key)).await.unwrap();
+        delete(&db, &id).await.unwrap();
+
+        // 删除后 hydrate 应拿不到密钥。
+        let hydrated = hydrate(&db, fake_config(&id, "")).await.unwrap();
+        assert!(hydrated.api_key.is_empty(), "删除后凭据应被清理");
+        cleanup(&id);
+    }
+
+    /// 配置与凭据不一致：KV 残留明文也不作为凭据来源。
+    #[tokio::test]
+    async fn kv_plaintext_is_never_used_as_credential() {
+        let _guard = crate::config::secrets::test_lock();
+        if !keychain_ready() { return; }
+        let db = test_db();
+        let id = format!("probe-legacy-{id_placeholder}", id_placeholder = now_ms());
+        let fake_plain = format!("sk-legacy-{id}");
+
+        // 模拟旧库：KV 里残留明文，但 Secret Service 无条目。
+        let mut cfg = fake_config(&id, &fake_plain);
+        cfg.api_key = fake_plain.clone();
+        let arr = serde_json::to_string(&[cfg]).unwrap();
+        let arr_move = arr.clone();
+        db::call(&db, move |c| db::kv_set(c, PROVIDERS_KEY, &arr_move)).await.unwrap();
+
+        // load_custom 必须剥离明文；hydrate 也拿不到。
+        let loaded = load_custom(&db).await.unwrap();
+        assert!(loaded[0].api_key.is_empty(), "KV 明文不得流入配置");
+        let hydrated = hydrate(&db, fake_config(&id, "")).await.unwrap();
+        assert!(hydrated.api_key.is_empty(), "无 secret 条目时不得用 KV 明文");
+        cleanup(&id);
+    }
 }

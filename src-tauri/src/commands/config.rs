@@ -206,13 +206,23 @@ pub async fn secret_exists(
     db::call(&db, move |conn| Ok(secrets::secret_exists(conn, &scope, &key))).await
 }
 
-/// 当前凭据存储后端（钥匙串 / 本地加密降级）。
+/// 当前凭据存储后端（系统钥匙串 / 不可用）。
 #[tauri::command]
 pub async fn secret_backend() -> AppResult<String> {
-    Ok(match secrets::available_backend() {
-        secrets::SecretBackend::Keychain => "keychain".to_string(),
-        secrets::SecretBackend::Encrypted => "encrypted".to_string(),
-    })
+    Ok(secrets::available_backend().to_string())
+}
+
+/// 凭据服务的详细状态：后端是否可用、各类凭据当前状态。
+/// 只返回状态与掩码提示，绝不返回明文。
+#[tauri::command]
+pub async fn secret_status(
+    state: State<'_, AppState>,
+    scope: String,
+    key: String,
+) -> AppResult<secrets::SecretStatus> {
+    let db = state.db.clone();
+    db::call(&db, move |conn| Ok(secrets::secret_status(conn, &scope, &key)))
+        .await
 }
 
 /// 把字段级校验错误格式化成一条可读消息。

@@ -581,6 +581,7 @@ pub fn run() {
             commands::config::secret_delete,
             commands::config::secret_exists,
             commands::config::secret_backend,
+            commands::config::secret_status,
         ]);
 
     let app = match builder.build(tauri::generate_context!()) {

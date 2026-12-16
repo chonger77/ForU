@@ -1,6 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import { open } from '@tauri-apps/plugin-dialog'
 import { errorMessage, ipc } from '../lib/ipc'
+import { configClient } from '../lib/configClient'
 import type { AppSettings, CliAgentInfo, CliInstallStatus, HwInfo, SearchProvider } from '../lib/types'
 import { formatGb } from '../lib/utils'
 import { useModelsStore } from '../stores/models'
@@ -1016,13 +1017,14 @@ export function SettingsView() {
                       <input className="input mono" aria-label="API 端口" type="number" value={settings.apiPort}
                         onChange={(event) => update({ apiPort: Math.max(1024, Math.min(65535, Number(event.target.value) || 13300)) })} />
                     </Field>
-                    <Field label="API Key" hint="OpenAI 兼容协议要求 Bearer 鉴权；此 Key 仅用于本机 127.0.0.1 服务，不是云端账号密钥。">
+                    <Field label="API Key" hint="仅显示掩码；点击「复制」时才从系统钥匙串读取真实 Key。此 Key 用于本机 127.0.0.1 服务，不是云端账号密钥。">
                       <div className="embed-config">
                         <input className="input mono" readOnly aria-label="API Key" value={settings.apiKey} placeholder="保存后自动生成" />
                         <Button variant="outline" disabled={!settings.apiKey}
-                          onClick={() => void navigator.clipboard.writeText(settings.apiKey)
+                          onClick={() => void configClient.secretGet('user', 'apiKey')
+                            .then((key) => navigator.clipboard.writeText(key))
                             .then(() => toast('success', 'API Key 已复制'))
-                            .catch(() => toast('error', '复制失败，请手动复制'))}>
+                            .catch(() => toast('error', '读取或复制失败，请确认系统凭据可用'))}>
                           <CopyIcon size={14} />复制
                         </Button>
                       </div>

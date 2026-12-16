@@ -629,6 +629,7 @@ mod tests {
 
     #[test]
     fn migrates_real_database_copy_when_requested() {
+        let _guard = crate::config::secrets::test_lock();
         let Some(path) = std::env::var_os("FORU_MIGRATION_TEST_DB") else {
             return;
         };
@@ -748,6 +749,7 @@ mod tests {
 
     #[test]
     fn v13_moves_settings_fields_into_config_entries() {
+        let _guard = crate::config::secrets::test_lock();
         let mut conn = legacy_db_v12();
         // 旧版设置：API Key 是明文。
         let settings = serde_json::json!({
@@ -923,6 +925,7 @@ mod tests {
     /// 曾经的实现按 snake_case 判断，导致明文被写进 config_entries。
     #[test]
     fn v13_never_writes_api_key_into_plain_config_table() {
+        let _guard = crate::config::secrets::test_lock();
         let mut conn = legacy_db_v12();
         let settings = serde_json::json!({
             "temperature": 0.7,

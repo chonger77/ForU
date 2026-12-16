@@ -81,7 +81,10 @@ tokio-tungstenite = "0.29"
 # CLI REPL 的 raw 模式行编辑（方向键 / UTF-8 / 历史）需要 termios/ioctl。
 libc = "0.2"
 
-# macOS 凭据存系统钥匙串（Keychain），不落数据库、不硬编码密钥。
-# 只在 macOS 生效，Windows / Linux 走本地加密降级路径。
-[target.'cfg(target_os = "macos")'.dependencies]
+# 凭据一律存操作系统安全存储，不落数据库明文、不硬编码密钥。
+# keyring 4.2 的 v1 feature（默认）原生覆盖三平台：
+#   macOS  → Apple Keychain
+#   Windows→ Windows Credential Manager
+#   Linux  → Secret Service (zbus / D-Bus)
+# P1.1-B 起不再有任何本地加密降级路径；后端不可用时明确报错。
 keyring = "=4.2.0"
