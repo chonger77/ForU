@@ -1,6 +1,6 @@
 import { create } from 'zustand'
 import { parseToolMeta } from '../lib/agentTools'
-import { chatStream, errorMessage, ipc } from '../lib/ipc'
+import { chatStream, errorMessage, errorCode, ipc } from '../lib/ipc'
 import { CommitBuffer } from '../lib/streamBatch'
 import { deriveTitle } from '../lib/utils'
 import {
@@ -1752,6 +1752,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
       buffer.flush()
       throughputMeter?.stop()
       removeEmptyAssistant()
+      // P3.2 B1：同一任务已有在途 turn（后端门闩拒绝）时给明确提示，
+      // 而不是把它当成一次普通生成失败。
+      if (errorCode(error) === 'task_busy') {
+        useUiStore.getState().toast(
+          'info',
+          '该任务正在执行中，请等待当前步骤完成，或先取消后再重新发送。',
+        )
+      }
       // 与 error 事件同口径：失败结果无条件记录，UI 状态只在仍是本会话时改。
       sendError = errorMessage(error)
       pendingTurnErrors.set(sessionId, sendError)

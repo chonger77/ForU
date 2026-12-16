@@ -16,6 +16,7 @@ pub mod providers;
 pub mod runtime;
 pub mod session;
 pub mod settings;
+pub mod task;
 pub mod worktree;
 pub mod workspace;
 use tauri::State;

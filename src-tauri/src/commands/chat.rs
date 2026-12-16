@@ -52,6 +52,85 @@ impl Drop for TurnCancelRegistration<'_> {
     }
 }
 
+/// P3.2 B1：Task turn 生命周期守卫。覆盖整个 chat_send turn（含加载/排队/工具/落库）。
+/// - `terminal` 由三条终态分支（Done/Error/Cancelled）在状态**写库成功后**置位；
+/// - Drop 时若仍未达终态（任意早退路径：加载失败、早到取消、排队超时、? 早退），
+///   投递一次异步兜底写 failed(early_exit)，避免任务永远卡在 running；
+/// - 门闩由独立的 `TaskPermit` 持有并在其 Drop 时释放，本守卫不负责门闩。
+///
+/// P3.2 B1 最小修复二：Drop 运行在 Tokio poll 线程，禁止在其中同步抢 DB 锁或执行
+/// SQL。改为把 owned `Db`（Arc 克隆）+ session_id + turn_id 移入 spawn_blocking，
+/// 在阻塞池里完成兜底写入；终态保护与 active_turn_id 校验仍由 `transition` 保证
+/// （非 BeginTurn 且目标已终态 / turn 不匹配一律拒绝，故不会覆盖已落库的
+/// completed/failed/cancelled）。写入失败记 error 日志，不静默吞掉。
+struct TaskTurnGuard {
+    db: crate::infra::db::Db,
+    session_id: String,
+    turn_id: String,
+    is_task: bool,
+    terminal: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for TaskTurnGuard {
+    fn drop(&mut self) {
+        if !self.is_task || self.terminal.load(Ordering::SeqCst) {
+            return;
+        }
+        // 取得 owned 数据后交给后台阻塞池；guard 析构不会让这些 Arc/String 失效。
+        let db = self.db.clone();
+        let session_id = self.session_id.clone();
+        let turn_id = self.turn_id.clone();
+        // 互斥分支各自 move 一批 owned 数据：正常走 Tokio 阻塞池；若 guard 恰在
+        // runtime 之外析构（进程收尾/脱离 runtime），降级为独立 OS 线程，
+        // 两种路径都不在 poll 线程同步抢锁或执行 SQL。
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                let _ = handle.spawn_blocking(move || {
+                    if let Err(err) = Self::write_early_exit_fallback(&db, &session_id, &turn_id) {
+                        log::error!(
+                            "任务 {session_id} 早退兜底状态写入失败（turn={turn_id}）: {}",
+                            err.message()
+                        );
+                    }
+                });
+            }
+            Err(_no_runtime) => {
+                std::thread::spawn(move || {
+                    if let Err(err) = Self::write_early_exit_fallback(&db, &session_id, &turn_id) {
+                        log::error!(
+                            "任务 {session_id} 早退兜底状态写入失败（turn={turn_id}，无 Tokio runtime）: {}",
+                            err.message()
+                        );
+                    }
+                });
+            }
+        }
+    }
+}
+
+impl TaskTurnGuard {
+    /// 在阻塞线程内执行早退兜底写入。复用统一 `transition`，因此天然具备
+    /// is_task 校验、终态保护、active_turn_id 归属校验与 affected==0 拒写。
+    fn write_early_exit_fallback(
+        db: &crate::infra::db::Db,
+        session_id: &str,
+        turn_id: &str,
+    ) -> crate::error::AppResult<()> {
+        let conn = db
+            .lock()
+            .map_err(|_| crate::error::AppError::Db("数据库锁已中毒（早退兜底）".into()))?;
+        crate::infra::task::transition(
+            &conn,
+            session_id,
+            &crate::infra::task::Transition::Fail {
+                turn_id: turn_id.to_string(),
+                reason: Some("early_exit_before_terminal_event".into()),
+            },
+        )
+        .map(|_| ())
+    }
+}
+
 /// 后端明确拒绝图片 content 时，把原始 HTTP 错误翻译成可行动提示。
 /// mlx-lm 对纯文本模型会返回 `Only 'text' content type is supported.`；
 /// 其它 OpenAI 兼容服务也有类似措辞，统一在此兜底，不能让用户直接看到 404/400 原文。
@@ -1573,6 +1652,9 @@ pub struct ApprovalContext<'a> {
     pub channel: &'a Channel<ChatEvent>,
     pub meta: &'a ChatEventMeta,
     pub session_id: &'a str,
+    /// P3.2 B1：任务场景下用于写 waiting_approval / 恢复 running 的数据库连接。
+    /// None = 普通会话，不写任务状态。Some = Agent Task。
+    pub task_db: Option<crate::infra::db::Db>,
     /// 会话级「自动批准工具操作」开关。
     pub auto_approve: bool,
     pub timeout_secs: u64,
@@ -2062,6 +2144,26 @@ async fn await_approval(
     let category = approval_category(tool).unwrap_or("write");
     let id = uuid::Uuid::new_v4().to_string();
     let rx = ctx.approvals.register(&id)?;
+    // P3.2 B1：发出审批请求前写 waiting_approval（仅任务场景）。
+    // 使用 metadata 中的 session_id / turn_id 精确定位，状态写入失败不假装成功。
+    if let Some(db) = ctx.task_db.clone() {
+        let sid = ctx.session_id.to_string();
+        let tid = ctx.meta.turn_id.clone();
+        if let Err(err) = crate::infra::db::call(&db, move |conn| {
+            crate::infra::task::transition(
+                conn,
+                &sid,
+                &crate::infra::task::Transition::WaitingApproval { turn_id: tid },
+            )
+            .map(|_| ())
+        })
+        .await
+        {
+            // 状态写入失败则审批守卫不可靠：清理登记并返回错误，绝不继续。
+            ctx.approvals.forget(&id);
+            return Err(err);
+        }
+    }
     let _ = ctx.channel.send(ChatEvent::ApprovalRequest {
         meta: ctx.meta.clone(),
         request: approval_payload(&id, tool, category, args),
@@ -2085,6 +2187,24 @@ async fn await_approval(
     };
     // 无论结果如何都要清理登记并关闭前端审批卡，避免残留弹窗。
     ctx.approvals.forget(&id);
+    // P3.2 B1：审批决策完成、继续执行前写回 running（仅任务场景）。
+    // Deny / 超时也是"回灌模型换方案、继续本轮"，同样回 running（B1 §4.1）。
+    if let Some(db) = ctx.task_db.clone() {
+        let sid = ctx.session_id.to_string();
+        let tid = ctx.meta.turn_id.clone();
+        if let Err(err) = crate::infra::db::call(&db, move |conn| {
+            crate::infra::task::transition(
+                conn,
+                &sid,
+                &crate::infra::task::Transition::ResumeAfterApproval { turn_id: tid },
+            )
+            .map(|_| ())
+        })
+        .await
+        {
+            return Err(err);
+        }
+    }
     let _ = ctx.channel.send(ChatEvent::ApprovalResolved {
         meta: ctx.meta.clone(),
         request_id: id,
@@ -5034,6 +5154,55 @@ pub async fn chat_send(
     };
     let attachment_ids_json = serde_json::to_string(&attachment_ids.unwrap_or_default()).ok();
 
+    // ---- P3.2 B1：Agent Task 生命周期接入（会话即任务）----
+    // 1. 判定本会话是否为 Agent Task（轻量同步读，仅一条索引查询）。
+    let is_task = {
+        let conn = state.db.lock().map_err(|_| AppError::Db("数据库锁异常".into()))?;
+        crate::infra::task::task_state(&conn, &session_id)?
+            .map(|s| s.is_task)
+            .unwrap_or(false)
+    };
+    // 2. per-session 执行门闩：同一任务最多一个活动 turn，覆盖整个 turn 生命周期。
+    //    门闩是 Option<TaskPermit>，其 Drop 在 normal/cancel/error/早退时统一释放。
+    //    注意声明顺序：permit 在 guard 之前声明 → 函数结束时 guard 先 Drop（先写兜底
+    //    状态），permit 后 Drop（再释放门闩），避免"门闩已放但状态仍 running"的窗口。
+    let _task_permit: Option<crate::infra::task::TaskPermit<'_>> = if is_task {
+        match state.task_latches.try_acquire(&session_id, &turn_id) {
+            Ok(permit) => Some(permit),
+            Err(busy) => {
+                return Err(AppError::TaskBusy { turn_id: busy.active_turn_id });
+            }
+        }
+    } else {
+        None
+    };
+    // 3. 生命周期守卫：覆盖整个 turn；任何早退由 Drop 兜底写 failed。
+    let task_terminal = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _task_guard = TaskTurnGuard {
+        db: state.db.clone(),
+        session_id: session_id.clone(),
+        turn_id: turn_id.clone(),
+        is_task,
+        terminal: task_terminal.clone(),
+    };
+    // 4. 状态 → running：入口校验成功、获得门闩后写入（BeginTurn 同时绑定 turn_id）。
+    //    DB 写入失败不假装成功：直接返回，守卫 Drop 会尝试兜底（此时仍未 BeginTurn，
+    //    Fail 转换因非 running 被合法拒绝，状态保持 pending，不会被误标）。
+    if is_task {
+        let db = state.db.clone();
+        let sid = session_id.clone();
+        let tid = turn_id.clone();
+        crate::infra::db::call(&db, move |conn| {
+            crate::infra::task::transition(
+                conn,
+                &sid,
+                &crate::infra::task::Transition::BeginTurn { turn_id: tid },
+            )
+            .map(|_| ())
+        })
+        .await?;
+    }
+
     // 区分「正在加载」与「空闲卸载」两种 adapter 缺失：
     // - loading：切换/加载尚未完成，adapter 暂时为 none 属正常。此刻绝不能
     //   ensure_ready()——它会拿上次成功的 active_target 抢占重载，把用户正在
@@ -5113,6 +5282,20 @@ pub async fn chat_send(
             // 注意：不要 abort 后台 restore_task。switch() 内部可能已经 spawn 了
             // sidecar，丢弃它的 future 会让已启动的进程脱离 inner 管理而泄漏。
             // 让它自然完成即可：本轮已返回 Cancelled，模型加载完成也不会被误用。
+            // P3.2 B1：加载窗口的早到取消是用户主动取消，应落 cancelled 而非
+            // 由守卫兜底成 failed；显式写状态并置位 terminal。
+            let _ = write_task_terminal(
+                is_task,
+                &state.db,
+                &session_id,
+                &turn_id,
+                crate::infra::task::Transition::Cancel {
+                    turn_id: turn_id.clone(),
+                    reason: Some("user_cancelled_during_load".into()),
+                },
+                &task_terminal,
+            )
+            .await;
             return Err(AppError::Cancelled);
         }
         // 加载超时只在引擎**不再推进**时才算数。
@@ -5171,6 +5354,30 @@ pub async fn chat_send(
 
     // 引擎状态快照：历史裁剪、token 预算与诊断信息都基于同一份快照。
     let engine_status = state.engine.status();
+
+    // P3.2 B1 最小修复一：任务进入实际执行阶段时，以本轮真实执行模型
+    // （engine_status.model_id）为准同步 sessions.model_id（语义=「最近执行模型」）。
+    // 仅 is_task 会话生效；record_exec_model 内部校验 is_task=1 + active_turn_id，
+    // 普通会话与旧 turn 都不会被写入。持久化失败只记日志，不影响生成本身。
+    if is_task {
+        let exec_model = engine_status.model_id.clone().unwrap_or_default();
+        if !exec_model.trim().is_empty() {
+            let db = state.db.clone();
+            let sid = session_id.clone();
+            let tid = turn_id.clone();
+            let em = exec_model.clone();
+            match crate::infra::db::call(&db, move |conn| {
+                crate::infra::task::record_exec_model(conn, &sid, &tid, &em)
+            })
+            .await
+            {
+                Ok(true) => log::debug!("任务 {session_id} 最近执行模型已同步为 {exec_model}"),
+                Ok(false) => log::debug!("任务 {session_id} 执行模型未写入（旧 turn 或空模型）"),
+                Err(err) => log::warn!("任务 {session_id} 执行模型持久化失败: {}", err.message()),
+            }
+        }
+    }
+
     // MLX 等运行时没有上下文参数：用户在加载时填的值是「对话上下文软上限」，
     // 由应用侧限制发送的历史长度。0 = 不限制。
     let soft_ctx_limit = if matches!(
@@ -5864,6 +6071,7 @@ pub async fn chat_send(
         channel: &on_event,
         meta: &event_meta,
         session_id: &session_id,
+        task_db: if is_task { Some(state.db.clone()) } else { None },
         auto_approve: session_cfg.agent_auto_approve,
         timeout_secs: settings.agent_approval_timeout_secs.clamp(30, 900) as u64,
         engine: Some(&adapter),
@@ -7069,6 +7277,19 @@ pub async fn chat_send(
                         "回答已生成，但保存失败：{}。请刷新会话查看。",
                         err.message()
                     );
+                    // P3.2 B1：持久化失败 → failed（仅任务场景）。
+                    let _ = write_task_terminal(
+                        is_task,
+                        &state.db,
+                        &session_id,
+                        &turn_id,
+                        crate::infra::task::Transition::Fail {
+                            turn_id: turn_id.clone(),
+                            reason: Some("assistant_persist_failed".into()),
+                        },
+                        &task_terminal,
+                    )
+                    .await;
                     let _ = on_event.send(ChatEvent::Error {
                         meta: event_meta.clone(),
                         message: message.clone(),
@@ -7085,6 +7306,35 @@ pub async fn chat_send(
                     return Ok(());
                 }
             };
+            // P3.2 B1：save_assistant 成功后、Done 事件前写 completed（仅任务场景）。
+            // completed 仅代表本 turn 正常完成，不代表任务目标永久完成。
+            if let Err(err) = write_task_terminal(
+                is_task,
+                &state.db,
+                &session_id,
+                &turn_id,
+                crate::infra::task::Transition::Complete { turn_id: turn_id.clone() },
+                &task_terminal,
+            )
+            .await
+            {
+                // 状态落库失败不假装成功：改发 Error 事件，让前端不进入完成态。
+                let msg = format!("回复已生成但任务状态保存失败：{}", err.message());
+                let _ = on_event.send(ChatEvent::Error {
+                    meta: event_meta.clone(),
+                    message: msg.clone(),
+                    partial: final_content,
+                });
+                record_trace(
+                    trace_base.clone(),
+                    done.prompt_tokens,
+                    done.completion_tokens,
+                    thinking_chars,
+                    "error",
+                    Some(msg),
+                );
+                return Ok(());
+            }
             let _ = on_event.send(ChatEvent::Done {
                 meta: event_meta.clone(),
                 message: record,
@@ -7135,6 +7385,19 @@ pub async fn chat_send(
                     }
                 }
             };
+            // P3.2 B1：Cancelled 事件前写 cancelled（仅任务场景）。
+            let _ = write_task_terminal(
+                is_task,
+                &state.db,
+                &session_id,
+                &turn_id,
+                crate::infra::task::Transition::Cancel {
+                    turn_id: turn_id.clone(),
+                    reason: Some("user_cancelled".into()),
+                },
+                &task_terminal,
+            )
+            .await;
             let _ = on_event.send(ChatEvent::Cancelled {
                 meta: event_meta.clone(),
                 message: record,
@@ -7194,6 +7457,19 @@ pub async fn chat_send(
                 Some(reason) => format!("{display_message}\n\n（回答未保存：{reason}，刷新会话后可能丢失）"),
                 None => display_message,
             };
+            // P3.2 B1：Error 事件前写 failed（仅任务场景）。
+            let _ = write_task_terminal(
+                is_task,
+                &state.db,
+                &session_id,
+                &turn_id,
+                crate::infra::task::Transition::Fail {
+                    turn_id: turn_id.clone(),
+                    reason: Some(error_message.clone()),
+                },
+                &task_terminal,
+            )
+            .await;
             let _ = on_event.send(ChatEvent::Error {
                 meta: event_meta.clone(),
                 message: display_message,
@@ -7598,6 +7874,29 @@ pub async fn chat_cancel(state: State<'_, AppState>, turn_id: Option<String>) ->
             token.cancel();
         }
     }
+    Ok(())
+}
+
+/// P3.2 B1：在终态分支写任务状态并置位守卫的 terminal 标志。
+/// 只在 is_task 时生效；写库失败返回 Err（不假装成功），由调用方决定如何回灌。
+async fn write_task_terminal(
+    is_task: bool,
+    db: &crate::infra::db::Db,
+    session_id: &str,
+    turn_id: &str,
+    tr: crate::infra::task::Transition,
+    terminal: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> AppResult<()> {
+    if !is_task {
+        return Ok(());
+    }
+    let sid = session_id.to_string();
+    crate::infra::db::call(db, move |conn| {
+        crate::infra::task::transition(conn, &sid, &tr).map(|_| ())
+    })
+    .await?;
+    // 仅在状态真正落库成功后置位，守卫 Drop 才不会误写 failed。
+    terminal.store(true, Ordering::SeqCst);
     Ok(())
 }
 

@@ -32,6 +32,7 @@ pub fn run(conn: &mut Connection) -> AppResult<()> {
         v12_agent_checks,
         v13_config_center,
         v14_credential_migration_state,
+        v15_agent_tasks,
     ];
 
     for (index, migration) in migrations.iter().enumerate().skip(current.max(0) as usize) {
@@ -40,6 +41,34 @@ pub fn run(conn: &mut Connection) -> AppResult<()> {
         tx.pragma_update(None, "user_version", (index + 1) as i64)?;
         tx.commit()?;
     }
+    Ok(())
+}
+
+/// P3.2 B1：在 sessions 上承载 Agent Task 语义（会话即任务）。
+/// 采用增量补列 + 幂等判断，旧会话 is_task=0 / status=NULL，不破坏 SessionConfig（meta_json）。
+fn v15_agent_tasks(tx: &Transaction) -> AppResult<()> {
+    if !column_exists(tx, "sessions", "is_task")? {
+        tx.execute_batch("ALTER TABLE sessions ADD COLUMN is_task INTEGER NOT NULL DEFAULT 0;")?;
+    }
+    if !column_exists(tx, "sessions", "goal")? {
+        tx.execute_batch("ALTER TABLE sessions ADD COLUMN goal TEXT NOT NULL DEFAULT '';")?;
+    }
+    if !column_exists(tx, "sessions", "status")? {
+        tx.execute_batch("ALTER TABLE sessions ADD COLUMN status TEXT;")?;
+    }
+    if !column_exists(tx, "sessions", "status_reason")? {
+        tx.execute_batch("ALTER TABLE sessions ADD COLUMN status_reason TEXT;")?;
+    }
+    if !column_exists(tx, "sessions", "status_updated_at")? {
+        tx.execute_batch("ALTER TABLE sessions ADD COLUMN status_updated_at INTEGER;")?;
+    }
+    if !column_exists(tx, "sessions", "active_turn_id")? {
+        tx.execute_batch("ALTER TABLE sessions ADD COLUMN active_turn_id TEXT;")?;
+    }
+    // 任务列表按状态/更新时间过滤排序，普通会话 is_task=0 不干扰。
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_sessions_task ON sessions(is_task, status, updated_at);",
+    )?;
     Ok(())
 }
 
@@ -613,6 +642,58 @@ mod tests {
     }
 
     #[test]
+    fn v15_agent_tasks_upgrades_old_sessions_without_breaking_them() {
+        use crate::infra::store;
+
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        // 先跑到 v14，建立一个旧会话（带 meta_json 配置）。
+        conn.execute_batch(&format!(
+            "PRAGMA user_version = 14;"
+        ))
+        .unwrap();
+        // 直接建 v14 结构的最小会话表（模拟旧库）。
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, title TEXT NOT NULL, \
+             created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, model_id TEXT, \
+             meta_json TEXT NOT NULL DEFAULT '{}'); \
+             CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY, session_id TEXT NOT NULL, \
+             role TEXT NOT NULL, content TEXT NOT NULL, token_count INTEGER, created_at INTEGER NOT NULL, \
+             tool_calls_json TEXT, thinking TEXT);",
+        )
+        .unwrap();
+        let old = store::create_session(&conn, "普通旧会话", None).unwrap();
+
+        // 应用 v15 迁移。
+        run(&mut conn).unwrap();
+
+        // 旧会话默认 is_task=0、status=NULL，且配置未被破坏。
+        let (is_task, status): (i64, Option<String>) = conn
+            .query_row(
+                "SELECT is_task, status FROM sessions WHERE id = ?1",
+                [&old.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(is_task, 0, "旧会话默认不是任务");
+        assert!(status.is_none(), "旧会话 status 必须为 NULL");
+        let cfg = store::get_session_config(&conn, &old.id).unwrap();
+        assert!(cfg.workspace_path.is_empty(), "旧会话配置结构未被破坏");
+
+        // 新列齐全。
+        for col in ["is_task", "goal", "status", "status_reason", "status_updated_at", "active_turn_id"] {
+            let exists: i64 = conn
+                .query_row(
+                    &format!("SELECT count(*) FROM pragma_table_info('sessions') WHERE name='{col}'"),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(exists, 1, "缺少新列 {col}");
+        }
+    }
+
+    #[test]
     fn v7_backfills_existing_messages() {
         use crate::infra::store;
         use crate::types::MessageRecord;
@@ -924,7 +1005,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 14, "迁移后版本号应为 14（含 P1.1-C 凭据状态表）");
+        assert_eq!(version, 15, "迁移后版本号应为 15（v14 凭据状态表 + v15 Agent Task）");
         // v14 只新增状态表，不得改动 v13 各表。
         let mig_table: i64 = conn
             .query_row(

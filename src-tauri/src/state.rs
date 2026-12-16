@@ -561,6 +561,8 @@ pub struct AppState {
     pub traces: Arc<RequestTraceLog>,
     /// 工具操作审批：写文件/执行命令前等待用户确认。
     pub approvals: Arc<ApprovalBroker>,
+    /// P3.2 B1：per-session 执行门闩。同一任务最多一个活动 turn，覆盖整个 turn 生命周期。
+    pub task_latches: Arc<crate::infra::task::TaskLatches>,
     /// 最近一次结构化诊断的指纹：用于新增/已修复对比与去重。
     pub diagnostics: Arc<DiagnosticsCache>,
 }
@@ -612,6 +614,7 @@ impl AppState {
             api: Arc::new(crate::api_server::ApiServer::new()),
             traces: Arc::new(RequestTraceLog::default()),
             approvals: Arc::new(ApprovalBroker::new()),
+            task_latches: Arc::new(crate::infra::task::TaskLatches::default()),
             diagnostics: Arc::new(DiagnosticsCache::default()),
         })
     }

@@ -62,7 +62,12 @@ import type {
   SessionRecord,
   SessionSummary,
   SwitchTarget,
+  TaskContinueView,
+  TaskDetail,
   TaskRun,
+  TaskStatus,
+  TaskStatusView,
+  TaskSummary,
   UndoItem,
   UndoOutcome,
   WorkspaceSummary,
@@ -224,6 +229,24 @@ export const ipc = {
       limit: limit ?? 300,
       offset: offset ?? 0,
     }),
+  // ---- P3.2 B1：Agent Task（会话即任务）----
+  taskCreate: (goal: string, modelId?: string | null, config?: SessionConfig) =>
+    invoke<TaskSummary>('task_create', {
+      goal,
+      modelId: modelId ?? null,
+      config: config ?? null,
+    }),
+  taskList: (query?: string, status?: TaskStatus | null, limit?: number, offset?: number) =>
+    invoke<TaskSummary[]>('task_list', {
+      query: query || null,
+      status: status ?? null,
+      limit: limit ?? 100,
+      offset: offset ?? 0,
+    }),
+  taskDetail: (taskId: string) => invoke<TaskDetail>('task_detail', { taskId }),
+  taskStatus: (taskId: string) => invoke<TaskStatusView>('task_status', { taskId }),
+  taskContinue: (taskId: string) => invoke<TaskContinueView>('task_continue', { taskId }),
+  taskCancel: (taskId: string) => invoke<string | null>('task_cancel', { taskId }),
   sessionCreate: (title?: string) => invoke<SessionRecord>('session_create', { title: title || null }),
   /** 从已有会话派生新会话；uptoMessageId 为可选分叉点（含该条）。 */
   sessionFork: (sourceId: string, uptoMessageId?: string, title?: string) =>

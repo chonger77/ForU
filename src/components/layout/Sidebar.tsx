@@ -24,6 +24,7 @@ import {
   TrashIcon,
   WrenchIcon,
   XIcon,
+  ZapIcon,
 } from '../ui/icons'
 import { Button, IconButton } from '../ui/primitives'
 import { ConfirmDialog, Dialog } from '../ui/Dialog'
@@ -644,6 +645,15 @@ export function Sidebar({
 
       {/* 底部系统导航 Dock：一级页面直接平铺，不再藏在头像弹层里。 */}
       <nav className="sb-dock-nav" aria-label="系统导航">
+        <button
+          type="button"
+          className={`sb-dock-btn${view === 'tasks' ? ' sb-dock-btn--active' : ''}`}
+          aria-label="Agent 任务"
+          title="Agent 任务 · 委托智能体完成本地任务"
+          onClick={() => navigate(() => setView('tasks'))}
+        >
+          <ZapIcon size={16} />
+        </button>
         <button
           type="button"
           className={`sb-dock-btn${view === 'models' ? ' sb-dock-btn--active' : ''}`}

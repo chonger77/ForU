@@ -1,4 +1,46 @@
-export type View = 'chat' | 'models' | 'settings' | 'diagnostics' | 'runtimes' | 'mirrors'
+export type View = 'chat' | 'tasks' | 'models' | 'settings' | 'diagnostics' | 'runtimes' | 'mirrors'
+
+/** P3.2 B1：Agent Task 六态。完成仅代表当前 turn 正常结束，不代表目标永久达成。 */
+export type TaskStatus = 'pending' | 'running' | 'waiting_approval' | 'completed' | 'failed' | 'cancelled'
+
+/** P3.2 B1：任务列表项（task_id 即 session_id，会话即任务）。 */
+export interface TaskSummary {
+  id: string
+  title: string
+  createdAt: number
+  updatedAt: number
+  modelId: string | null
+  goal: string
+  status: TaskStatus
+  statusReason: string | null
+  statusUpdatedAt: number
+  activeTurnId: string | null
+  messageCount: number
+  lastMessage: string | null
+}
+
+/** P3.2 B1：任务详情 = 任务投影 + 真实消息 + 会话配置。 */
+export interface TaskDetail {
+  summary: TaskSummary
+  messages: MessageRecord[]
+  config: SessionConfig
+}
+
+/** P3.2 B1：轻量状态查询。 */
+export interface TaskStatusView {
+  taskId: string
+  status: TaskStatus
+  statusReason: string | null
+  statusUpdatedAt: number
+  activeTurnId: string | null
+}
+
+/** P3.2 B1：继续执行入口返回（预填 prompt，由用户确认后正常发送）。 */
+export interface TaskContinueView {
+  taskId: string
+  status: TaskStatus
+  continuePrompt: string
+}
 
 export interface SessionRecord {
   id: string

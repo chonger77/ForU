@@ -248,6 +248,21 @@ pub fn run() {
                 log::warn!("检测到上次异常退出，启用崩溃恢复提示");
             }
 
+            // P3.2 B1：幂等协调上次遗留的任务状态。进程退出会丢弃所有
+            // CancelToken / 审批 waiter，任何 running/waiting_approval 都是孤儿态，
+            // 统一标记为 failed 并记录原因，绝不自动恢复审批等待。
+            match infra::task::recover_interrupted(&conn) {
+                Ok(recovered) => {
+                    if recovered > 0 {
+                        log::warn!("启动协调：已终止 {recovered} 个上次未完成的任务");
+                    }
+                }
+                Err(err) => {
+                    // 修复三：恢复失败必须留痕，不能静默吞掉（否则孤儿任务状态不可见）。
+                    log::error!("启动协调失败：无法标记上次未完成的任务，原因: {}", err.message());
+                }
+            }
+
             // 回收上次残留的推理进程（不阻塞 UI 启动）。
             let pid_file = paths.engine_pid_file.clone();
             std::thread::spawn(move || engine::reaper::reap_orphans(&pid_file));
@@ -445,6 +460,13 @@ pub fn run() {
             commands::mirrors::mirror_export_script,
             commands::chat::chat_send,
             commands::chat::chat_cancel,
+            // P3.2 B1：Agent Task（会话即任务）
+            commands::task::task_create,
+            commands::task::task_list,
+            commands::task::task_detail,
+            commands::task::task_status,
+            commands::task::task_continue,
+            commands::task::task_cancel,
             commands::chat::chat_compress,
             commands::chat::chat_summary_get,
             commands::chat::chat_plan_get,

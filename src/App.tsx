@@ -23,6 +23,7 @@ import { OnboardingView } from './views/OnboardingView'
 
 // 非对话视图按需加载：这些页面首屏用不到，拆成独立 chunk 后首屏主包明显变小。
 // 各视图用具名导出，这里映射成 lazy 需要的 default 形态。
+const TasksView = lazy(() => import('./views/TasksView').then((m) => ({ default: m.TasksView })))
 const ModelsView = lazy(() => import('./views/ModelsView').then((m) => ({ default: m.ModelsView })))
 const SettingsView = lazy(() => import('./views/SettingsView').then((m) => ({ default: m.SettingsView })))
 const DiagnosticsView = lazy(() => import('./views/DiagnosticsView').then((m) => ({ default: m.DiagnosticsView })))
@@ -35,6 +36,7 @@ const POLL_IDLE_MS = 30000
 
 /** 懒加载视图的加载文案（与 ViewHeader 的标题一致）。 */
 const VIEW_LABELS: Record<string, string> = {
+  tasks: 'Agent 任务',
   models: '模型库',
   settings: '偏好设置',
   diagnostics: '诊断中心',
@@ -391,6 +393,7 @@ export default function App() {
           <div className="fu-content" ref={contentRef}>
             {view === 'chat' ? <ChatView /> : null}
             <Suspense fallback={<ViewLoading label={VIEW_LABELS[view] ?? '页面'} />}>
+              {view === 'tasks' ? <TasksView /> : null}
               {view === 'models' ? <ModelsView /> : null}
               {view === 'settings' ? <SettingsView /> : null}
               {view === 'diagnostics' ? <DiagnosticsView /> : null}

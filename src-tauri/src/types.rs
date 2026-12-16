@@ -22,6 +22,88 @@ pub struct SessionRecord {
 }
 
 /// 会话级模型配置：非空字段覆盖全局设置；use_global 表示整体跟随全局。
+/// P3.2 B1：Agent Task 六态。普通 Session 不使用（status=NULL）。
+/// completed 仅代表当前执行 turn 正常完成，不代表任务目标永久完成。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+    Pending,
+    Running,
+    WaitingApproval,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl TaskStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TaskStatus::Pending => "pending",
+            TaskStatus::Running => "running",
+            TaskStatus::WaitingApproval => "waiting_approval",
+            TaskStatus::Completed => "completed",
+            TaskStatus::Failed => "failed",
+            TaskStatus::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "pending" => Some(TaskStatus::Pending),
+            "running" => Some(TaskStatus::Running),
+            "waiting_approval" => Some(TaskStatus::WaitingApproval),
+            "completed" => Some(TaskStatus::Completed),
+            "failed" => Some(TaskStatus::Failed),
+            "cancelled" => Some(TaskStatus::Cancelled),
+            _ => None,
+        }
+    }
+
+    /// 是否为终态（终态不被迟到的旧事件覆盖，但可被用户显式"继续执行"重启）。
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Cancelled)
+    }
+}
+
+/// P3.2 B1：任务在会话记录上的投影（含状态）。task_id 即 session_id。
+/// 采用扁平结构（与前端 TaskSummary 对齐），便于列表渲染与分页。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskSummary {
+    pub id: String,
+    pub title: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub model_id: Option<String>,
+    pub goal: String,
+    pub status: TaskStatus,
+    pub status_reason: Option<String>,
+    pub status_updated_at: i64,
+    pub active_turn_id: Option<String>,
+    pub message_count: i64,
+    pub last_message: Option<String>,
+}
+
+/// P3.2 B1：任务详情 = 会话投影 + 消息 + 会话配置（展示模型/目录/权限/模式）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskDetail {
+    pub summary: TaskSummary,
+    pub messages: Vec<MessageRecord>,
+    pub config: SessionConfig,
+}
+
+/// P3.2 B1：轻量状态查询（供刷新/轮询）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskStatusView {
+    pub task_id: String,
+    pub status: TaskStatus,
+    pub status_reason: Option<String>,
+    pub status_updated_at: i64,
+    pub active_turn_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionConfig {

@@ -5,6 +5,7 @@ import { ChevronRightIcon } from '../ui/icons'
 import { Tooltip } from '../ui/Tooltip'
 
 const META: Record<Exclude<View, 'chat'>, { title: string; desc: string }> = {
+  tasks: { title: 'Agent 任务', desc: '委托智能体在本地项目完成一件事' },
   models: { title: '模型库', desc: '管理本机与服务上的可用模型' },
   settings: { title: '偏好设置', desc: '推理、外观与数据都保存在本机' },
   runtimes: { title: '运行时中心', desc: '引擎版本、镜像源与服务连接' },

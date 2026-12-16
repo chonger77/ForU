@@ -31,6 +31,10 @@ pub enum AppError {
     Download(String),
     #[error("生成已取消")]
     Cancelled,
+    /// P3.2 B1：同一会话已有活动 Agent turn，门闩占用时返回。
+    /// 携带当前活动 turn id，前端据此提示"任务执行中"，而非当作普通错误。
+    #[error("任务正在执行中（turn {turn_id}），请等待完成或先取消")]
+    TaskBusy { turn_id: String },
     /// 下载暂停信号。fetch 层通常就地消化暂停，此处保留作为跨层传播的防御变体。
     #[allow(dead_code)]
     #[error("下载已暂停")]
@@ -49,6 +53,7 @@ impl AppError {
             AppError::PermissionDenied(_) => "permission_denied",
             AppError::Download(_) => "download",
             AppError::Cancelled => "cancelled",
+            AppError::TaskBusy { .. } => "task_busy",
             AppError::Paused => "paused",
         }
     }
@@ -72,6 +77,7 @@ impl AppError {
         match self {
             AppError::Secret(code) => code,
             AppError::PermissionDenied(_) => "consent_denied",
+            AppError::TaskBusy { .. } => "task_busy",
             other => other.kind(),
         }
     }
