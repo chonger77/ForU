@@ -893,6 +893,16 @@
   font-variant-numeric: tabular-nums;
 }
 
+.agent-steps__section {
+  padding: 4px 10px 0;
+}
+
+.agent-steps__label {
+  padding: 4px 2px 2px;
+  font-size: 10.5px;
+  color: var(--color-text-muted);
+}
+
 .agent-steps {
   margin: 0;
   padding: 8px 10px 4px;
@@ -1022,7 +1032,26 @@
 }
 
 
-.tool-card__name { font-family: var(--font-mono); font-size: 11px; color: var(--color-text-secondary); }
+.tool-card__name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--color-text-muted);
+}
+
+/* 类别只作轻量文字提示，不用彩色标签堆砌；颜色沿用现有层级。 */
+.tool-card__kind {
+  flex: 0 0 auto;
+  font-size: 10.5px;
+  color: var(--color-text-muted);
+  padding-left: 6px;
+  margin-left: 2px;
+  border-left: 1px solid var(--color-border-subtle);
+}
 
 .tool-card__status {
   margin-left: auto;
@@ -5277,12 +5306,72 @@ input[type='range'] {
   color: var(--color-text-muted);
 }
 
-.approval-card__target {
+.approval-card__meta-row {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px 8px;
   margin-bottom: 6px;
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.approval-card__meta-label {
+  flex: 0 0 auto;
+  color: var(--color-text-muted);
+}
+
+.approval-card__meta-value {
+  color: var(--color-text-secondary);
+}
+
+.approval-card__tool-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--color-text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.approval-card__targets {
+  margin-bottom: 8px;
+}
+
+.approval-card__targets > .approval-card__meta-label {
+  display: block;
+  margin-bottom: 4px;
+  font-size: 11px;
+  color: var(--color-text-muted);
+}
+
+.approval-card__target-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.approval-card__target {
+  margin-bottom: 0;
   font-size: 11.5px;
   color: var(--color-text-secondary);
   overflow-wrap: anywhere;
 }
+
+.approval-card__description {
+  margin-bottom: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--color-bg-panel);
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--color-text-secondary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 160px;
+  overflow: auto;
+}
+
+.approval-card__warn--soft { color: var(--color-text-muted); }
 
 .approval-card__meta { color: var(--color-text-muted); }
 

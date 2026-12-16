@@ -28,7 +28,7 @@ import { Markdown } from './Markdown'
 import { THINKING_LABELS } from '../../lib/thinking'
 import { ThinkingBlock } from './ThinkingBlock'
 import { ToolCallCard } from './ToolCallCard'
-import { AGENT_TOOL_NAMES } from '../../lib/agentTools'
+import { isActivityTool, parseToolMeta } from '../../lib/agentTools'
 import { AgentActivity } from './AgentActivity'
 
 const NO_TOOL_CALLS: ToolCallEntry[] = []
@@ -135,6 +135,8 @@ function parseStoredCalls(json: string | null): ToolCallEntry[] {
         name,
         arguments: args,
         result: item.result,
+        // 新落库记录带 meta；旧记录没有该字段，保留 undefined 走降级展示。
+        meta: parseToolMeta(item.meta),
         durationMs: typeof item.durationMs === 'number' ? item.durationMs : undefined,
       }
     })
@@ -338,8 +340,9 @@ export const MessageBubble = memo(function MessageBubble({
   })()
   const exactTokens = message.tokenCount != null && message.tokenCount > 0 ? message.tokenCount : null
   const calls = liveToolCalls.length > 0 ? liveToolCalls : parseStoredCalls(message.toolCallsJson)
-  const agentCalls = calls.filter((call) => AGENT_TOOL_NAMES.has(call.name))
-  const otherCalls = calls.filter((call) => !AGENT_TOOL_NAMES.has(call.name))
+  // 是否进入活动面板由后端 meta.inActivity 决定；MCP/未知工具/旧数据不丢弃。
+  const agentCalls = calls.filter(isActivityTool)
+  const otherCalls = calls.filter((call) => !isActivityTool(call))
   const thinkingText = message.thinking ?? (streaming ? thinking : '')
   // 随消息发送的图片：正文里以卡片形式内联显示，可点击查看大图。
   const userImages = (() => {

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import type { ToolCallEntry } from '../../lib/types'
+import { toolCategoryLabel, toolCategoryOf, toolDisplayName } from '../../lib/agentTools'
 import { errorMessage, ipc } from '../../lib/ipc'
 import { useChatStore } from '../../stores/chat'
 import { useUiStore } from '../../stores/ui'
@@ -309,7 +310,12 @@ export function ToolCallCard({ call }: { call: ToolCallEntry }) {
   const hits = call.name === 'web_search' ? searchHits(call.result) : null
   const result = (call.result && typeof call.result === 'object' ? call.result : {}) as FileToolResult
   const mcpTool = call.name.startsWith('mcp__') ? call.name.split('__').slice(2).join('__') : ''
-  const label = TOOL_LABELS[call.name] ?? (mcpTool ? `MCP · ${mcpTool}` : hits ? '联网搜索' : '工具调用')
+  const meta = call.meta && typeof call.meta === 'object' ? call.meta : null
+  const category = toolCategoryOf(call)
+  // 优先后端 displayName；TOOL_LABELS 只服务无 meta 的旧历史数据，不是第二份名单。
+  const label = toolDisplayName(call, TOOL_LABELS[call.name] ?? (hits ? '联网搜索' : undefined))
+  // 类别标签只在有真实依据（后端 meta 或 mcp__ 前缀）时出现，不凭猜测给旧数据贴标签。
+  const categoryText = meta || mcpTool ? toolCategoryLabel(category) : ''
   const summary = summarize(call, result)
   const hasBody =
     !!result.error ||
@@ -379,7 +385,7 @@ export function ToolCallCard({ call }: { call: ToolCallEntry }) {
   }
 
   return (
-    <div className={`tool-card tool-card--agent${failed ? ' tool-card--error' : ''}${running ? ' tool-card--running' : ''}`}>
+    <div className={`tool-card tool-card--agent tool-card--cat-${category}${failed ? ' tool-card--error' : ''}${running ? ' tool-card--running' : ''}`}>
       <button
         type="button"
         className="tool-card__head"
@@ -390,6 +396,8 @@ export function ToolCallCard({ call }: { call: ToolCallEntry }) {
           {hits ? <SearchIcon size={13} /> : <WrenchIcon size={13} />}
         </span>
         <span className="tool-card__label">{label}</span>
+        {categoryText ? <span className="tool-card__kind" title={`操作类别：${toolCategoryLabel(category)}`}>{categoryText}</span> : null}
+        <span className="tool-card__name" title={`实际调用：${call.name}`}>{call.name}</span>
         {summary.target ? <span className="tool-card__target" title={summary.target}>{summary.target}</span> : null}
         {summary.meta ? <span className="tool-card__meta">{summary.meta}</span> : null}
         <span className="tool-card__status">{statusText}</span>

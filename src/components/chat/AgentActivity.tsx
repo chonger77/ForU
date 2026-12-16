@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import type { ToolCallEntry, UndoItem } from '../../lib/types'
-import { AGENT_TOOL_NAMES } from '../../lib/agentTools'
+import { isActivityTool, toolDisplayName } from '../../lib/agentTools'
+import { collectStats, patchFilesOf } from '../../lib/agentStats'
 import { errorMessage, ipc } from '../../lib/ipc'
 import { useChatStore } from '../../stores/chat'
 import { useSettingsStore } from '../../stores/settings'
@@ -38,19 +39,6 @@ function argsOf(call: ToolCallEntry): Record<string, unknown> {
   return (call.arguments && typeof call.arguments === 'object'
     ? call.arguments
     : {}) as Record<string, unknown>
-}
-
-/** 补丁类结果里的文件条目。 */
-interface PatchFileResult {
-  path?: string
-  action?: string
-  backup?: string
-}
-
-function patchFilesOf(result: Record<string, unknown>): PatchFileResult[] {
-  return Array.isArray(result.files)
-    ? (result.files as PatchFileResult[]).filter((file) => !!file && typeof file.path === 'string')
-    : []
 }
 
 function targetOf(call: ToolCallEntry): string {
@@ -102,97 +90,6 @@ function formatDuration(ms: number): string {
   return `${minutes}m ${seconds}s`
 }
 
-interface Stats {
-  created: number
-  edited: number
-  read: number
-  commands: number
-  searches: number
-  plans: number
-  failed: number
-  paths: Set<string>
-}
-
-function collectStats(calls: ToolCallEntry[]): Stats {
-  const stats: Stats = {
-    created: 0,
-    edited: 0,
-    read: 0,
-    commands: 0,
-    searches: 0,
-    plans: 0,
-    failed: 0,
-    paths: new Set(),
-  }
-  for (const call of calls) {
-    const result = (call.result && typeof call.result === 'object' ? call.result : {}) as Record<string, unknown>
-    const path = typeof argsOf(call).path === 'string' ? String(argsOf(call).path) : targetOf(call)
-    if (call.status === 'failed' || typeof result.error === 'string') stats.failed += 1
-    if (call.name.startsWith('mcp__')) {
-      stats.searches += 1
-      continue
-    }
-    switch (call.name) {
-      case 'write_file':
-        stats.created += 1
-        stats.paths.add(path)
-        break
-      case 'edit_file':
-      case 'delete_file':
-        stats.edited += 1
-        stats.paths.add(path)
-        break
-      case 'apply_patch': {
-        // 一次补丁可能新建 + 修改多个文件：按每个文件的实际动作分别计数。
-        const files = patchFilesOf(result)
-        if (files.length === 0) {
-          stats.edited += 1
-          break
-        }
-        for (const file of files) {
-          if (file.action === 'created') stats.created += 1
-          else stats.edited += 1
-          if (file.path) stats.paths.add(file.path)
-        }
-        break
-      }
-      case 'read_file':
-      case 'read_many_files':
-      case 'git_status':
-      case 'git_diff':
-      case 'git_log':
-        stats.read += 1
-        break
-      case 'run_command':
-        stats.commands += 1
-        break
-      case 'search_files':
-      case 'code_index':
-      case 'find_references':
-      case 'web_fetch':
-      case 'delegate_task':
-        stats.searches += 1
-        break
-      case 'move_file':
-      case 'copy_file':
-      case 'make_dir': {
-        stats.edited += 1
-        const target = typeof (call.result as Record<string, unknown> | undefined)?.path === 'string'
-          ? String((call.result as Record<string, unknown>).path)
-          : path
-        if (target) stats.paths.add(target)
-        break
-      }
-      case 'update_plan':
-        stats.plans += 1
-        break
-      default:
-        break
-    }
-  }
-  return stats
-}
-
 /** 本轮撤销条目：同一文件只取第一次操作（created 无备份 → 删除；其余用首次备份恢复）。 */
 function undoItemsOf(calls: ToolCallEntry[]): UndoItem[] {
   const seen = new Map<string, UndoItem>()
@@ -237,9 +134,8 @@ export function AgentActivity({
   /** 所属助手消息 id：用于判断「继续执行」是否挂在这一轮上。 */
   messageId?: string
 }) {
-  const agentCalls = calls.filter(
-    (call) => AGENT_TOOL_NAMES.has(call.name) || call.name.startsWith('mcp__'),
-  )
+  // 新数据按后端 meta.inActivity 决定是否进入时间线；MCP/未知工具/旧数据不丢弃。
+  const agentCalls = calls.filter(isActivityTool)
   const running = agentCalls.find((call) => call.status === 'running')
   const continueFor = useChatStore((s) => s.continueFor)
   /** 写操作后自动诊断的结果：非空时出现「诊断」入口。 */
@@ -319,12 +215,8 @@ export function AgentActivity({
   const done = agentCalls.filter((call) => call.status !== 'running').length
   const totalMs =
     elapsedMs ?? agentCalls.reduce((sum, call) => sum + (call.durationMs ?? 0), 0)
-  const runningVerb = running
-    ? VERB[running.name] ??
-      (running.name.startsWith('mcp__')
-        ? `MCP ${running.name.split('__').slice(2).join('__')}`
-        : '处理')
-    : ''
+  // 优先显示后端 displayName；VERB 只服务没有 meta 的旧历史数据。
+  const runningVerb = running ? toolDisplayName(running, VERB[running.name]) : ''
   const current = running ? `${runningVerb}${targetOf(running) ? ` ${targetOf(running)}` : ''}…` : ''
 
   const chips = [
@@ -435,20 +327,23 @@ export function AgentActivity({
 
       <RoundChanges calls={agentCalls} />
       {expanded ? (
-        <ol className="agent-steps">
-          {agentCalls.map((call, index) => (
-            <li
-              className={`agent-step${call.status === 'running' ? ' agent-step--running' : ''}${call.status === 'failed' ? ' agent-step--failed' : ''}`}
-              key={call.id || `${call.name}-${index}`}
-            >
-              <span className="agent-step__rail" aria-hidden="true" />
-              <span className="agent-step__index">{index + 1}</span>
-              <div className="agent-step__body">
-                <ToolCallCard call={call} />
-              </div>
-            </li>
-          ))}
-        </ol>
+        <div className="agent-steps__section">
+          <div className="agent-steps__label">完整执行记录 · {agentCalls.length} 步</div>
+          <ol className="agent-steps">
+            {agentCalls.map((call, index) => (
+              <li
+                className={`agent-step${call.status === 'running' ? ' agent-step--running' : ''}${call.status === 'failed' ? ' agent-step--failed' : ''}`}
+                key={call.id || `${call.name}-${index}`}
+              >
+                <span className="agent-step__rail" aria-hidden="true" />
+                <span className="agent-step__index">{index + 1}</span>
+                <div className="agent-step__body">
+                  <ToolCallCard call={call} />
+                </div>
+              </li>
+            ))}
+          </ol>
+        </div>
       ) : null}
     </section>
   )

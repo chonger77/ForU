@@ -659,6 +659,11 @@ export interface AgentApprovalRequest {
   /** 写文件为内容片段，修改文件为 old/new 差异，命令为命令本身。 */
   preview: string
   args: Record<string, unknown>
+  /**
+   * 可选：后端审批载荷当前未下发此字段；若后续内嵌 meta 则用它补充显示名与操作性质。
+   * 缺省时一律回退到真实的 category / tool / args，不影响现有审批机制。
+   */
+  meta?: ToolMeta | null
 }
 
 /** 撤销条目：与后端 agent_undo_batch 的参数一一对应。 */
@@ -1076,11 +1081,31 @@ export interface RequestTrace {
   error: string | null
 }
 
+/**
+ * 后端 `infra/tool_metadata.rs` 序列化后的展示元数据（camelCase）。
+ * 这是后端单一注册表的投影，前端不得再维护第二份工具名清单。
+ * `meta = null` 表示动态工具（MCP 等）不在注册表内；字段缺省表示旧历史数据。
+ */
+export interface ToolMeta {
+  name: string
+  displayName: string
+  /** read / write / run / plan / delegate / web / memory / lsp / worktree。未知值按 other 降级。 */
+  category: string
+  /** 是否会修改数据；只用于展示与统计，不参与授权。 */
+  mutates: boolean
+  /** 工具默认是否需要确认；不等于本次实际授权状态。 */
+  requiresApproval: boolean
+  /** 是否进入「智能体活动」时间线。 */
+  inActivity: boolean
+}
+
 export interface ToolCallEntry {
   id: string
   name: string
   arguments: unknown
   result: unknown
+  /** 后端随工具结果/历史记录下发的展示元数据；null=动态工具，缺省=旧数据。 */
+  meta?: ToolMeta | null
   /** 运行状态：running=正在执行；缺省视为已完成（历史记录）。 */
   status?: 'running' | 'done' | 'failed'
   /** 前端记录的开始时间与耗时，用于展示每一步执行了多久。 */

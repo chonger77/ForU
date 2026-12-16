@@ -1,4 +1,5 @@
 import { create } from 'zustand'
+import { parseToolMeta } from '../lib/agentTools'
 import { chatStream, errorMessage, ipc } from '../lib/ipc'
 import { CommitBuffer } from '../lib/streamBatch'
 import { deriveTitle } from '../lib/utils'
@@ -244,6 +245,9 @@ function parseToolCalls(results: unknown): ToolCallEntry[] {
       name: String(item.name ?? 'tool'),
       arguments: item.arguments,
       result: item.result,
+      // 后端 tool_entry 已内嵌 meta：原样规整后交给组件，避免前端再维护工具名清单。
+      // 旧结果没有该字段时保留 undefined，MCP 动态工具的 null 也照原样透传。
+      meta: parseToolMeta(item.meta),
       status: failed ? 'failed' : 'done',
       durationMs: typeof item.durationMs === 'number' ? item.durationMs : undefined,
       usage,
