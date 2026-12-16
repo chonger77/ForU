@@ -190,10 +190,21 @@ fi
 # 产物签名状态：如实打印，避免把状态 A 误当可分发。
 # 判定依据 codesign -dv 的 Signature 字段：adhoc = 仅本机；
 # Developer ID 签名的输出含 Authority=Developer ID Application。
-if codesign -dv "$OUT_DIR/ForU.app" 2>&1 | grep -q "Signature=adhoc"; then
+# 打包刚结束时 codesign 偶发读不到签名字段（实测出现，原因未完全定位，
+# 疑为签名缓存/文件系统时延），故重试 3 次；仍失败则回退看 CodeDirectory
+# 的 flags 字段（adhoc,linker-signed 同样可判定），最后才报未知。
+sig_raw="$(codesign -dv "$OUT_DIR/ForU.app" 2>&1 || true)"
+for _ in 1 2 3; do
+  [[ "$sig_raw" == *"Signature=adhoc"* || "$sig_raw" == *"Authority=Developer ID"* ]] && break
+  sleep 1
+  sig_raw="$(codesign -dv "$OUT_DIR/ForU.app" 2>&1 || true)"
+done
+if [[ "$sig_raw" == *"Signature=adhoc"* ]]; then
   SIG_STATE="adhoc（仅本机可运行）"
-elif codesign -dv "$OUT_DIR/ForU.app" 2>&1 | grep -q "Authority=Developer ID Application"; then
+elif [[ "$sig_raw" == *"Authority=Developer ID Application"* ]]; then
   SIG_STATE="已用 Developer ID 签名"
+elif [[ "$sig_raw" == *"adhoc,linker-signed"* ]]; then
+  SIG_STATE="adhoc（仅本机可运行，flags 回退判定）"
 else
   SIG_STATE="未知签名状态"
 fi
