@@ -1,5 +1,5 @@
 import { create } from 'zustand'
-import { errorMessage, friendlyErrorMessage, ipc } from '../lib/ipc'
+import { errorCode, errorMessage, friendlyErrorMessage, ipc } from '../lib/ipc'
 import type { AppSettings, QuickPrompt } from '../lib/types'
 import { useUiStore } from './ui'
 
@@ -89,15 +89,21 @@ interface SettingsState {
   loading: boolean
   /** 有未落库的修改；设置页卸载时据此自动保存，避免用户改完切走丢改动。 */
   dirty: boolean
+  /**
+   * 上一次保存因用户拒绝钥匙串授权（permission_denied）失败。
+   * 置位后禁止卸载自动保存等非主动保存路径重试，直到用户再次主动点击保存。
+   */
+  credentialBlocked: boolean
   load: () => Promise<void>
   update: (patch: Partial<AppSettings>) => void
-  save: (next?: Partial<AppSettings>) => Promise<boolean>
+  save: (next?: Partial<AppSettings>, options?: { userInitiated?: boolean }) => Promise<boolean>
 }
 
 export const useSettingsStore = create<SettingsState>((set, get) => ({
   settings: defaults,
   loading: false,
   dirty: false,
+  credentialBlocked: false,
   load: async () => {
     set({ loading: true })
     try {
@@ -162,7 +168,15 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     }
   },
   update: (patch) => set((state) => ({ settings: { ...state.settings, ...patch }, dirty: true })),
-  save: (next) => {
+  save: (next, options) => {
+    // 用户拒绝授权后不允许自动保存/后台保存路径自动重试（例如离开设置页时的卸载保存）。
+    // 只有用户再次主动点击保存（userInitiated）才清除封锁并重新请求授权。
+    if (!options?.userInitiated && get().credentialBlocked) {
+      return Promise.resolve(false)
+    }
+    if (options?.userInitiated) {
+      set({ credentialBlocked: false })
+    }
     const settings = { ...get().settings, ...next }
     const seq = ++settingsSaveSeq
     set({ settings })
@@ -175,11 +189,13 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
         if (seq !== settingsSaveSeq || current.settings !== settings) {
           return true
         }
-        set({ settings: saved, dirty: false })
+        set({ settings: saved, dirty: false, credentialBlocked: false })
         return true
       } catch (error) {
         if (seq === settingsSaveSeq) {
-          set({ dirty: true })
+          const code = errorCode(error)
+          const blocked = code === 'permission_denied' || code === 'backend_unavailable'
+          set({ dirty: true, credentialBlocked: blocked || get().credentialBlocked })
           // P3.1-D：凭据类错误（尤其 permission_denied）给出准确提示，
           // 不再把「用户拒绝钥匙串授权」误报为普通「保存设置失败」。
           useUiStore.getState().toast('error', friendlyErrorMessage(error, '保存设置失败：'))

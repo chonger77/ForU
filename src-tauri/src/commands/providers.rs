@@ -44,12 +44,16 @@ pub async fn provider_models(
     providers::fetch_models(&state.http, &config).await
 }
 
+/// 查询服务商运行状态。
+///
+/// 这是启动/页面初始化与后台定时轮询都会自动调用的高频路径，**绝不读取凭据**：
+/// 不使用 `auth_config`/`hydrate`，只做无需密钥（或 401/403 视为可达）的健康探测，
+/// 避免普通页面打开、前台恢复或轮询时反复触发 Keychain 授权弹窗。
 #[tauri::command]
 pub async fn provider_service_status(
     state: State<'_, AppState>,
     config: ProviderConfig,
 ) -> AppResult<ProviderServiceStatus> {
-    let config = auth_config(&state, config).await?;
     Ok(providers::service_status(&state.http, &state.services, &config).await)
 }
 

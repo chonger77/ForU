@@ -147,10 +147,10 @@ pub fn load_config(conn: &Connection) -> AppSettings {
 /// 读取完整设置：普通配置 + 从凭据后端取回 API Key 明文。
 ///
 /// 只有真正需要 Key 明文的业务路径才调用本函数：
-/// - `settings_set` 判断掩码 / 计算 API 服务变更；
-/// - API 服务启动与恢复（`api_server::ApiConfig.key`）；
-/// - CLI 服务（`cli/serve.rs`）。
-/// 其余仅读取普通字段的调用点一律使用 [`load_config`]。
+/// - API 服务启动与恢复（`api_server::ApiConfig.key`，且仅用户显式开启时）；
+/// - CLI 服务（`cli/serve.rs`）；
+/// - 测试中验证凭据可回读。
+/// 其余仅读取普通字段的调用点（设置页展示、`settings_set` 等）一律使用 [`load_config`]。
 pub fn load(conn: &Connection) -> AppSettings {
     let mut settings = load_config(conn);
     // 数据库里通常是空的（已外置到系统钥匙串），这里取回真实值，
@@ -192,21 +192,38 @@ fn api_key_mask_from_hint(conn: &Connection) -> String {
     }
 }
 
+/// 设置页展示数据：只读 SQLite，API Key 仅输出掩码，**零 Keychain 访问**。
+pub fn settings_for_display(conn: &Connection) -> AppSettings {
+    let mut settings = load_config(conn);
+    settings.api_key = if !settings.api_key.trim().is_empty() {
+        // 兼容迁移前旧库：KV 里仍有历史明文，按真实长度掩码后不回传明文。
+        mask_api_key(&settings.api_key)
+    } else {
+        api_key_mask_from_hint(conn)
+    };
+    settings
+}
+
 #[tauri::command]
 pub async fn settings_get(state: State<'_, AppState>) -> AppResult<AppSettings> {
     let db = state.db.clone();
-    db::call(&db, move |conn| {
-        // 打开设置页只需展示掩码，不读 API Key 明文，避免每次进入设置页都触发 Keychain。
-        let mut settings = load_config(conn);
-        settings.api_key = if !settings.api_key.trim().is_empty() {
-            // 兼容迁移前旧库：KV 里仍有历史明文，按真实长度掩码后不回传明文。
-            mask_api_key(&settings.api_key)
-        } else {
-            api_key_mask_from_hint(conn)
-        };
-        Ok(settings)
+    db::call(&db, move |conn| Ok(settings_for_display(conn))).await
+}
+
+/// 启动时恢复对外 API 服务所需的配置。
+/// 默认关闭 API 服务时只读 SQLite（零 Keychain 访问）；仅当用户显式开启
+/// API 服务才读取一次真实 Key 明文用于监听鉴权。
+pub fn api_config_for_startup(conn: &Connection) -> Option<crate::api_server::ApiConfig> {
+    let settings = load_config(conn);
+    if !settings.api_enabled {
+        return None;
+    }
+    let full = load(conn);
+    Some(crate::api_server::ApiConfig {
+        port: full.api_port,
+        key: full.api_key,
+        max_tokens: full.max_tokens,
     })
-    .await
 }
 
 /// 数据库维护：回收删除操作留下的空洞，压缩长期会话累积的体积。
@@ -274,118 +291,132 @@ fn read_api_key_for_display(conn: &rusqlite::Connection, fallback: &str) -> Stri
     }
 }
 
-#[tauri::command]
-pub async fn settings_set(
-    state: State<'_, AppState>,
-    settings: AppSettings,
-) -> AppResult<AppSettings> {
-    let db = state.db.clone();
-    // 返回：(上一次 API 配置, 生效后的完整设置, 生效的真实 API Key)。
-    // 真实 Key 只在后端内部用于重启 API 服务，绝不写回前端返回的设置对象。
-    let (previous_api, settings, effective_key) = db::call(&db, {
-        let mut settings = settings;
-        move |conn| {
-            // 前端设置页回传的 api_key 是掩码（用户没动过）或空串。
-            // 两者都视为「未修改」：从凭据后端取回原 Key，绝不写回掩码。
-            let submitted_key = settings.api_key.trim().to_string();
-            let is_mask = submitted_key.starts_with(API_KEY_MASK_PREFIX);
-            let key_unmodified = submitted_key.is_empty() || is_mask;
+/// `settings_set` 的纯数据库核心（便于用 Keychain 读取计数器做测试）。
+///
+/// 关键治理约束：
+/// - 普通设置保存（主题/采样/搜索开关等）且 API 服务未变化时 **零 Keychain 访问**；
+/// - API 关闭时也不读取 Keychain；
+/// - 仅当用户提交了新 API Key（写凭据）或需要启动/重启 API 服务时才访问一次；
+/// - 返回设置中的 api_key 只带掩码（未读取时由 SQLite hint 还原）。
+pub struct SettingsSaveOutcome {
+    pub settings: AppSettings,
+    pub previous_api_enabled: bool,
+    pub effective_key: String,
+    pub need_api_apply: bool,
+}
 
-            // P3.1-D：只在这里读一次旧 Key，供 effective_key（未修改时）与
-            // previous.api_key（api_changed 判定）复用。原先此处与后面的 load(conn)
-            // 各读一次同一条目，属于重复访问，现已合并为一次。
-            // 严格取回：NotFound → 空（下面按业务决定是否首次生成）；
-            // 后端不可用 / 损坏 → 返回错误，绝不生成新 Key。
-            let old_key = read_api_key_strict(conn, "")?;
-            let effective_key = if key_unmodified {
-                old_key.clone()
-            } else {
-                submitted_key.clone()
-            };
-            settings.api_key = effective_key.clone();
+pub fn save_settings_core(
+    conn: &Connection,
+    mut settings: AppSettings,
+    api_running_port: Option<u16>,
+) -> AppResult<SettingsSaveOutcome> {
+    // 前端设置页回传的 api_key 是掩码（用户没动过）或空串。
+    // 两者都视为「未修改」，绝不把掩码当成新 Key 写回。
+    let submitted_key = settings.api_key.trim().to_string();
+    let is_mask = submitted_key.starts_with(API_KEY_MASK_PREFIX);
+    let key_unmodified = submitted_key.is_empty() || is_mask;
 
-            // P1.1-D（F-3）：settings_set 不再隐式生成 API Key。
-            //
-            // 生成新 Key 会让仍持有旧 Key 的调用方全部失效，必须由用户在管理界面
-            // 显式触发（`api_key_generate`，且经过 F-1 原生对话框授权）。
-            // 这里只做严格判定：开启 API 但没有可用 Key 时返回明确错误码，
-            // 前端据此提示用户「生成 Key」或「重新配置 / 恢复」。
-            // 注意：decide 需区分 NotFound / 孤儿引用 / 损坏等语义，前序 read_api_key_strict
-            // 已将 NotFound 归一为空串、丢失引用状态，故此判定分支必须独立查询（仅错误路径触发）。
-            if settings.api_enabled && effective_key.is_empty() {
+    // 只读 SQLite 的前一份配置，用于判断 API 服务配置是否变化，不碰 Keychain。
+    let previous_cfg = load_config(conn);
+    let previous_api_enabled = previous_cfg.api_enabled;
+    let api_cfg_changed = settings.api_enabled != previous_cfg.api_enabled
+        || settings.api_port != previous_cfg.api_port
+        || settings.max_tokens != previous_cfg.max_tokens;
+    let service_not_running = settings.api_enabled
+        && api_running_port != Some(settings.api_port);
+
+    let mut key_changed = false;
+    let effective_key;
+    let need_api_apply;
+
+    if key_unmodified {
+        // 只有真正需要启动/重启 API 服务时才读取旧 Key 明文；
+        // 普通设置保存与 API 关闭状态下绝不访问 Keychain。
+        let need_read_key = settings.api_enabled && (api_cfg_changed || service_not_running);
+        if need_read_key {
+            // 兼容迁移前旧库：KV 里可能仍保留历史明文，优先用它避免无谓读取。
+            effective_key = read_api_key_strict(conn, &previous_cfg.api_key)?;
+            if effective_key.is_empty() {
+                // P1.1-D（F-3）：不隐式生成；给出明确错误码由用户主动生成/恢复。
                 let decision =
                     crate::config::keygen::decide(conn, API_KEY_SCOPE, API_KEY_NAME)?;
                 return Err(crate::error::AppError::Secret(
                     decision.error_code().to_string(),
                 ));
             }
-
-            // previous 只需普通字段（api_enabled / api_port / max_tokens），
-            // api_key 复用前面读到的 old_key，避免再读一次 Keychain。
-            let previous_cfg = load_config(conn);
-
-            // API Key 同步到凭据后端：仅在用户真正提交了新 Key 时写入。
-            // key 未修改（掩码 / 空）时值并未变化，跳过写入可消除一次 set + 一次读回；
-            // 写入仍先成功（内部已校验读回）再清空明文，失败则原 Key 与其它配置不变。
-            if !key_unmodified {
-                crate::config::secrets::set_secret(
-                    conn,
-                    API_KEY_SCOPE,
-                    API_KEY_NAME,
-                    &effective_key,
-                )?;
-                // P1.1-C：用户主动保存了新 Key，若此前是孤儿/失败状态，
-                // 现在凭据已可读，推进迁移记录为 completed。
-                let _ = crate::config::migration::mark_recovered(
-                    conn,
-                    API_KEY_SCOPE,
-                    API_KEY_NAME,
-                );
-            }
-            settings.api_key = String::new();
-            // 未修改且无 Key（未启用 API）：保留现状，不删除、不生成。
-            let value = serde_json::to_string(&settings)?;
-            db::kv_set(conn, SETTINGS_KEY, &value)?;
-            // 用户既然保存了设置，就以存储值为准；打标记关闭一次性迁移，
-            // 否则主动清空的 system_prompt 会在下次 load 被回填为默认值。
-            db::kv_set(conn, SETTINGS_MIGRATED_KEY, "1")?;
-            // 返回给前端的设置对象只带掩码；真实 Key 单独带出供 API 服务使用。
-            settings.api_key = mask_api_key(&effective_key);
-            Ok((
-                (
-                    previous_cfg.api_enabled,
-                    previous_cfg.api_port,
-                    old_key,
-                    previous_cfg.max_tokens,
-                ),
-                settings,
-                effective_key,
-            ))
+        } else {
+            effective_key = String::new();
         }
+        need_api_apply = if settings.api_enabled {
+            api_cfg_changed || service_not_running
+        } else {
+            previous_api_enabled || api_running_port.is_some()
+        };
+    } else {
+        key_changed = true;
+        effective_key = submitted_key;
+        // 提交了新 Key：API 开启时需要立即生效；关闭时仅在之前开启/运行中时停止。
+        need_api_apply = settings.api_enabled
+            || previous_api_enabled
+            || api_running_port.is_some();
+    }
+
+    if key_changed {
+        crate::config::secrets::set_secret(conn, API_KEY_SCOPE, API_KEY_NAME, &effective_key)?;
+        // P1.1-C：用户主动保存了新 Key，若此前是孤儿/失败状态，
+        // 现在凭据已可读，推进迁移记录为 completed。
+        let _ = crate::config::migration::mark_recovered(conn, API_KEY_SCOPE, API_KEY_NAME);
+    }
+
+    // KV 中绝不保留明文；返回给前端的对象只带掩码。
+    settings.api_key = String::new();
+    let value = serde_json::to_string(&settings)?;
+    db::kv_set(conn, SETTINGS_KEY, &value)?;
+    // 用户既然保存了设置，就以存储值为准；打标记关闭一次性迁移，
+    // 否则主动清空的 system_prompt 会在下次 load 被回填为默认值。
+    db::kv_set(conn, SETTINGS_MIGRATED_KEY, "1")?;
+    settings.api_key = if effective_key.is_empty() {
+        // 未读取真实 Key：由 SQLite hint 还原掩码，零 Keychain 访问。
+        api_key_mask_from_hint(conn)
+    } else {
+        mask_api_key(&effective_key)
+    };
+
+    Ok(SettingsSaveOutcome {
+        settings,
+        previous_api_enabled,
+        effective_key,
+        need_api_apply,
+    })
+}
+
+#[tauri::command]
+pub async fn settings_set(
+    state: State<'_, AppState>,
+    settings: AppSettings,
+) -> AppResult<AppSettings> {
+    let db = state.db.clone();
+    let api_running_port = state.api.running_port();
+    let outcome = db::call(&db, {
+        let settings = settings;
+        move |conn| save_settings_core(conn, settings, api_running_port)
     })
     .await?;
 
-    // API 配置变更（开关/端口/Key）才重启监听；其余设置保存不惊动服务。
-    // 用 effective_key（真实 Key）比较与启动服务，settings.api_key 已清空仅供展示。
-    let api_changed = previous_api
-        != (
-            settings.api_enabled,
-            settings.api_port,
-            effective_key.clone(),
-            settings.max_tokens,
-        );
-    if api_changed || (settings.api_enabled && state.api.running_port() != Some(settings.api_port)) {
-        let config = if settings.api_enabled {
+    // API 配置变更（开关/端口/Key/服务未运行）才应用监听；其余设置保存不惊动服务。
+    if outcome.need_api_apply {
+        let config = if outcome.settings.api_enabled {
             Some(crate::api_server::ApiConfig {
-                port: settings.api_port,
-                key: effective_key,
-                max_tokens: settings.max_tokens,
+                port: outcome.settings.api_port,
+                key: outcome.effective_key,
+                max_tokens: outcome.settings.max_tokens,
             })
         } else {
             None
         };
         state.api.apply(state.engine.clone(), config).await?;
     }
+    let settings = outcome.settings;
     // 同步红叉关闭行为的内存缓存：主线程回调只读原子变量，不再同步抢 DB 锁。
     crate::CLOSE_ACTION_HIDE.store(
         settings.close_action != "quit",
@@ -526,6 +557,7 @@ mod tests {
     /// 空闲卸载迁移为「常驻」（0）——旧值 15 是出厂默认而非用户选择。
     #[test]
     fn legacy_settings_are_migrated_once() {
+        let _guard = crate::config::secrets::test_lock();
         let c = conn();
         let legacy = AppSettings {
             system_prompt: String::new(),
@@ -549,6 +581,7 @@ mod tests {
     /// 迁移后用户不点保存直接重启：纠正后的出厂默认必须仍在，不能「复活」。
     #[test]
     fn migrated_defaults_persist_without_explicit_save() {
+        let _guard = crate::config::secrets::test_lock();
         let c = conn();
         let legacy = AppSettings {
             thinking_enabled: false,
@@ -577,6 +610,7 @@ mod tests {
     /// 已保存过设置的用户若显式选了 15 分钟，空闲卸载迁移不得覆盖。
     #[test]
     fn user_saved_idle_timeout_is_preserved() {
+        let _guard = crate::config::secrets::test_lock();
         let c = conn();
         let custom = AppSettings {
             idle_timeout_minutes: 15,
@@ -590,6 +624,7 @@ mod tests {
     /// 用户已保存过设置并主动选「从不卸载」时，迁移不得覆盖。
     #[test]
     fn explicit_never_unload_is_preserved() {
+        let _guard = crate::config::secrets::test_lock();
         let c = conn();
         let custom = AppSettings {
             idle_timeout_minutes: 0,
@@ -604,6 +639,7 @@ mod tests {
     /// 这是本次回归的核心：切换界面再回到设置页不能被回填默认值。
     #[test]
     fn user_cleared_prompt_stays_empty_after_migration_marker() {
+        let _guard = crate::config::secrets::test_lock();
         let c = conn();
         let cleared = AppSettings {
             system_prompt: String::new(),
@@ -622,6 +658,7 @@ mod tests {
     /// 但用户之后主动关闭 / 改等级必须保留——用独立迁移标记，且只执行一次。
     #[test]
     fn legacy_thinking_off_is_migrated_to_model_default_once() {
+        let _guard = crate::config::secrets::test_lock();
         let c = conn();
         let legacy = AppSettings {
             thinking_enabled: false,
@@ -832,5 +869,165 @@ mod tests {
         let from_hint = api_key_mask_from_hint(&c);
         assert_eq!(from_hint, mask, "从 hint 还原的掩码须与真实掩码一致");
         assert_eq!(crate::config::secrets::test_read_count(), 0, "掩码展示不读 Keychain");
+    }
+
+    // ===== 本阶段：普通页面/保存路径零 Keychain 访问 =====
+
+    fn seed_settings_key(c: &Connection, api_enabled: bool) -> String {
+        let secret = format!("sk-settings-{}", std::process::id());
+        crate::config::secrets::set_secret(c, API_KEY_SCOPE, API_KEY_NAME, &secret).unwrap();
+        let settings = AppSettings {
+            api_key: String::new(),
+            api_enabled,
+            api_port: 13300,
+            max_tokens: 4096,
+            ..Default::default()
+        };
+        db::kv_set(c, SETTINGS_KEY, &serde_json::to_string(&settings).unwrap()).unwrap();
+        db::kv_set(c, SETTINGS_MIGRATED_KEY, "1").unwrap();
+        // 标记出厂默认迁移均已完成，避免 load_config 把 api_enabled 重置为 false。
+        for key in [
+            IDLE_KEEP_RESIDENT_KEY,
+            THINKING_FAST_DEFAULT_KEY,
+            THINKING_HIGH_DEFAULT_KEY,
+            THINKING_AUTO_DEFAULT_KEY,
+            API_DEFAULT_OFF_KEY,
+        ] {
+            db::kv_set(c, key, "1").unwrap();
+        }
+        secret
+    }
+
+    /// 打开设置页（settings_get 展示数据）不得访问 Keychain。
+    #[test]
+    fn settings_for_display_reads_zero_keychain() {
+        let _guard = crate::config::secrets::test_lock();
+        let c = conn();
+        let secret = seed_settings_key(&c, false);
+        crate::config::secrets::test_reset_read_count();
+
+        let displayed = settings_for_display(&c);
+        assert_eq!(crate::config::secrets::test_read_count(), 0, "打开设置页不得读 Keychain");
+        assert!(displayed.api_key.starts_with(API_KEY_MASK_PREFIX), "只返回掩码");
+        assert_eq!(displayed.api_key, mask_api_key(&secret), "掩码长度与真实一致");
+    }
+
+    /// 普通设置保存（API 关闭、Key 未修改）不得访问 Keychain。
+    #[test]
+    fn saving_ordinary_settings_reads_zero_keychain() {
+        let _guard = crate::config::secrets::test_lock();
+        let c = conn();
+        let _secret = seed_settings_key(&c, false);
+        // 模拟前端保存设置：回传的是掩码/空，API 关闭。
+        let mut submitted = AppSettings {
+            temperature: 0.42,
+            api_key: String::new(),
+            api_enabled: false,
+            ..Default::default()
+        };
+        crate::config::secrets::test_reset_read_count();
+        let outcome = save_settings_core(&c, submitted.clone(), None).unwrap();
+        assert_eq!(crate::config::secrets::test_read_count(), 0, "普通设置保存不得读 Keychain");
+        assert!(!outcome.need_api_apply);
+        assert!(outcome.settings.api_key.starts_with(API_KEY_MASK_PREFIX));
+        assert!(!outcome.settings.api_key.contains("sk-settings"));
+        // KV 中不得写入明文 Key。
+        let kv = db::kv_get(&c, SETTINGS_KEY).unwrap().unwrap_or_default();
+        assert!(!kv.contains("sk-settings"), "KV 不得保存明文 Key");
+
+        // 回传掩码同样零访问。
+        submitted.api_key = outcome.settings.api_key.clone();
+        crate::config::secrets::test_reset_read_count();
+        let _ = save_settings_core(&c, submitted, None).unwrap();
+        assert_eq!(crate::config::secrets::test_read_count(), 0, "掩码回传不得读 Keychain");
+    }
+
+    /// API 服务已开启且无需重启/改配置时，保存其他设置也零访问 Keychain。
+    #[test]
+    fn saving_settings_while_api_running_reads_zero_keychain() {
+        let _guard = crate::config::secrets::test_lock();
+        let c = conn();
+        let _secret = seed_settings_key(&c, true);
+        crate::config::secrets::test_reset_read_count();
+        let outcome = save_settings_core(
+            &c,
+            AppSettings {
+                temperature: 0.5,
+                api_enabled: true,
+                api_port: 13300,
+                max_tokens: 4096,
+                ..Default::default()
+            },
+            Some(13300),
+        )
+        .unwrap();
+        assert_eq!(crate::config::secrets::test_read_count(), 0, "API 无变化保存不得读 Keychain");
+        assert!(!outcome.need_api_apply);
+    }
+
+    /// 用户明确开启 API 服务（需要启动监听）才读取一次凭据。
+    #[test]
+    fn enabling_api_reads_keychain_once_for_startup() {
+        let _guard = crate::config::secrets::test_lock();
+        let c = conn();
+        let secret = seed_settings_key(&c, false);
+        crate::config::secrets::test_reset_read_count();
+        let outcome = save_settings_core(
+            &c,
+            AppSettings {
+                api_enabled: true,
+                api_port: 13300,
+                max_tokens: 4096,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(crate::config::secrets::test_read_count(), 1);
+        assert_eq!(outcome.effective_key, secret);
+        assert!(outcome.need_api_apply);
+    }
+
+    /// 启动恢复 API 服务：默认关闭时零访问，显式开启时读取一次。
+    #[test]
+    fn startup_api_config_reads_keychain_only_when_enabled() {
+        let _guard = crate::config::secrets::test_lock();
+        let c = conn();
+        let _secret = seed_settings_key(&c, false);
+        crate::config::secrets::test_reset_read_count();
+        assert!(api_config_for_startup(&c).is_none());
+        assert_eq!(crate::config::secrets::test_read_count(), 0, "API 关闭时启动不得读 Keychain");
+
+        let cleared = conn();
+        let secret = seed_settings_key(&cleared, true);
+        crate::config::secrets::test_reset_read_count();
+        let config = api_config_for_startup(&cleared).expect("API 开启应返回启动配置");
+        assert_eq!(config.key, secret);
+        assert_eq!(crate::config::secrets::test_read_count(), 1);
+    }
+
+    /// 保存新 Key 只做一次写后读回校验，不额外读取旧 Key。
+    #[test]
+    fn saving_new_api_key_writes_without_reading_old_key() {
+        let _guard = crate::config::secrets::test_lock();
+        let c = conn();
+        seed_settings_key(&c, false);
+        crate::config::secrets::test_reset_read_count();
+        let outcome = save_settings_core(
+            &c,
+            AppSettings {
+                api_key: "sk-brand-new-key".into(),
+                api_enabled: false,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(crate::config::secrets::test_read_count(), 1, "仅写后读回校验 1 次");
+        assert_eq!(outcome.effective_key, "sk-brand-new-key");
+        assert_eq!(
+            crate::config::secrets::get_secret_detailed(&c, API_KEY_SCOPE, API_KEY_NAME).unwrap(),
+            "sk-brand-new-key"
+        );
     }
 }

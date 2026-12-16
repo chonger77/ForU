@@ -172,7 +172,9 @@ export function SettingsView() {
   }, [load])
 
   useEffect(() => () => {
-    if (useSettingsStore.getState().dirty) void useSettingsStore.getState().save()
+    // 用户拒绝过 Keychain 授权后，离开页面不自动重试保存；等用户下次主动保存。
+    const store = useSettingsStore.getState()
+    if (store.dirty && !store.credentialBlocked) void store.save()
   }, [])
 
   const toggleAutostart = async (enabled: boolean) => {
@@ -229,7 +231,8 @@ export function SettingsView() {
 
   const persist = async () => {
     setSaving(true)
-    const saved = await save()
+    // 用户主动保存：允许清除上次拒绝授权后的重试封锁，重新请求授权一次。
+    const saved = await save(undefined, { userInitiated: true })
     setSaving(false)
     if (saved) toast('success', '设置已保存')
   }

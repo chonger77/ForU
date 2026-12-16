@@ -720,6 +720,16 @@ pub fn reconcile_current_states(conn: &Connection) -> AppResult<usize> {
                 Err(error) if error.kind == SecretErrorKind::NotFound && has_ref => {
                     (MigrationState::RecoveryRequired, "missing_credential")
                 }
+                // 用户拒绝授权 / 凭据服务不可用：立即终止本次协调，不再继续探测后续候选条目，
+                // 避免连续触发系统授权弹窗。待用户主动重试时再继续。
+                Err(error)
+                    if matches!(
+                        error.kind,
+                        SecretErrorKind::PermissionDenied | SecretErrorKind::BackendUnavailable
+                    ) =>
+                {
+                    return Err(AppError::Secret(error.kind.as_str().to_string()));
+                }
                 Err(_) if has_ref => (MigrationState::RecoveryRequired, "backend_error"),
                 Err(_) => continue, // 从未配置，不记录
             }
@@ -1024,6 +1034,29 @@ mod tests {
         assert!(mark_recovered(&c, "user", &key).unwrap());
         assert_eq!(get_record(&c, &r).unwrap().unwrap().state, MigrationState::Completed);
         let _ = super::super::secrets::delete_secret(&c, "user", &key);
+    }
+
+    /// 用户拒绝授权时协调必须立即停止（只访问一次），主动重试才重新请求。
+    #[test]
+    fn reconcile_stops_after_permission_denied_and_allows_retry() {
+        let _guard = super::super::secrets::test_lock();
+        let c = conn();
+        super::super::secrets::test_set_permission_denied(true);
+        super::super::secrets::test_reset_read_count();
+
+        let err = reconcile_current_states(&c).unwrap_err();
+        assert_eq!(err.code(), "permission_denied");
+        assert_eq!(
+            super::super::secrets::test_read_count(),
+            1,
+            "拒绝授权后不得继续探测后续候选凭据"
+        );
+
+        // 用户再次主动执行协调（授权恢复）：重新请求并完成。
+        super::super::secrets::test_set_permission_denied(false);
+        super::super::secrets::test_reset_read_count();
+        assert!(reconcile_current_states(&c).is_ok());
+        assert!(super::super::secrets::test_read_count() >= 1);
     }
 
     /// P1.1-D：模拟启动期 reconcile，覆盖三种现状，且证明它不修改凭据/引用/kv。

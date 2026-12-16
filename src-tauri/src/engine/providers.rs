@@ -43,6 +43,7 @@ pub fn presets() -> Vec<ProviderConfig> {
             stop_cmd: String::new(),
             builtin: true,
             configured: false,
+            has_secret: false,
             created_at: now,
         }
     };
@@ -98,16 +99,22 @@ async fn save_custom(db: &Db, items: &[ProviderConfig]) -> AppResult<()> {
 
 /// 按 provider id 从 Secret Service 取回真实密钥，注入到 config 内存中。
 ///
-/// 仅供 Rust 内部鉴权操作使用（拉取模型 / 健康检查 / 服务启停），
+/// 仅供 Rust 内部鉴权操作使用（拉取模型 / 服务启停 / 切换服务商模型），
 /// 返回值**绝不能**传给前端 IPC。
+/// - 未登记引用的 provider（如 Ollama / LM Studio 等本地服务）→ 直接返回，零 Keychain 访问。
 /// - 凭据不存在 → api_key 留空（该 provider 未配置密钥，属正常）。
-/// - 后端不可用 / 凭据损坏 → 返回明确错误，绝不静默当空密钥处理。
+/// - 后端不可用 / 凭据损坏 / 权限拒绝 → 返回明确错误，绝不静默当空密钥处理。
 pub async fn hydrate(db: &Db, mut config: ProviderConfig) -> AppResult<ProviderConfig> {
     if config.id.trim().is_empty() {
         return Ok(config);
     }
     let id = config.id.clone();
     let stored = db::call(db, move |conn| {
+        // 先只读 SQLite 判断是否曾保存过该 provider 的凭据；未登记引用时绝不访问 Keychain，
+        // 避免本地模型切换/状态探测反复触发系统授权弹窗。
+        if !secrets::has_registered_ref(conn, PROVIDER_SCOPE, &id) {
+            return Ok(None);
+        }
         match secrets::get_secret_detailed(conn, PROVIDER_SCOPE, &id) {
             Ok(value) => Ok(Some(value)),
             Err(error) if error.kind == SecretErrorKind::NotFound => Ok(None),
@@ -122,8 +129,13 @@ pub async fn hydrate(db: &Db, mut config: ProviderConfig) -> AppResult<ProviderC
 }
 
 /// 合并内置预设与用户配置：用户项按 id 覆盖内置项。
+/// `has_secret` 仅依据 SQLite 引用登记计算（不访问 Keychain），供前端自动轮询跳过需要凭据的条目。
 pub async fn list(db: &Db) -> AppResult<Vec<ProviderConfig>> {
     let custom = load_custom(db).await?;
+    let refs = db::call(db, |conn| {
+        Ok(secrets::registered_keys(conn, PROVIDER_SCOPE))
+    })
+    .await?;
     let mut map: Vec<ProviderConfig> = presets();
     for c in custom {
         if let Some(existing) = map.iter_mut().find(|p| p.id == c.id) {
@@ -131,6 +143,9 @@ pub async fn list(db: &Db) -> AppResult<Vec<ProviderConfig>> {
         } else {
             map.push(c);
         }
+    }
+    for cfg in &mut map {
+        cfg.has_secret = refs.iter().any(|key| key == &cfg.id);
     }
     Ok(map)
 }
@@ -344,6 +359,9 @@ fn parse_params(text: &str) -> Option<f64> {
 }
 
 /// 健康检查：判断服务商本地服务是否在运行。
+///
+/// 自动状态轮询没有密钥也不会访问 Keychain；服务返回 401/403 说明服务本身可达，
+/// 同样视为运行中（避免为了探活而读取真实凭据）。
 pub async fn healthy(http: &Client, config: &ProviderConfig) -> bool {
     let base = config.base_url.trim_end_matches('/');
     let path = if config.health_path.starts_with('/') {
@@ -352,12 +370,17 @@ pub async fn healthy(http: &Client, config: &ProviderConfig) -> bool {
         format!("/{}", config.health_path)
     };
     let url = format!("{base}{path}");
-    auth(http, &url, &config.api_key)
+    match auth(http, &url, &config.api_key)
         .timeout(Duration::from_secs(2))
         .send()
         .await
-        .map(|r| r.status().is_success())
-        .unwrap_or(false)
+    {
+        Ok(resp) => {
+            let status = resp.status();
+            status.is_success() || matches!(status.as_u16(), 401 | 403)
+        }
+        Err(_) => false,
+    }
 }
 
 pub async fn service_status(
@@ -520,6 +543,7 @@ mod secret_tests {
             stop_cmd: String::new(),
             builtin: false,
             configured: true,
+            has_secret: false,
             created_at: now_ms(),
         }
     }
@@ -653,5 +677,66 @@ mod secret_tests {
         let hydrated = hydrate(&db, fake_config(&id, "")).await.unwrap();
         assert!(hydrated.api_key.is_empty(), "无 secret 条目时不得用 KV 明文");
         cleanup(&id);
+    }
+
+    fn migrated_conn() -> rusqlite::Connection {
+        let mut c = rusqlite::Connection::open_in_memory().unwrap();
+        crate::infra::migrations::run(&mut c).unwrap();
+        c
+    }
+
+    /// 普通页面/本地模型路径：未登记凭据引用的 provider 绝不应访问 Keychain。
+    #[tokio::test]
+    async fn hydrate_without_reference_reads_zero_keychain() {
+        let _guard = crate::config::secrets::test_lock();
+        let db = test_db();
+        // 放一个真实凭据，证明计数只有在真正读取时才会增加。
+        let id = format!("probe-zero-hydrate-{}", now_ms());
+        let seed = migrated_conn();
+        secrets::set_secret(&seed, PROVIDER_SCOPE, &id, "sk-other").ok();
+        secrets::test_reset_read_count();
+
+        // 本地服务商（ollama / 未配置自定义）都没有登记引用。
+        for local_id in ["ollama", "lmstudio", &id] {
+            let hydrated = hydrate(&db, fake_config(local_id, "")).await.unwrap();
+            assert!(hydrated.api_key.is_empty());
+        }
+        assert_eq!(
+            secrets::test_read_count(),
+            0,
+            "未登记引用的 provider 不得访问 Keychain"
+        );
+    }
+
+    /// provider_list 仅用 SQLite 引用元数据标记 has_secret，不读取 Keychain。
+    #[tokio::test]
+    async fn list_marks_has_secret_without_reading_keychain() {
+        let _guard = crate::config::secrets::test_lock();
+        let db = test_db();
+        let id = format!("probe-list-secret-{}", now_ms());
+        let seed = migrated_conn();
+        secrets::set_secret(&seed, PROVIDER_SCOPE, &id, "sk-list").ok();
+        secrets::test_reset_read_count();
+        let listed = list(&db).await.unwrap();
+        assert_eq!(secrets::test_read_count(), 0, "provider_list 不得读取 Keychain");
+        let entry = listed.iter().find(|p| p.id == "ollama").unwrap();
+        assert!(!entry.has_secret, "本地未登记凭据的 provider has_secret 应为 false");
+        let secret_ref = format!("provider/{id}");
+        let id_for_db = id.clone();
+        let cfg_raw = serde_json::to_string(&[fake_config(&id, "")]).unwrap();
+        db::call(&db, move |c| {
+            db::kv_set(c, PROVIDERS_KEY, &cfg_raw)?;
+            c.execute(
+                "INSERT INTO config_secrets(scope,key,secret_ref,hint,value_enc,updated_at) VALUES('provider',?1,?2,'','',1)",
+                rusqlite::params![id_for_db, secret_ref],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        secrets::test_reset_read_count();
+        let listed = list(&db).await.unwrap();
+        assert_eq!(secrets::test_read_count(), 0, "provider_list 不得读取 Keychain");
+        assert!(listed.iter().any(|p| p.id == id && p.has_secret), "已登记凭据的 provider 应标记 has_secret");
     }
 }

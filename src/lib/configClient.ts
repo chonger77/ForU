@@ -144,8 +144,8 @@ export const configClient = {
    * 读取敏感凭据明文。
    *
    * ⚠️ 仅供用户**主动**点击「查看/复制」时调用；普通页面初始化、列表渲染
-   * 一律改用 `secretStatus` / `secretExists`，不得在挂载时读取明文，
-   * 也不得把返回值存入 localStorage 或普通 store 持久化。
+   * 不得调用任何 secret 读取接口（包括 secretStatus），也不得把返回值存入
+   * localStorage 或普通 store 持久化。
    */
   secretGet: (scope: string, key: string): Promise<string> =>
     invoke<string>('secret_get', { scope, key }),
@@ -174,7 +174,11 @@ export const configClient = {
   secretBackend: (): Promise<SecretBackend> =>
     invoke<SecretBackend>('secret_backend'),
 
-  /** 凭据状态（推荐普通页面使用：只返回状态，不返回明文）。 */
+  /**
+   * 凭据状态（只返回状态，不返回明文）。
+   * ⚠️ 会访问系统钥匙串：仅在用户主动点击「检测凭据状态」等凭据管理操作时调用，
+   * 不得放入普通页面的挂载/轮询/渲染流程。
+   */
   secretStatus: (scope: string, key: string): Promise<SecretStatus> =>
     invoke<SecretStatus>('secret_status', { scope, key }),
 

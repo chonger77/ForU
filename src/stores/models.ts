@@ -394,7 +394,9 @@ export const useModelsStore = create<ModelsState>((set, get) => ({
     const list = providers ?? get().providers
     const statusMap = statuses ?? get().providerStatusById
     const currentModels = get().providerModelsById
-    const running = list.filter((p) => statusMap[p.id]?.running)
+    // 有已保存凭据的服务商不参与自动拉取：provider_models 需要读取真实 Key，
+    // 自动路径会触发 Keychain 授权弹窗。用户主动点击「拉取模型」时再读取。
+    const running = list.filter((p) => statusMap[p.id]?.running && !p.hasSecret)
     if (running.length === 0) return
     const results = await Promise.all(
       running.map(async (p) => {

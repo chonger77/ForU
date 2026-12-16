@@ -226,11 +226,10 @@ pub fn run() {
                 .into());
             }
 
-            // P1.1-C：按当前实际状态补齐凭据迁移记录。只写状态表，不修改任何
-            // 凭据/引用/kv；孤儿引用与旧密文会被明确标记，等待用户恢复。
-            if let Err(err) = config::migration::reconcile_current_states(&conn) {
-                log::error!("凭据迁移状态协调失败（不影响启动）: {err}");
-            }
+            // 凭据迁移状态协调需要读取全部已知凭据来判断现状，属于 Keychain 访问。
+            // 不再在启动期自动执行，改为用户在「设置 → 凭据与恢复」中主动点击
+            // 「重新协调迁移状态」时触发（IPC：secret_migration_reconcile），
+            // 避免每次启动都因自动探测凭据触发系统授权弹窗。
 
             // 启动时读一次关闭行为到内存缓存，主线程红叉回调只读原子变量。
             CLOSE_ACTION_HIDE.store(
@@ -377,15 +376,9 @@ pub fn run() {
                 let db = app_state.db.clone();
                 tauri::async_runtime::spawn(async move {
                     let config = infra::db::call(&db, |conn| {
-                        // API 服务需要真实 Key 明文，保留 load()（唯一启动期 Keychain 读取）。
-                        let settings = commands::settings::load(conn);
-                        Ok(settings
-                            .api_enabled
-                            .then(|| api_server::ApiConfig {
-                                port: settings.api_port,
-                                key: settings.api_key,
-                                max_tokens: settings.max_tokens,
-                            }))
+                        // 默认关闭 API 服务时只读 SQLite、零 Keychain 访问；
+                        // 仅当用户显式开启 API 服务才读取一次真实 Key 启动监听。
+                        Ok(commands::settings::api_config_for_startup(conn))
                     })
                     .await;
                     match config {

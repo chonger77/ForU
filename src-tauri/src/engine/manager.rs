@@ -1233,6 +1233,11 @@ impl EngineManager {
                     let db = self.db.clone();
                     let label = conn.label.clone();
                     db::call(&db, move |c| {
+                        // 未登记凭据引用的本地服务商（Ollama / LM Studio 等）直接跳过 Keychain，
+                        // 避免加载本地模型时触发无关的钥匙串授权弹窗。
+                        if !crate::config::secrets::has_registered_ref(c, "provider", &label) {
+                            return Ok(None);
+                        }
                         match crate::config::secrets::get_secret_detailed(c, "provider", &label) {
                             Ok(v) => Ok(Some(v)),
                             Err(e) if e.kind == crate::config::secrets::SecretErrorKind::NotFound => Ok(None),
@@ -1262,6 +1267,7 @@ impl EngineManager {
                         stop_cmd: String::new(),
                         builtin: false,
                         configured: true,
+                        has_secret: false,
                         created_at: 0,
                     };
                     if !super::providers::healthy(&self.http, &probe).await {

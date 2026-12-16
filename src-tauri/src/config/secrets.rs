@@ -260,6 +260,16 @@ static TEST_CREDENTIALS: std::sync::LazyLock<std::sync::Mutex<std::collections::
 static TEST_KEYCHAIN_READS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+/// 测试专用：模拟用户拒绝钥匙串授权（PermissionDenied）。
+#[cfg(test)]
+static TEST_KEYCHAIN_DENIED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+pub fn test_set_permission_denied(denied: bool) {
+    TEST_KEYCHAIN_DENIED.store(denied, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// 测试专用：当前累计的凭据读取次数。
 #[cfg(test)]
 pub fn test_read_count() -> usize {
@@ -281,6 +291,12 @@ fn test_store_lock() -> std::sync::MutexGuard<'static, std::collections::HashMap
 fn keychain_get(scope: &str, key: &str) -> Result<String, SecretError> {
     TEST_KEYCHAIN_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let label = format!("凭据「{scope}/{key}」");
+    if TEST_KEYCHAIN_DENIED.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(SecretError::new(
+            SecretErrorKind::PermissionDenied,
+            format!("{label}：用户拒绝对系统钥匙串的访问授权"),
+        ));
+    }
     let store = test_store_lock();
     match store.get(&secret_ref(scope, key)) {
         Some(value) if !value.is_empty() => Ok(value.clone()),
@@ -367,6 +383,27 @@ fn has_ref(conn: &Connection, scope: &str, key: &str) -> Result<bool, SecretErro
     )
     .map(|n| n > 0)
     .map_err(|e| SecretError::new(SecretErrorKind::StorageError, e.to_string()))
+}
+
+/// 数据库是否登记了该凭据引用（只读 SQLite，不访问 Keychain）。
+///
+/// 自动状态轮询/模型切换等非凭据管理路径在决定是否读取凭据前先查这里：
+/// 未登记引用说明从未保存过该凭据，直接跳过 Keychain 可避免无意义的授权弹窗。
+pub fn has_registered_ref(conn: &Connection, scope: &str, key: &str) -> bool {
+    has_ref(conn, scope, key).unwrap_or(false)
+}
+
+/// 列出某个作用域下已登记的凭据 key（只读 SQLite，不访问 Keychain）。
+/// 供 provider 列表计算 `has_secret` 元数据，前端据此在自动轮询中跳过需要凭据的条目。
+pub fn registered_keys(conn: &Connection, scope: &str) -> Vec<String> {
+    let Ok(mut stmt) = conn.prepare(&format!(
+        "SELECT key FROM {TABLE_SECRETS} WHERE scope = ?1 ORDER BY key"
+    )) else {
+        return Vec::new();
+    };
+    stmt.query_map(rusqlite::params![scope], |row| row.get::<_, String>(0))
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
 }
 
 /// 删除引用登记。
@@ -501,6 +538,30 @@ pub fn delete_secret_in_tx(
     Ok(())
 }
 
+/// 凭据状态（不返回明文），保留失败原因供多条目操作及时中止。
+///
+/// 一次操作可能检查多个凭据（一致性诊断 / 恢复列表等）。如果用户拒绝了授权，
+/// 调用方据此立刻停止后续 Keychain 访问，避免反复弹出系统授权窗口。
+pub fn secret_status_checked(
+    conn: &Connection,
+    scope: &str,
+    key: &str,
+) -> Result<SecretStatus, SecretErrorKind> {
+    match keychain_get(scope, key) {
+        Ok(_) => Ok(SecretStatus::Configured),
+        Err(error) => match error.kind {
+            SecretErrorKind::NotFound => Ok(if has_ref(conn, scope, key).unwrap_or(false) {
+                // 引用存在但钥匙串条目丢失 → 明确的「缺失」状态。
+                SecretStatus::MissingCredential
+            } else {
+                SecretStatus::NotConfigured
+            }),
+            SecretErrorKind::Corrupted => Ok(SecretStatus::Corrupted),
+            other => Err(other),
+        },
+    }
+}
+
 /// 凭据状态（不返回明文）。
 ///
 /// P3.1-D：直接依据**真实凭据条目**的读取结果分类，不再先做 `__backend_probe__`
@@ -509,23 +570,12 @@ pub fn delete_secret_in_tx(
 /// 真实访问的错误类型已经完整覆盖后端不可用 / 权限拒绝的语义，判断更准确。
 /// 从 2 次 Keychain 访问降为 1 次。
 pub fn secret_status(conn: &Connection, scope: &str, key: &str) -> SecretStatus {
-    match keychain_get(scope, key) {
-        Ok(_) => SecretStatus::Configured,
-        Err(error) => match error.kind {
-            SecretErrorKind::NotFound => {
-                // 引用存在但钥匙串条目丢失 → 明确的「缺失」状态。
-                if has_ref(conn, scope, key).unwrap_or(false) {
-                    SecretStatus::MissingCredential
-                } else {
-                    SecretStatus::NotConfigured
-                }
-            }
-            SecretErrorKind::Corrupted => SecretStatus::Corrupted,
-            // BackendUnavailable / PermissionDenied / InvalidReference / StorageError
-            // 均表示该条目当前不可可靠读取，统一收敛为 BackendUnavailable，
-            // 与去掉探针前的对外语义一致（不误报 Configured / NotConfigured）。
-            _ => SecretStatus::BackendUnavailable,
-        },
+    match secret_status_checked(conn, scope, key) {
+        Ok(status) => status,
+        // BackendUnavailable / PermissionDenied / InvalidReference / StorageError
+        // 均表示该条目当前不可可靠读取，统一收敛为 BackendUnavailable，
+        // 与去掉探针前的对外语义一致（不误报 Configured / NotConfigured）。
+        Err(_) => SecretStatus::BackendUnavailable,
     }
 }
 
@@ -585,6 +635,7 @@ pub fn test_lock() -> std::sync::MutexGuard<'static, ()> {
     let guard = KEYCHAIN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     test_store_lock().clear();
     TEST_KEYCHAIN_READS.store(0, std::sync::atomic::Ordering::Relaxed);
+    TEST_KEYCHAIN_DENIED.store(false, std::sync::atomic::Ordering::Relaxed);
     guard
 }
 

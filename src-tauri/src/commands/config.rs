@@ -322,22 +322,30 @@ pub struct RecoveryCredentialInfo {
 }
 
 /// 列出当前可导出的凭据（只返回引用，不返回明文）。
+///
+/// 仅由凭据管理页面的用户主动操作调用。遇到权限拒绝/后端不可用立即返回错误，
+/// 不再继续探测后续条目。
 #[tauri::command]
 pub async fn secret_recovery_list(state: State<'_, AppState>) -> AppResult<Vec<RecoveryCredentialInfo>> {
     let db = state.db.clone();
     db::call(&db, |conn| {
         let mut out = Vec::new();
-        let pairs: &[(&str, &str, &str)] = &[
-            ("user", "apiKey", "user_api_key"),
-            ("user", "cliApiKey", "cli_api_key"),
-        ];
-        for (scope, key, kind) in pairs {
-            if secrets::secret_exists(conn, scope, key) {
-                out.push(RecoveryCredentialInfo {
+        let mut push_if_configured = |scope: &str, key: &str, kind: &str| -> AppResult<()> {
+            match secrets::secret_status_checked(conn, scope, key) {
+                Ok(secrets::SecretStatus::Configured) => out.push(RecoveryCredentialInfo {
                     secret_ref: format!("{scope}/{key}"),
                     kind: kind.to_string(),
-                });
+                }),
+                Ok(_) => {}
+                Err(kind) => return Err(AppError::Secret(kind.as_str().to_string())),
             }
+            Ok(())
+        };
+        for (scope, key, kind) in [
+            ("user", "apiKey", "user_api_key"),
+            ("user", "cliApiKey", "cli_api_key"),
+        ] {
+            push_if_configured(scope, key, kind)?;
         }
         // provider/{id}：来自 kv.providers 的已知 id。
         if let Ok(Some(raw)) = crate::infra::db::kv_get(conn, "providers") {
@@ -345,12 +353,7 @@ pub async fn secret_recovery_list(state: State<'_, AppState>) -> AppResult<Vec<R
                 if let Some(list) = value.as_array() {
                     for item in list {
                         if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
-                            if secrets::secret_exists(conn, "provider", id) {
-                                out.push(RecoveryCredentialInfo {
-                                    secret_ref: format!("provider/{id}"),
-                                    kind: "provider".into(),
-                                });
-                            }
+                            push_if_configured("provider", id, "provider")?;
                         }
                     }
                 }
@@ -368,35 +371,38 @@ pub(crate) fn recovery_export_core(
     path_buf: &std::path::Path,
 ) -> AppResult<usize> {
     use crate::config::recovery::{create_package, serialize_package, CredentialToExport};
+    use crate::config::secrets::SecretErrorKind;
     let _guard = crate::config::migration::migration_lock();
     let mut creds = Vec::new();
     // 读取可导出的凭据明文（仅在内存）。
+    let mut push_existing = |scope: &str, key: &str, kind: &str| -> AppResult<()> {
+        match secrets::get_secret_detailed(conn, scope, key) {
+            Ok(value) => {
+                creds.push(CredentialToExport {
+                    secret_ref: format!("{scope}/{key}"),
+                    kind: kind.into(),
+                    value,
+                });
+                Ok(())
+            }
+            // 未配置的条目不导出；其它错误（权限拒绝/损坏/后端不可用）立即终止，
+            // 绝不继续探测后续凭据。
+            Err(error) if error.kind == SecretErrorKind::NotFound => Ok(()),
+            Err(error) => Err(AppError::Secret(error.kind.as_str().to_string())),
+        }
+    };
     for (scope, key, kind) in [
         ("user", "apiKey", "user_api_key"),
         ("user", "cliApiKey", "cli_api_key"),
     ] {
-        if secrets::secret_exists(conn, scope, key) {
-            let value = secrets::get_secret(conn, scope, key)?;
-            creds.push(CredentialToExport {
-                secret_ref: format!("{scope}/{key}"),
-                kind: kind.into(),
-                value,
-            });
-        }
+        push_existing(scope, key, kind)?;
     }
     if let Ok(Some(raw)) = crate::infra::db::kv_get(conn, "providers") {
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) {
             if let Some(list) = value.as_array() {
                 for item in list {
                     if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
-                        if secrets::secret_exists(conn, "provider", id) {
-                            let value = secrets::get_secret(conn, "provider", id)?;
-                            creds.push(CredentialToExport {
-                                secret_ref: format!("provider/{id}"),
-                                kind: "provider".into(),
-                                value,
-                            });
-                        }
+                        push_existing("provider", id, "provider")?;
                     }
                 }
             }
@@ -463,6 +469,15 @@ pub(crate) fn recovery_import_core(
                 let _ = crate::config::migration::mark_recovered(conn, scope, key);
                 restored = true;
                 detail = "已恢复并校验".into();
+            }
+            Err(error)
+                if matches!(
+                    error.kind,
+                    SecretErrorKind::PermissionDenied | SecretErrorKind::BackendUnavailable
+                ) =>
+            {
+                // 用户拒绝授权 / 后端不可用：立即终止本次恢复，不再继续探测后续条目。
+                return Err(AppError::Secret(error.kind.as_str().to_string()));
             }
             Err(error) => {
                 detail = format!("凭据服务状态 {}，未写入", error.kind.as_str());

@@ -745,6 +745,10 @@ pub struct ProviderConfig {
     /// 用户是否实际添加或配置过；未使用的内置预设不应出现在模型库主列表。
     #[serde(default)]
     pub configured: bool,
+    /// 数据库是否登记过该服务商的凭据引用（只读元数据，不含明文）。
+    /// 前端的自动轮询据此跳过需要凭据的条目，避免后台访问 Keychain。
+    #[serde(default)]
+    pub has_secret: bool,
     pub created_at: i64,
 }
 

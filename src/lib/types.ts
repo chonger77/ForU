@@ -550,6 +550,8 @@ export interface ProviderConfig {
   builtin: boolean
   /** 用户是否实际添加或配置过；未配置的内置预设仅在添加服务时展示。 */
   configured: boolean
+  /** 数据库是否登记过该服务商的凭据引用（不含明文，由后端只读 SQLite 计算）。 */
+  hasSecret?: boolean
   createdAt: number
 }
 

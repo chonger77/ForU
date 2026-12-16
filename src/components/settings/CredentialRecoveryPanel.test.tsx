@@ -10,7 +10,9 @@ import { renderToStaticMarkup } from 'react-dom/server'
 const mocks = vi.hoisted(() => ({
   secretStatus: vi.fn(),
   secretMigrationStatus: vi.fn(),
+  secretMigrationList: vi.fn(),
   secretMigrationMarkRecovered: vi.fn(),
+  secretMigrationReconcile: vi.fn(),
   secretIntegrityCheck: vi.fn(),
   secretIntegrityRepair: vi.fn(),
   secretRecoveryList: vi.fn(),
@@ -26,7 +28,9 @@ vi.mock('../../lib/configClient', () => ({
   configClient: {
     secretStatus: mocks.secretStatus,
     secretMigrationStatus: mocks.secretMigrationStatus,
+    secretMigrationList: mocks.secretMigrationList,
     secretMigrationMarkRecovered: mocks.secretMigrationMarkRecovered,
+    secretMigrationReconcile: mocks.secretMigrationReconcile,
     secretIntegrityCheck: mocks.secretIntegrityCheck,
     secretIntegrityRepair: mocks.secretIntegrityRepair,
     secretRecoveryList: mocks.secretRecoveryList,
@@ -51,6 +55,7 @@ import {
   credentialMigrationLabel,
   credentialStatusLabel,
   needsCredentialRecovery,
+  shouldAbortCredentialOperation,
 } from './CredentialRecoveryPanel'
 import type { SecretStatus } from '../../lib/configClient'
 
@@ -90,6 +95,12 @@ describe('CredentialRecoveryPanel 纯逻辑', () => {
     expect(credentialMigrationLabel('completed')).toBe('已完成')
     expect(credentialMigrationLabel('future_state')).toBe('future_state')
   })
+
+  it('拒绝授权/凭据服务不可用时立即中止后续条目检测', () => {
+    expect(shouldAbortCredentialOperation('backend_unavailable')).toBe(true)
+    expect(shouldAbortCredentialOperation('configured')).toBe(false)
+    expect(shouldAbortCredentialOperation(null)).toBe(false)
+  })
 })
 
 describe('CredentialRecoveryPanel 首次渲染', () => {
@@ -105,15 +116,26 @@ describe('CredentialRecoveryPanel 首次渲染', () => {
     expect(html).toContain('从恢复包恢复')
 
     // 首次渲染不得读取明文，也不得调用任何会修改凭据/状态的 IPC。
+    expect(html).toContain('检测凭据状态')
     expect(mocks.secretGet).not.toHaveBeenCalled()
     expect(mocks.secretStatus).not.toHaveBeenCalled()
     expect(mocks.secretMigrationStatus).not.toHaveBeenCalled()
+    expect(mocks.secretMigrationList).not.toHaveBeenCalled()
     expect(mocks.secretMigrationMarkRecovered).not.toHaveBeenCalled()
+    expect(mocks.secretMigrationReconcile).not.toHaveBeenCalled()
+    expect(mocks.secretIntegrityCheck).not.toHaveBeenCalled()
     expect(mocks.secretIntegrityRepair).not.toHaveBeenCalled()
+    expect(mocks.secretRecoveryList).not.toHaveBeenCalled()
     expect(mocks.secretRecoveryExport).not.toHaveBeenCalled()
     expect(mocks.secretRecoveryImport).not.toHaveBeenCalled()
     expect(mocks.saveDialog).not.toHaveBeenCalled()
     expect(mocks.openDialog).not.toHaveBeenCalled()
+
+    // 重复渲染（模拟设置页切换标签/重新挂载）同样不得自动发起请求。
+    renderToStaticMarkup(<CredentialRecoveryPanel />)
+    expect(mocks.secretStatus).not.toHaveBeenCalled()
+    expect(mocks.secretIntegrityCheck).not.toHaveBeenCalled()
+    expect(mocks.secretRecoveryList).not.toHaveBeenCalled()
 
     // 静态标记里不应出现任何凭据样例值。
     expect(html).not.toMatch(/sk-[A-Za-z0-9]{8,}/)
