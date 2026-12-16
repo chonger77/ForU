@@ -133,6 +133,9 @@ pub fn load(conn: &Connection) -> AppSettings {
             let _ = db::kv_set(conn, SETTINGS_KEY, &value);
         }
     }
+    // API Key：数据库里是空的（已外置到系统钥匙串），这里取回真实值。
+    // 这样升级后用户不需要重新配置，外部客户端的 Bearer 令牌也保持不变。
+    settings.api_key = read_api_key(conn, &settings.api_key);
     settings
 }
 
@@ -163,6 +166,26 @@ pub async fn db_vacuum(state: State<'_, AppState>) -> AppResult<serde_json::Valu
     .await
 }
 
+/// 设置里 API Key 的凭据作用域与键名。
+///
+/// 与配置中心 `config_secrets` 共用同一套钥匙串条目，
+/// 这样 v13 迁移外置过的 Key 在这里依然读得到。
+const API_KEY_SCOPE: &str = "user";
+const API_KEY_NAME: &str = "apiKey";
+
+/// 从钥匙串取回 API Key。
+///
+/// 迁移（v13）把明文外置到系统钥匙串后，`kv['settings'].apiKey` 被清空。
+/// 这里在读到空值时回落到钥匙串，保证：
+/// - 升级后用户**不需要**重新配置 API Key；
+/// - 旧客户端拿到的仍是同一个 Key，无需改动外部配置。
+fn read_api_key(conn: &rusqlite::Connection, fallback: &str) -> String {
+    if !fallback.trim().is_empty() {
+        return fallback.to_string();
+    }
+    crate::config::secrets::get_secret(conn, API_KEY_SCOPE, API_KEY_NAME).unwrap_or_default()
+}
+
 #[tauri::command]
 pub async fn settings_set(
     state: State<'_, AppState>,
@@ -176,9 +199,32 @@ pub async fn settings_set(
         move |conn| {
             // 对外 API：开启且 Key 为空时生成一次（之后保持稳定，外部客户端不用改配置）。
             if settings.api_enabled && settings.api_key.trim().is_empty() {
-                settings.api_key = uuid::Uuid::new_v4().simple().to_string();
+                // 迁移后明文已进钥匙串：优先取回原值，而不是生成新的 ——
+                // 否则用户升级应用后外部客户端的 Bearer 令牌会突然失效。
+                let existing = crate::config::secrets::get_secret(
+                    conn,
+                    API_KEY_SCOPE,
+                    API_KEY_NAME,
+                )
+                .unwrap_or_default();
+                if existing.trim().is_empty() {
+                    settings.api_key = uuid::Uuid::new_v4().simple().to_string();
+                } else {
+                    settings.api_key = existing;
+                }
             }
             let previous = load(conn);
+            // API Key 同步到系统钥匙串：数据库里只保留引用，不留明文。
+            if !settings.api_key.trim().is_empty() {
+                let _ = crate::config::secrets::set_secret(
+                    conn,
+                    API_KEY_SCOPE,
+                    API_KEY_NAME,
+                    &settings.api_key,
+                );
+                // 写库时清空明文，避免密钥同时留在两处。
+                settings.api_key = String::new();
+            }
             let value = serde_json::to_string(&settings)?;
             db::kv_set(conn, SETTINGS_KEY, &value)?;
             // 用户既然保存了设置，就以存储值为准；打标记关闭一次性迁移，
@@ -458,5 +504,85 @@ mod tests {
 
         let loaded = load(&c);
         assert_eq!(loaded.system_prompt, "只回答是或否");
+    }
+
+    // ===== API Key 与系统钥匙串的双向同步 =====
+
+    /// 钥匙串是**进程外**的全局存储，多个测试并行跑会互相看到对方的条目。
+    /// 这把锁把涉及钥匙串的测试串行化，并保证测试开始前状态干净。
+    static KEYCHAIN_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// 清掉测试可能残留的钥匙串条目。
+    fn clear_test_keychain(c: &Connection) {
+        let _ = crate::config::secrets::delete_secret(c, API_KEY_SCOPE, API_KEY_NAME);
+    }
+
+    /// 迁移把明文外置到钥匙串后，`load()` 必须能取回同一个 Key。
+    ///
+    /// 这是「升级后用户不需要重新配置」的关键保证。
+    #[test]
+    fn api_key_is_read_back_from_keychain_after_migration() {
+        let _guard = KEYCHAIN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let c = conn();
+        clear_test_keychain(&c);
+        let secret = format!("test-key-{}", std::process::id());
+        crate::config::secrets::set_secret(&c, API_KEY_SCOPE, API_KEY_NAME, &secret).unwrap();
+
+        // 数据库里的 settings 不含明文（模拟迁移后的状态）。
+        let settings = AppSettings {
+            api_key: String::new(),
+            api_enabled: true,
+            ..Default::default()
+        };
+        db::kv_set(&c, SETTINGS_KEY, &serde_json::to_string(&settings).unwrap()).unwrap();
+        db::kv_set(&c, SETTINGS_MIGRATED_KEY, "1").unwrap();
+
+        let loaded = load(&c);
+        assert_eq!(
+            loaded.api_key, secret,
+            "迁移后必须从钥匙串取回原 Key，用户无需重新配置"
+        );
+
+        crate::config::secrets::delete_secret(&c, API_KEY_SCOPE, API_KEY_NAME).unwrap();
+    }
+
+    /// 数据库里有明文时优先用明文（兼容迁移前的旧库）。
+    #[test]
+    fn api_key_in_database_takes_precedence() {
+        let _guard = KEYCHAIN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let c = conn();
+        clear_test_keychain(&c);
+        let settings = AppSettings {
+            api_key: "legacy-plaintext-key".to_string(),
+            ..Default::default()
+        };
+        db::kv_set(&c, SETTINGS_KEY, &serde_json::to_string(&settings).unwrap()).unwrap();
+        db::kv_set(&c, SETTINGS_MIGRATED_KEY, "1").unwrap();
+
+        let loaded = load(&c);
+        assert_eq!(loaded.api_key, "legacy-plaintext-key");
+    }
+
+    /// 钥匙串条目丢失时返回空串而不是报错 —— 旧路径不能因凭据缺失而整体失败。
+    ///
+    /// 注意与 `secrets::get_secret` 的区别：那里刻意报错（防 API 裸奔），
+    /// 这里是兼容层，取不到就当未设置，由调用方按「需要重新生成」处理。
+    #[test]
+    fn missing_keychain_entry_does_not_break_settings_load() {
+        let _guard = KEYCHAIN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let c = conn();
+        clear_test_keychain(&c);
+        let settings = AppSettings {
+            api_key: String::new(),
+            ..Default::default()
+        };
+        db::kv_set(&c, SETTINGS_KEY, &serde_json::to_string(&settings).unwrap()).unwrap();
+        db::kv_set(&c, SETTINGS_MIGRATED_KEY, "1").unwrap();
+
+        let loaded = load(&c);
+        assert!(
+            loaded.api_key.is_empty(),
+            "凭据缺失不应让整个设置加载失败"
+        );
     }
 }

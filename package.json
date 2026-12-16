@@ -8,6 +8,8 @@
     "build": "tsc -b && vite build",
     "lint": "eslint .",
     "check:css-versions": "node scripts/check-css-versions.mjs",
+    "check:config-schema": "node scripts/check-config-schema.mjs",
+    "gen:schema": "cargo build --manifest-path src-tauri/Cargo.toml && node scripts/check-config-schema.mjs",
     "preview": "vite preview",
     "build:app": "bash scripts/package.sh"
   },

@@ -3,6 +3,7 @@
 mod api_server;
 mod cli;
 mod commands;
+mod config;
 mod constants;
 mod engine;
 mod error;
@@ -562,6 +563,24 @@ pub fn run() {
             commands::diagnostics::diagnostics_export,
             commands::diagnostics::diagnostics_logs,
             commands::diagnostics::diagnostics_traces,
+            commands::config::config_schemas,
+            commands::config::config_list,
+            commands::config::config_list_all,
+            commands::config::config_get,
+            commands::config::config_resolve,
+            commands::config::config_set,
+            commands::config::config_set_many,
+            commands::config::config_delete,
+            commands::config::config_history,
+            commands::config::config_export,
+            commands::config::config_import,
+            commands::config::config_scope_valid,
+            commands::config::config_scopes,
+            commands::config::secret_get,
+            commands::config::secret_set,
+            commands::config::secret_delete,
+            commands::config::secret_exists,
+            commands::config::secret_backend,
         ]);
 
     let app = match builder.build(tauri::generate_context!()) {

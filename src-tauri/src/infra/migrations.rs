@@ -30,6 +30,7 @@ pub fn run(conn: &mut Connection) -> AppResult<()> {
         v10_session_lineage,
         v11_message_elapsed,
         v12_agent_checks,
+        v13_config_center,
     ];
 
     for (index, migration) in migrations.iter().enumerate().skip(current.max(0) as usize) {
@@ -240,9 +241,335 @@ fn v12_agent_checks(tx: &Transaction) -> AppResult<()> {
     Ok(())
 }
 
+/// v13：配置中心。
+///
+/// 新增 6 张表，把散落在 `kv` 里的配置收敛成分层结构，并把敏感凭据外置到
+/// 系统钥匙串。**只新增表，不修改也不删除任何既有表**——`models` /
+/// `sessions` / `messages` / `attachments` / `chunks` / `library_items` /
+/// `agent_checks` 完全不动，用户模型列表、会话与历史零风险。
+///
+/// 迁移分三步（顺序不可颠倒）：
+/// 1. 建表；
+/// 2. 把旧 `kv` 配置按字段拆入 `config_entries`；
+/// 3. 把敏感值（`settings.api_key` / `cli.api_key` / provider 密钥）写入
+///    系统钥匙串，**成功后才**清掉数据库里的明文。
+///
+/// 第 3 步失败 → 整个事务回滚，`user_version` 不变，用户原有 API Key
+/// 仍留在原处可用，重启后重试。绝不出现「迁移失败导致用户丢 Key」。
+fn v13_config_center(tx: &Transaction) -> AppResult<()> {
+    tx.execute_batch(
+        r#"
+        -- 普通配置：按作用域分层存值
+        CREATE TABLE IF NOT EXISTS config_entries (
+          scope        TEXT NOT NULL,
+          key          TEXT NOT NULL,
+          value_json   TEXT NOT NULL,
+          value_type   TEXT NOT NULL DEFAULT 'string',
+          schema_id    TEXT NOT NULL DEFAULT '',
+          updated_at   INTEGER NOT NULL,
+          dirty        INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY (scope, key)
+        );
+        CREATE INDEX IF NOT EXISTS idx_cfg_scope ON config_entries(scope);
+
+        -- 敏感配置：只存引用与掩码提示，明文在系统钥匙串
+        CREATE TABLE IF NOT EXISTS config_secrets (
+          scope        TEXT NOT NULL,
+          key          TEXT NOT NULL,
+          secret_ref   TEXT NOT NULL DEFAULT '',
+          hint         TEXT NOT NULL DEFAULT '',
+          value_enc    TEXT NOT NULL DEFAULT '',
+          updated_at   INTEGER NOT NULL,
+          PRIMARY KEY (scope, key)
+        );
+
+        -- 变更历史：可追溯「谁在什么时候改了什么」
+        CREATE TABLE IF NOT EXISTS config_history (
+          id           INTEGER PRIMARY KEY AUTOINCREMENT,
+          scope        TEXT NOT NULL,
+          key          TEXT NOT NULL,
+          old_value    TEXT NOT NULL DEFAULT '',
+          new_value    TEXT NOT NULL DEFAULT '',
+          changed_at   INTEGER NOT NULL,
+          reason       TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_cfg_hist ON config_history(scope, key, changed_at DESC);
+
+        -- 参数 Schema：可在管理界面扩展，落库以便用户自定义
+        CREATE TABLE IF NOT EXISTS config_schemas (
+          id           TEXT PRIMARY KEY,
+          scope        TEXT NOT NULL,
+          schema_json  TEXT NOT NULL,
+          source       TEXT NOT NULL DEFAULT 'builtin',
+          updated_at   INTEGER NOT NULL
+        );
+
+        -- 模块注册表：启停、导航顺序、模块配置与运行状态
+        CREATE TABLE IF NOT EXISTS modules (
+          id           TEXT PRIMARY KEY,
+          enabled      INTEGER NOT NULL DEFAULT 1,
+          show_in_nav  INTEGER NOT NULL DEFAULT 1,
+          nav_order    INTEGER NOT NULL DEFAULT 0,
+          config_json  TEXT NOT NULL DEFAULT '{}',
+          status       TEXT NOT NULL DEFAULT 'active',
+          updated_at   INTEGER NOT NULL
+        );
+
+        -- 模型预设：一组采样参数的命名组合
+        CREATE TABLE IF NOT EXISTS model_presets (
+          id           TEXT PRIMARY KEY,
+          name         TEXT NOT NULL,
+          model_id     TEXT,
+          params_json  TEXT NOT NULL DEFAULT '{}',
+          is_default   INTEGER NOT NULL DEFAULT 0,
+          created_at   INTEGER NOT NULL,
+          updated_at   INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_preset_model ON model_presets(model_id);
+        "#,
+    )?;
+
+    // ---- 第 2 步：旧 kv 配置拆入 config_entries ----
+    // 键名 → (作用域, 目标键前缀)。空前缀表示 key 与旧键同名。
+    // 敏感键（api_key）不在此列，由第 3 步处理。
+    let kv_moves: &[(&str, &str, &str)] = &[
+        // 旧 `settings` 整块 JSON：按字段拆开。
+        ("settings", "user", ""),
+        // 其它整块 JSON 配置：作为单个条目搬过去，语义不变。
+        ("providers", "user", "providers"),
+        ("runtime.config", "system", "runtime.config"),
+        ("mirror.config", "user", "mirror.config"),
+        ("mirror.history", "user", "mirror.history"),
+        // 运行期状态。
+        ("active_model_id", "user", "active_model_id"),
+        ("active_target", "user", "active_target"),
+        ("open_session_id", "user", "open_session_id"),
+        ("onboarding.done", "system", "onboarding.done"),
+        ("crash_recovered", "user", "crash_recovered"),
+        ("clean_exit", "user", "clean_exit"),
+        ("runtime.last_check_at", "system", "runtime.last_check_at"),
+    ];
+    for (old_key, scope, prefix) in kv_moves {
+        let Some(raw) = kv_get_in_tx(tx, old_key)? else {
+            continue;
+        };
+        let now = now_ms_in_tx();
+        if prefix.is_empty() && *old_key == "settings" {
+            // settings 是 AppSettings 的 JSON：按字段拆成独立条目。
+            // 敏感字段（apiKey）必须跳过 —— 它由第 3 步外置到系统钥匙串。
+            // 注意 AppSettings 的 serde 是 camelCase，字段名是 `apiKey` 而非 `api_key`。
+            let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                continue;
+            };
+            let Some(object) = parsed.as_object() else { continue };
+            for (field, value) in object {
+                if field == "apiKey" {
+                    continue;
+                }
+                let text = value.to_string();
+                let type_name = json_type_name(&value);
+                tx.execute(
+                    "INSERT INTO config_entries(scope, key, value_json, value_type, schema_id, updated_at, dirty)
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, 0)
+                     ON CONFLICT(scope, key) DO UPDATE SET
+                       value_json = excluded.value_json,
+                       value_type = excluded.value_type,
+                       updated_at = excluded.updated_at",
+                    rusqlite::params![
+                        scope,
+                        field,
+                        text,
+                        type_name,
+                        field,
+                        now
+                    ],
+                )?;
+            }
+        } else {
+            // 整块搬运：保留原始 JSON 文本，避免结构被改动。
+            let type_name = json_type_name_from_text(&raw);
+            tx.execute(
+                "INSERT INTO config_entries(scope, key, value_json, value_type, schema_id, updated_at, dirty)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, 0)
+                 ON CONFLICT(scope, key) DO UPDATE SET
+                   value_json = excluded.value_json,
+                   value_type = excluded.value_type,
+                   updated_at = excluded.updated_at",
+                rusqlite::params![scope, prefix, raw, type_name, prefix, now],
+            )?;
+        }
+    }
+
+    // 一次性迁移标记：搬到 system 作用域，保留「只执行一次」的语义。
+    let marker_keys: &[&str] = &[
+        "settings.prompt_migrated_v1",
+        "settings.thinking_fast_default_v1",
+        "settings.thinking_high_default_v1",
+        "settings.thinking_auto_default_v1",
+        "settings.idle_keep_resident_v1",
+        "settings.api_default_off_v1",
+    ];
+    let now = now_ms_in_tx();
+    for marker in marker_keys {
+        if let Some(value) = kv_get_in_tx(tx, marker)? {
+            tx.execute(
+                "INSERT INTO config_entries(scope, key, value_json, value_type, schema_id, updated_at, dirty)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, 0)
+                 ON CONFLICT(scope, key) DO UPDATE SET
+                   value_json = excluded.value_json,
+                   updated_at = excluded.updated_at",
+                rusqlite::params![
+                    "system",
+                    format!("migration.{marker}"),
+                    value,
+                    "string",
+                    "",
+                    now
+                ],
+            )?;
+        }
+    }
+
+    // ---- 第 3 步：敏感凭据外置 ----
+    // 只在「系统钥匙串写入成功」后才清掉明文。写失败 → 抛错 → 事务回滚，
+    // 用户原有 API Key 留在 `kv['settings']` 里继续可用。
+    let secret_moves: &[(&str, &str)] = &[
+        ("settings", "apiKey"),
+        ("cli.api_key", "cliApiKey"),
+    ];
+    for (old_key, new_key) in secret_moves {
+        let raw = if *old_key == "cli.api_key" {
+            kv_get_in_tx(tx, old_key)?
+        } else {
+            // settings 里的 apiKey 字段（AppSettings 是 camelCase）
+            kv_get_in_tx(tx, "settings")?
+                .and_then(|text| {
+                    serde_json::from_str::<serde_json::Value>(&text)
+                        .ok()
+                        .and_then(|v| v.get("apiKey").and_then(|k| k.as_str()).map(str::to_string))
+                })
+        };
+        let Some(value) = raw else { continue };
+        if value.trim().is_empty() {
+            continue;
+        }
+        // 写入系统钥匙串。失败即返回 Err → 事务回滚 → 明文原样保留。
+        crate::config::secrets::set_secret_in_tx(tx, "user", new_key, &value)?;
+        // 写入成功：清掉旧明文。
+        if *old_key == "cli.api_key" {
+            kv_delete_in_tx(tx, old_key)?;
+        } else if let Some(text) = kv_get_in_tx(tx, "settings")? {
+            if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(&text) {
+                if let Some(object) = parsed.as_object_mut() {
+                    object.insert("apiKey".to_string(), serde_json::Value::String(String::new()));
+                    let updated = serde_json::to_string(&parsed)?;
+                    kv_set_in_tx(tx, "settings", &updated)?;
+                }
+            }
+        }
+        // 普通配置表里也不留敏感条目（防空串条目造成「已设置」假象）。
+        tx.execute(
+            "DELETE FROM config_entries WHERE scope = 'user' AND key = ?1",
+            rusqlite::params![new_key],
+        )?;
+    }
+
+    // provider 里的每个 api_key 也要外置。
+    if let Some(raw) = kv_get_in_tx(tx, "providers")? {
+        if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(list) = parsed.as_array_mut() {
+                let mut changed = false;
+                for item in list.iter_mut() {
+                    let Some(object) = item.as_object_mut() else { continue };
+                    let Some(key_value) = object.get("api_key").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    if key_value.trim().is_empty() {
+                        continue;
+                    }
+                    let provider_id = object
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown")
+                        .to_string();
+                    crate::config::secrets::set_secret_in_tx(
+                        tx,
+                        "provider",
+                        &provider_id,
+                        key_value,
+                    )?;
+                    object.insert("api_key".to_string(), serde_json::Value::String(String::new()));
+                    changed = true;
+                }
+                if changed {
+                    let updated = serde_json::to_string(&parsed)?;
+                    kv_set_in_tx(tx, "providers", &updated)?;
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// 事务内读 kv。
+fn kv_get_in_tx(tx: &Transaction, key: &str) -> AppResult<Option<String>> {
+    let mut stmt = tx.prepare("SELECT v FROM kv WHERE k = ?1")?;
+    let mut rows = stmt.query([key])?;
+    if let Some(row) = rows.next()? {
+        Ok(Some(row.get(0)?))
+    } else {
+        Ok(None)
+    }
+}
+
+/// 事务内写 kv。
+fn kv_set_in_tx(tx: &Transaction, key: &str, value: &str) -> AppResult<()> {
+    tx.execute(
+        "INSERT INTO kv(k, v) VALUES(?1, ?2) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+        rusqlite::params![key, value],
+    )?;
+    Ok(())
+}
+
+/// 事务内删 kv。
+fn kv_delete_in_tx(tx: &Transaction, key: &str) -> AppResult<()> {
+    tx.execute("DELETE FROM kv WHERE k = ?1", [key])?;
+    Ok(())
+}
+
+/// 当前时间戳（毫秒）。
+fn now_ms_in_tx() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// JSON 值的类型名。
+fn json_type_name(value: &serde_json::Value) -> &'static str {
+    match value {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "bool",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Array(_) => "array",
+        serde_json::Value::Object(_) => "object",
+    }
+}
+
+/// 从原始 JSON 文本推断类型名。
+fn json_type_name_from_text(text: &str) -> &'static str {
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(value) => json_type_name(&value),
+        Err(_) => "string",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
 
     #[test]
     fn migrations_are_idempotent_and_advance_version() {
@@ -380,5 +707,310 @@ mod tests {
         assert_eq!(deleted, 1, "只应删除 A 会话的 a2 一条");
         assert_eq!(store::list_messages(&conn, &a.id).unwrap().len(), 1);
         assert_eq!(store::list_messages(&conn, &b.id).unwrap().len(), 2);
+    }
+
+    // ===== v13 配置中心迁移 =====
+
+    /// 造一个「迁移前」的老库：只跑到 v12，并塞入旧版配置。
+    fn legacy_db_v12() -> Connection {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        // 只执行到 v12（跳过 v13），模拟老用户数据库。
+        let current: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(current, 0);
+        // 手动跑前 12 个迁移。
+        for (index, migration) in [
+            v1_initial,
+            v2_rag_and_attachments,
+            v3_message_images,
+            v4_message_model,
+            v5_message_attachments,
+            v6_query_indexes,
+            v7_message_fts,
+            v8_model_source,
+            v9_library,
+            v10_session_lineage,
+            v11_message_elapsed,
+            v12_agent_checks,
+        ]
+        .iter()
+        .enumerate()
+        {
+            let tx = conn.transaction().unwrap();
+            migration(&tx).unwrap();
+            tx.pragma_update(None, "user_version", (index + 1) as i64).unwrap();
+            tx.commit().unwrap();
+        }
+        conn
+    }
+
+    #[test]
+    fn v13_moves_settings_fields_into_config_entries() {
+        let mut conn = legacy_db_v12();
+        // 旧版设置：API Key 是明文。
+        let settings = serde_json::json!({
+            "temperature": 0.85,
+            "maxTokens": 8192,
+            "behaviorMode": "custom",
+            "apiKey": "legacy-secret-key",
+            "systemPrompt": "你是助手"
+        });
+        conn.execute(
+            "INSERT INTO kv(k, v) VALUES('settings', ?1)",
+            [settings.to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO kv(k, v) VALUES('settings.prompt_migrated_v1', '1')",
+            [],
+        )
+        .unwrap();
+
+        run(&mut conn).unwrap();
+
+        // 字段应按条目拆开落在 user 作用域。
+        let temp: String = conn
+            .query_row(
+                "SELECT value_json FROM config_entries WHERE scope='user' AND key='temperature'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(temp, "0.85");
+        let tokens: String = conn
+            .query_row(
+                "SELECT value_json FROM config_entries WHERE scope='user' AND key='maxTokens'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(tokens, "8192");
+
+        // 迁移标记搬到 system 作用域，语义保留。
+        let marker: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM config_entries WHERE scope='system' AND key='migration.settings.prompt_migrated_v1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(marker, 1, "一次性迁移标记必须保留，否则会重复执行迁移");
+
+        // apiKey 不应作为普通配置条目落库。
+        let plain: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM config_entries WHERE key='apiKey'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(plain, 0, "敏感值不得落在普通配置表");
+    }
+
+    #[test]
+    fn v13_does_not_touch_core_data_tables() {
+        let mut conn = legacy_db_v12();
+        // 造一些核心数据：模型、会话、消息、附件、资料库。
+        conn.execute(
+            "INSERT INTO models(id, source, path, quant, params_b, format, size_bytes, sha256, added_at)
+             VALUES('m1', 'local', '/tmp/a.gguf', 'Q4', 7.0, 'gguf', 100, 'sha', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sessions(id, title, created_at, updated_at, meta_json)
+             VALUES('s1', '会话', 1, 2, '{}')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages(id, session_id, role, content, created_at)
+             VALUES('msg1', 's1', 'user', '你好', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO attachments(id, session_id, name, path, mime, size_bytes, created_at)
+             VALUES('a1', 's1', 'f.txt', '/tmp/f.txt', 'text/plain', 10, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO library_items(id, name, path, mime, size_bytes, source, created_at)
+             VALUES('l1', 'd', '/tmp/d', 'text/plain', 10, '', 1)",
+            [],
+        )
+        .unwrap();
+
+        let count = |conn: &Connection, table: &str| -> i64 {
+            conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row.get(0))
+                .unwrap()
+        };
+        let before = (
+            count(&conn, "models"),
+            count(&conn, "sessions"),
+            count(&conn, "messages"),
+            count(&conn, "attachments"),
+            count(&conn, "library_items"),
+        );
+
+        run(&mut conn).unwrap();
+
+        let after = (
+            count(&conn, "models"),
+            count(&conn, "sessions"),
+            count(&conn, "messages"),
+            count(&conn, "attachments"),
+            count(&conn, "library_items"),
+        );
+        assert_eq!(before, after, "核心数据表行数必须完全不变");
+        assert_eq!(after.0, 1, "用户模型列表不能丢失");
+        assert_eq!(after.1, 1, "会话不能丢失");
+    }
+
+    #[test]
+    fn v13_creates_all_config_center_tables() {
+        let mut conn = legacy_db_v12();
+        run(&mut conn).unwrap();
+        for table in [
+            "config_entries",
+            "config_secrets",
+            "config_history",
+            "config_schemas",
+            "modules",
+            "model_presets",
+        ] {
+            let count: i64 = conn
+                .query_row(
+                    &format!("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='{table}'"),
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1, "表 {table} 必须创建");
+        }
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 13, "迁移后版本号应为 13");
+    }
+
+    #[test]
+    fn v13_is_idempotent() {
+        let mut conn = legacy_db_v12();
+        conn.execute(
+            "INSERT INTO kv(k, v) VALUES('settings', '{\"temperature\":0.5}')",
+            [],
+        )
+        .unwrap();
+        run(&mut conn).unwrap();
+        let count_after_first: i64 = conn
+            .query_row("SELECT count(*) FROM config_entries", [], |row| row.get(0))
+            .unwrap();
+        // 再跑一次不应重复插入。
+        run(&mut conn).unwrap();
+        let count_after_second: i64 = conn
+            .query_row("SELECT count(*) FROM config_entries", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count_after_first, count_after_second, "迁移必须幂等");
+    }
+
+    /// 敏感字段（apiKey）绝不能进普通配置表 —— 这是安全底线。
+    ///
+    /// AppSettings 的 serde 是 camelCase，字段名是 `apiKey`。
+    /// 曾经的实现按 snake_case 判断，导致明文被写进 config_entries。
+    #[test]
+    fn v13_never_writes_api_key_into_plain_config_table() {
+        let mut conn = legacy_db_v12();
+        let settings = serde_json::json!({
+            "temperature": 0.7,
+            "apiKey": "super-secret-value-12345",
+            "apiEnabled": true
+        });
+        conn.execute(
+            "INSERT INTO kv(k, v) VALUES('settings', ?1)",
+            [settings.to_string()],
+        )
+        .unwrap();
+
+        run(&mut conn).unwrap();
+
+        // 普通配置表里不得出现 apiKey 条目。
+        let plain_count: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM config_entries WHERE key = 'apiKey'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(plain_count, 0, "apiKey 不得出现在普通配置表");
+
+        // 整库扫描：明文串不得出现在任何 config_entries 值里。
+        let dump: String = conn
+            .query_row(
+                "SELECT group_concat(value_json) FROM config_entries",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or_default();
+        assert!(
+            !dump.contains("super-secret-value-12345"),
+            "凭据明文不得残留在普通配置表: {dump}"
+        );
+
+        // 旧 kv 里的明文也应被清掉。
+        let kv_settings: String = conn
+            .query_row("SELECT v FROM kv WHERE k = 'settings'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert!(
+            !kv_settings.contains("super-secret-value-12345"),
+            "旧 kv 里的明文必须清掉"
+        );
+    }
+
+    #[test]
+    fn v13_keeps_quick_prompts_and_other_json_blobs() {        let mut conn = legacy_db_v12();
+        // 快捷提示词是数组型字段，迁移后应保持数组结构。
+        let settings = serde_json::json!({
+            "quick_prompts": [
+                {"id": "a", "label": "标签", "prompt": "提示"}
+            ]
+        });
+        conn.execute(
+            "INSERT INTO kv(k, v) VALUES('settings', ?1)",
+            [settings.to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO kv(k, v) VALUES('providers', '[{\"id\":\"ollama\",\"name\":\"Ollama\"}]')",
+            [],
+        )
+        .unwrap();
+
+        run(&mut conn).unwrap();
+
+        let prompts: String = conn
+            .query_row(
+                "SELECT value_json FROM config_entries WHERE scope='user' AND key='quick_prompts'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&prompts).unwrap();
+        assert!(parsed.is_array(), "快捷提示词应保持数组结构");
+        assert_eq!(parsed[0]["id"], "a");
+
+        let providers: String = conn
+            .query_row(
+                "SELECT value_json FROM config_entries WHERE scope='user' AND key='providers'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(providers.contains("ollama"), "服务商配置必须保留");
     }
 }

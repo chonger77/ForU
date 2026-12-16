@@ -34,6 +34,10 @@ strip = false
 
 [build-dependencies]
 tauri-build = { version = "2.7.6", features = [] }
+# build.rs 用 include! 载入参数 Schema 并序列化生成 TS 类型，
+# 因此构建期也需要 serde（与主 crate 同版本，避免类型不一致）。
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 [dependencies]
 serde_json = "1"
@@ -76,3 +80,8 @@ uuid = { version = "1", features = ["v4"] }
 tokio-tungstenite = "0.29"
 # CLI REPL 的 raw 模式行编辑（方向键 / UTF-8 / 历史）需要 termios/ioctl。
 libc = "0.2"
+
+# macOS 凭据存系统钥匙串（Keychain），不落数据库、不硬编码密钥。
+# 只在 macOS 生效，Windows / Linux 走本地加密降级路径。
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = "=4.2.0"

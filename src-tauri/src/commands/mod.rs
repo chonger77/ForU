@@ -3,6 +3,7 @@
 pub mod catalog;
 pub mod chat;
 pub mod cli;
+pub mod config;
 pub mod diagnostics;
 pub mod download;
 pub mod hw;
