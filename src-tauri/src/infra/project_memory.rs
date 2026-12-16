@@ -136,8 +136,14 @@ pub fn block_for(ws: &Workspace, query: &str) -> Option<String> {
     chosen.sort_by_key(|item| items.iter().position(|origin| origin == *item).unwrap_or(usize::MAX));
 
     let body = chosen.iter().map(|item| format!("- {item}")).collect::<Vec<_>>().join("\n");
+    // 只读/规划权限下不引导模型调用 memory_write，避免诱导一次注定被后端拒绝的写入。
+    let update_hint = if ws.permission.can_write() {
+        "，并可调用 memory_write 更新记忆"
+    } else {
+        ""
+    };
     Some(format!(
-        "【项目记忆 · 跨会话上下文】以下是此前会话沉淀的约定与决策（已按当前任务相关性筛选），优先遵守；如与用户本次要求冲突，以本次要求为准，并可调用 memory_write 更新记忆：\n{body}\n"
+        "【项目记忆 · 跨会话上下文】以下是此前会话沉淀的约定与决策（已按当前任务相关性筛选），优先遵守；如与用户本次要求冲突，以本次要求为准{update_hint}：\n{body}\n"
     ))
 }
 
@@ -176,6 +182,13 @@ fn timestamp() -> String {
 
 /// 追加一条记忆。内容相同（忽略空白与大小写）时不重复写入。
 pub fn append(ws: &Workspace, category: &str, content: &str) -> AppResult<Value> {
+    // 最终防线：任何调用路径（工具执行、命令、将来新增入口）都必须经过这里。
+    // 只读/规划权限下不得写入项目记忆，与其他工作区写操作保持一致。
+    if !ws.permission.can_write() {
+        return Err(AppError::Config(
+            "当前工作区为只读/规划权限，不能写入项目记忆".into(),
+        ));
+    }
     let text = content.trim();
     if text.is_empty() {
         return Err(AppError::Config("记忆内容不能为空".into()));
@@ -286,6 +299,30 @@ mod tests {
 
         set_content(&ws, HEADER).unwrap();
         assert!(entries(&read(&ws)).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn append_rejects_read_only_permission_and_hides_hint() {
+        let root = std::env::temp_dir().join(format!("foru-mem-ro-{}", fsutil::now_ms()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut ws = workspace(root.clone());
+        for permission in [
+            crate::infra::workspace::AgentPermission::Read,
+            crate::infra::workspace::AgentPermission::Plan,
+        ] {
+            ws.permission = permission;
+            assert!(append(&ws, "decision", "只读测试").is_err(), "{permission:?} 不应写入");
+        }
+        assert!(!root.join(".foru").join("MEMORY.md").exists());
+
+        // 只读档注入的记忆文案不再引导模型调用 memory_write。
+        ws.permission = crate::infra::workspace::AgentPermission::Read;
+        append(&workspace(root.clone()), "context", "一条既有记忆").unwrap();
+        let injected = block(&ws).unwrap();
+        assert!(!injected.contains("memory_write"), "{injected}");
+        ws.permission = crate::infra::workspace::AgentPermission::Full;
+        assert!(block(&ws).unwrap().contains("memory_write"));
         let _ = std::fs::remove_dir_all(&root);
     }
 

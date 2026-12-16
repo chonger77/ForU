@@ -20,6 +20,7 @@ pub mod project_memory;
 pub mod redact;
 pub mod scanner;
 pub mod store;
+pub mod tool_metadata;
 pub mod url_parse;
 pub mod web_search;
 pub mod worktree;

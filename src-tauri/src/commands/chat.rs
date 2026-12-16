@@ -705,25 +705,6 @@ fn agent_tool_defs(permission: AgentPermission) -> Value {
         json!({
             "type": "function",
             "function": {
-                "name": "memory_write",
-                "description": "把一条跨会话长期有效的信息写入项目记忆 .foru/MEMORY.md，后续会话会自动参考，用户也能直接编辑这个文件。适合记录项目约定、关键架构决策、反复踩过的坑与正确的构建/验证命令。不要记本次任务的临时进度、用户自己能看到的代码内容或一次性实验。相同内容不会重复写入。",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "category": {
-                            "type": "string",
-                            "enum": ["convention", "decision", "bugfix", "context"],
-                            "description": "convention=项目约定 / decision=架构决策 / bugfix=踩坑与修复经验 / context=其它长期背景"
-                        },
-                        "content": { "type": "string", "description": "一句话写清这条记忆，最多 1200 字；要能被未来会话直接执行或遵守" }
-                    },
-                    "required": ["content"]
-                }
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
                 "name": "update_plan",
                 "description": "维护当前任务的步骤清单，让用户实时看到你做到哪一步。任务超过两步、或需要多次读写文件时，先调用本工具列出计划；每完成一步都要再次调用并更新状态。",
                 "parameters": {
@@ -906,6 +887,26 @@ fn agent_tool_defs(permission: AgentPermission) -> Value {
         }),
     ];
     if permission.can_write() {
+        // 项目记忆写入属于写操作：只读/规划权限不暴露，也不允许审批弹窗绕过。
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "memory_write",
+                "description": "把一条跨会话长期有效的信息写入项目记忆 .foru/MEMORY.md，后续会话会自动参考，用户也能直接编辑这个文件。适合记录项目约定、关键架构决策、反复踩过的坑与正确的构建/验证命令。不要记本次任务的临时进度、用户自己能看到的代码内容或一次性实验。相同内容不会重复写入。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "category": {
+                            "type": "string",
+                            "enum": ["convention", "decision", "bugfix", "context"],
+                            "description": "convention=项目约定 / decision=架构决策 / bugfix=踩坑与修复经验 / context=其它长期背景"
+                        },
+                        "content": { "type": "string", "description": "一句话写清这条记忆，最多 1200 字；要能被未来会话直接执行或遵守" }
+                    },
+                    "required": ["content"]
+                }
+            }
+        }));
         tools.push(json!({
             "type": "function",
             "function": {
@@ -1903,17 +1904,14 @@ fn calls_mutate_workspace(calls: &Value) -> bool {
 }
 
 fn approval_category(tool: &str) -> Option<&'static str> {
-    match tool {
-        "write_file" | "edit_file" | "apply_patch" | "delete_file" | "move_file" | "copy_file"
-        | "make_dir" | "memory_write" => Some("write"),
-        "worktree_create" | "worktree_switch" | "worktree_merge" | "worktree_remove" => {
-            Some("write")
-        }
-        "run_command" => Some("run"),
-        // 第三方 MCP 工具一律按有副作用处理；只读工具会在预检阶段被跳过。
-        _ if tool.starts_with("mcp__") && !crate::infra::mcp::is_read_only_tool(tool) => {
-            Some("write")
-        }
+    // 第三方 MCP 工具一律按有副作用处理；只读工具会在预检阶段被跳过。
+    // 动态工具绝不能因「不在注册表里」而被默认当成安全。
+    if tool.starts_with("mcp__") {
+        return (!crate::infra::mcp::is_read_only_tool(tool)).then_some("write");
+    }
+    match crate::infra::tool_metadata::get(tool).map(|meta| meta.category) {
+        Some(crate::infra::tool_metadata::ToolCategory::Write) => Some("write"),
+        Some(crate::infra::tool_metadata::ToolCategory::Run) => Some("run"),
         _ => None,
     }
 }
@@ -2107,48 +2105,11 @@ async fn await_approval(
     }
 }
 
-/// 当前后端已知的全部工具名。用于把模型偶发的 camelCase / kebab-case /
-/// 前后缀偏差纠正回工具定义里的名字，避免一次命名抖动就整轮失败。
-const KNOWN_TOOL_NAMES: &[&str] = &[
-    "get_time",
-    "calculate",
-    "web_search",
-    "update_plan",
-    "list_files",
-    "read_file",
-    "search_files",
-    "code_index",
-    "find_references",
-    "read_many_files",
-    "memory_read",
-    "memory_write",
-    "git_log",
-    "web_fetch",
-    "git_status",
-    "git_diff",
-    "move_file",
-    "copy_file",
-    "make_dir",
-    "write_file",
-    "edit_file",
-    "apply_patch",
-    "delete_file",
-    "run_command",
-    "delegate_task",
-    "lsp_definition",
-    "lsp_references",
-    "lsp_hover",
-    "lsp_document_symbols",
-    "lsp_workspace_symbols",
-    "lsp_diagnostics",
-    "worktree_list",
-    "worktree_status",
-    "worktree_diff",
-    "worktree_create",
-    "worktree_switch",
-    "worktree_merge",
-    "worktree_remove",
-];
+/// 当前后端已知的全部工具名。由统一元数据注册表派生，不再单独维护名单。
+/// 用于把模型偶发的 camelCase / kebab-case / 前后缀偏差纠正回工具定义里的名字。
+fn known_tool_names() -> impl Iterator<Item = &'static str> {
+    crate::infra::tool_metadata::TOOLS.iter().map(|tool| tool.name)
+}
 
 /// 把模型返回的近似工具名归一化为真实工具名。
 ///
@@ -2187,13 +2148,13 @@ fn normalize_tool_name(raw: &str) -> String {
             trimmed.to_string()
         };
     }
-    if KNOWN_TOOL_NAMES.contains(&snake.as_str()) {
+    if known_tool_names().any(|name| name == snake) {
         return snake;
     }
     // 包含关系：tool_read_file / read_file_tool / readfile。取最长匹配，避免
     // `read` 这种短词抢走 read_file 与 read_file 之外的名字。
     let mut best: Option<&str> = None;
-    for known in KNOWN_TOOL_NAMES {
+    for known in known_tool_names() {
         let compact = known.replace('_', "");
         if (snake.contains(known) || snake.contains(&compact))
             && best.map(|current| known.len() > current.len()).unwrap_or(true)
@@ -2206,7 +2167,7 @@ fn normalize_tool_name(raw: &str) -> String {
     }
     // 编辑距离兜底：容忍 1-2 个字符的拼写偏差（read_fil / serach_files）。
     let mut closest: Option<(usize, &str)> = None;
-    for known in KNOWN_TOOL_NAMES {
+    for known in known_tool_names() {
         let distance = edit_distance(&snake, known);
         let limit = if known.len() >= 8 { 2 } else { 1 };
         if distance <= limit && closest.map(|(best, _)| distance < best).unwrap_or(true) {
@@ -3050,37 +3011,13 @@ fn attach_params_note(mut entry: Value, note: &Option<String>) -> Value {
 }
 
 /// 只读工具：不写盘、不需要审批，可以并发执行。
+/// 内置工具的只读属性来自统一元数据；MCP 工具单独判定，未知工具一律视为可写。
 fn is_read_only_tool(name: &str) -> bool {
     if name.starts_with("mcp__") {
         return crate::infra::mcp::is_read_only_tool(name);
     }
-    matches!(
-        name,
-        "get_time"
-            | "calculate"
-            | "web_search"
-            | "web_fetch"
-            | "update_plan"
-            | "list_files"
-            | "read_file"
-            | "read_many_files"
-            | "search_files"
-            | "code_index"
-            | "find_references"
-            | "memory_read"
-            | "git_status"
-            | "git_diff"
-            | "git_log"
-            | "lsp_definition"
-            | "lsp_references"
-            | "lsp_hover"
-            | "lsp_document_symbols"
-            | "lsp_workspace_symbols"
-            | "lsp_diagnostics"
-            | "worktree_list"
-            | "worktree_status"
-            | "worktree_diff"
-    )
+    crate::infra::tool_metadata::get(name)
+        .is_some_and(|tool| !tool.mutates)
 }
 
 /// 组装一条工具结果卡片（UI 展示 + 落库结构共用）。
@@ -3268,6 +3205,9 @@ fn tool_entry(
         "arguments": args,
         "result": result,
         "durationMs": duration_ms,
+        // 现有事件链路/toolCallsJson 直接携带展示元数据：前端无需独立维护工具名清单。
+        // MCP 等动态工具不在注册表内，返回 null，前端按 mcp__ 前缀单独处理。
+        "meta": crate::infra::tool_metadata::tool_metadata_json(name),
     });
     if let Some(context) = context {
         entry["context"] = json!(context);
@@ -4072,7 +4012,7 @@ fn subagent_tool_defs() -> Value {
         "git_diff",
         "git_log",
     ];
-    let mut kept: Vec<Value> = agent_tool_defs(AgentPermission::Read)
+    let kept: Vec<Value> = agent_tool_defs(AgentPermission::Read)
         .as_array()
         .map(|items| {
             items
@@ -4087,8 +4027,9 @@ fn subagent_tool_defs() -> Value {
                 .collect()
         })
         .unwrap_or_default();
-    // 语言服务器是只读能力，交给子智能体可以显著降低「读错定义」的概率。
-    kept.extend(crate::infra::lsp::tool_definitions());
+    // 子智能体的执行分派只支持 is_fs_tool 文件类工具，LSP 工具无法真实执行；
+    // 暴露必然失败的工具会浪费本地模型预算并误导用户，本阶段不扩展子 Agent 执行引擎。
+    // 主 Agent 的 LSP 能力不受影响（见 append_integration_tool_defs / exec_tool）。
     Value::Array(kept)
 }
 
@@ -4098,7 +4039,7 @@ fn subagent_system_prompt(ws: &Workspace) -> String {
          规则：\n\
          - 只能用 list_files / read_file / search_files / code_index / find_references 查看工作区，不能写文件、不能执行命令。\n\
          - 工作区根目录：{}\n\
-         - 先定位再精读：有 LSP 时优先 lsp_definition / lsp_references / lsp_hover；否则用 code_index 找定义、find_references 找调用点、search_files 找文本，再 read_file 看实现，不要盲目遍历目录。\n\
+         - 先定位再精读：用 code_index 找定义、find_references 找调用点、search_files 找文本，再 read_file 看实现，不要盲目遍历目录。\n\
          - 结论必须来自你实际读到的内容，不要臆测文件里有什么。\n\
          - 完成后直接给出结论（中文、结构化、带文件路径与行号），不要复述任务、不要客套。",
         ws.root.to_string_lossy()
@@ -4292,6 +4233,20 @@ async fn exec_tool(
                 None,
             ),
         };
+    }
+    // 后端权限是最终防线：即使调用方传入了被污染的白名单、或用户点了「自动批准」，
+    // 只读/规划权限也绝不允许任何项目记忆写入。这里不依赖审批弹窗。
+    if name == "memory_write"
+        && workspace
+            .is_some_and(|ws| !ws.permission.can_write())
+    {
+        return (
+            json!({
+                "error": "当前工作区为只读/规划权限，不能写入项目记忆；请切换到「可改写文件」或「可执行」权限后再试",
+                "denied": true,
+            }),
+            None,
+        );
     }
             let mut context: Option<String> = None;
             let result = match name {
@@ -5624,11 +5579,13 @@ pub async fn chat_send(
 全部完成后把所有步骤标记为 completed。执行中发现计划不符合实际就调整计划，不要硬按过时计划走。"
                 .to_string(),
         );
-        // 记忆沉淀：小模型只看工具描述往往会忘记主动写，给一条可执行的触发规则。
-        system_parts.push(
-            "记忆规则：完成任务后，如果发现了跨会话仍有用的项目约定、架构决策或反复踩过的坑，用 memory_write 记一条；不要记录本次任务的临时进度或用户自己能看到的代码内容。"
-                .to_string(),
-        );
+        // 记忆沉淀：只有具备写权限时才引导模型写记忆；只读/规划权限下禁止提 memory_write。
+        if agent_permission.can_write() {
+            system_parts.push(
+                "记忆规则：完成任务后，如果发现了跨会话仍有用的项目约定、架构决策或反复踩过的坑，用 memory_write 记一条；不要记录本次任务的临时进度或用户自己能看到的代码内容。"
+                    .to_string(),
+            );
+        }
         if !crate::infra::lsp::tool_definitions().is_empty() {
             system_parts.push(
                 "语义定位规则：需要找定义、引用、类型或实时错误时，优先用 lsp_* 工具（行/列从 0 开始）；文本搜索只作为没有语言服务器时的兜底。"
@@ -7674,7 +7631,7 @@ async fn save_assistant(
 
 #[cfg(test)]
 mod tests {
-    use super::{add_usage, agent_tool_defs, calls_mutate_workspace, allowed_tool_names, approval_category, builtin_allowed_names, builtin_results_payload, builtin_tool_prompt, build_rag_block, build_system_prompt, build_workspace_refs_block, clean_generated_title, count_round_failures, detect_tool_stall, eval_arithmetic, execute_tools, failure_streak_hint, format_number, has_tool_calls, history_images_for_message, is_fs_tool, is_read_only_tool, merge_workspace_refs, needs_tool_intent_nudge, normalize_json_for_signature, normalize_tool_name, parse_builtin_tool_calls, parse_ref_range, parse_tool_arguments, plan_block, repair_json_loose, response_is_corrupted, restore_tool_context, restore_tool_rounds, sanitize_history_text, select_history_images, subagent_tool_defs, tool_defs, tool_args_example, tool_results_for_storage, tool_round_signature, trim_history_to_soft_limit, validate_tool_args, vision_input_error, web_search_tool_def, AgentPermission, ChatEvent, ChatEventMeta, FAILURE_STREAK_HARD_LIMIT, FAILURE_STREAK_LIMIT, HistoryImageBudget, Workspace, HISTORY_IMAGE_MAX_BYTES};
+    use super::{add_usage, agent_tool_defs, calls_mutate_workspace, allowed_tool_names, approval_category, builtin_allowed_names, builtin_results_payload, builtin_tool_prompt, build_rag_block, build_system_prompt, build_workspace_refs_block, clean_generated_title, count_round_failures, detect_tool_stall, eval_arithmetic, exec_tool, execute_tools, failure_streak_hint, format_number, has_tool_calls, history_images_for_message, is_fs_tool, is_read_only_tool, merge_workspace_refs, needs_tool_intent_nudge, normalize_json_for_signature, normalize_tool_name, parse_builtin_tool_calls, parse_ref_range, parse_tool_arguments, plan_block, repair_json_loose, response_is_corrupted, restore_tool_context, restore_tool_rounds, sanitize_history_text, select_history_images, subagent_tool_defs, tool_defs, tool_args_example, tool_results_for_storage, tool_round_signature, trim_history_to_soft_limit, validate_tool_args, vision_input_error, web_search_tool_def, AgentPermission, ChatEvent, ChatEventMeta, FAILURE_STREAK_HARD_LIMIT, FAILURE_STREAK_LIMIT, HistoryImageBudget, Workspace, HISTORY_IMAGE_MAX_BYTES};
     use crate::engine::adapter::{CancelToken, ChatDone, ChatMessage, ChatReq, EngineAdapter};
     use crate::types::{ChatSummaryRecord, MessageRecord};
     use serde_json::json;
@@ -7885,6 +7842,18 @@ mod tests {
         assert!(!names.contains(&"delete_file".to_string()));
     }
 
+    fn test_workspace(root: &std::path::Path, permission: AgentPermission) -> Workspace {
+        Workspace {
+            root: root.to_path_buf(),
+            permission,
+            max_files: 50,
+            max_read_bytes: 64 * 1024,
+            max_shell_secs: 5,
+            extra_excludes: String::new(),
+            backup_dir: root.join(".bak"),
+        }
+    }
+
     fn test_tools() -> std::collections::HashSet<String> {
         allowed_tool_names(&Some(serde_json::json!([
             { "function": { "name": "get_time" } },
@@ -7918,6 +7887,59 @@ mod tests {
 
         let full = names(AgentPermission::Full);
         assert!(full.contains(&"run_command".to_string()));
+    }
+
+    #[test]
+    fn memory_write_hidden_for_read_and_plan_permission() {
+        let names = |permission| {
+            agent_tool_defs(permission)
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|tool| tool["function"]["name"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        for permission in [AgentPermission::Read, AgentPermission::Plan] {
+            assert!(
+                !names(permission).contains(&"memory_write".to_string()),
+                "{permission:?} 不应暴露 memory_write"
+            );
+        }
+        for permission in [AgentPermission::Edit, AgentPermission::Full] {
+            assert!(
+                names(permission).contains(&"memory_write".to_string()),
+                "{permission:?} 应暴露 memory_write"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn memory_write_denied_for_read_and_plan_and_allowed_for_writable() {
+        let dir = std::env::temp_dir().join(format!("foru-mem-perm-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let args = serde_json::json!({ "category": "decision", "content": "定向权限测试记忆" });
+        let http = reqwest::Client::new();
+        let settings = crate::types::AppSettings::default();
+        let cancel = CancelToken::new();
+        for permission in [AgentPermission::Read, AgentPermission::Plan] {
+            let ws = test_workspace(&dir, permission);
+            let (result, _) = exec_tool(
+                "memory_write", &args, Some(&ws), &http, &settings, &cancel,
+                None, None, None, None,
+            ).await;
+            assert!(result["error"].as_str().is_some(), "只读档不应写入：{result}");
+            assert_eq!(result["denied"], serde_json::json!(true));
+            assert!(!dir.join(".foru").join("MEMORY.md").exists());
+        }
+        for permission in [AgentPermission::Edit, AgentPermission::Full] {
+            let ws = test_workspace(&dir, permission);
+            let (result, _) = exec_tool(
+                "memory_write", &args, Some(&ws), &http, &settings, &cancel,
+                None, None, None, None,
+            ).await;
+            assert!(result["error"].is_null(), "可写档应成功：{result}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -8034,13 +8056,15 @@ mod tests {
             sub,
             vec![
                 "list_files", "read_file", "search_files", "code_index", "find_references",
-                "read_many_files", "git_log", "git_status", "git_diff", "lsp_definition",
-                "lsp_references", "lsp_hover", "lsp_document_symbols", "lsp_workspace_symbols",
-                "lsp_diagnostics",
+                "read_many_files", "git_log", "git_status", "git_diff",
             ]
         );
         // 子智能体不能再写盘、执行命令或继续向下委派：否则绕过主链路的审批。
-        for banned in ["write_file", "edit_file", "apply_patch", "delete_file", "run_command", "delegate_task"] {
+        for banned in [
+            "write_file", "edit_file", "apply_patch", "delete_file", "run_command", "delegate_task",
+            "memory_write", "lsp_definition", "lsp_references", "lsp_hover",
+            "lsp_document_symbols", "lsp_workspace_symbols", "lsp_diagnostics",
+        ] {
             assert!(!sub.contains(&banned.to_string()), "子智能体不应暴露 {banned}");
         }
         assert!(validate_tool_args("delegate_task", &serde_json::json!({})).is_some());
