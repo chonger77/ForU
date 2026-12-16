@@ -176,7 +176,8 @@ pub fn current_model_name() -> AppResult<Option<String>> {
             }
         }
     }
-    let settings = crate::commands::settings::load(&conn);
+    // 只读 active_model_id，不需要 API Key 明文。
+    let settings = crate::commands::settings::load_config(&conn);
     Ok(settings.active_model_id.filter(|s| !s.trim().is_empty()))
 }
 

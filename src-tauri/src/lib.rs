@@ -234,7 +234,7 @@ pub fn run() {
 
             // 启动时读一次关闭行为到内存缓存，主线程红叉回调只读原子变量。
             CLOSE_ACTION_HIDE.store(
-                commands::settings::load(&conn).close_action != "quit",
+                commands::settings::load_config(&conn).close_action != "quit",
                 Ordering::Release,
             );
 
@@ -274,7 +274,7 @@ pub fn run() {
                 let downloads = app_state.downloads.clone();
                 tauri::async_runtime::spawn(async move {
                     if let Ok(settings) =
-                        infra::db::call(&db, |conn| Ok(commands::settings::load(conn))).await
+                        infra::db::call(&db, |conn| Ok(commands::settings::load_config(conn))).await
                     {
                         downloads.set_concurrency(settings.download_concurrency as usize);
                         infra::downloader::set_rate_limit_bps(
@@ -297,8 +297,10 @@ pub fn run() {
                         ))
                         .await;
                         let db_ref = &db;
+                        // 空闲守护只读普通字段（api_enabled / idle_timeout_minutes），
+                        // 用 load_config 避免每 30 秒隐式访问 Keychain。
                         let settings = match infra::db::call(db_ref, |c| {
-                            Ok(commands::settings::load(c))
+                            Ok(commands::settings::load_config(c))
                         })
                         .await
                         {
@@ -375,6 +377,7 @@ pub fn run() {
                 let db = app_state.db.clone();
                 tauri::async_runtime::spawn(async move {
                     let config = infra::db::call(&db, |conn| {
+                        // API 服务需要真实 Key 明文，保留 load()（唯一启动期 Keychain 读取）。
                         let settings = commands::settings::load(conn);
                         Ok(settings
                             .api_enabled

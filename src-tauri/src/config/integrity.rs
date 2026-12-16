@@ -119,6 +119,26 @@ pub fn check(conn: &Connection) -> AppResult<IntegrityReport> {
     };
     let mut issues: Vec<IntegrityIssue> = Vec::new();
 
+    // P3.1-D：一次诊断内按 (scope,key) 缓存凭据状态。
+    // 原先「引用状态检查」「已知凭据存在性检查」「迁移状态检查」会各自对同一条目
+    // 调用 secret_status / get_secret_detailed，造成重复 Keychain 访问。
+    // 这里统一从缓存取状态：Configured 即证明凭据可读，可直接替代 get_secret_detailed 的
+    // 存在性判定（不再读取明文）。
+    let mut status_cache: HashMap<(String, String), SecretStatus> = HashMap::new();
+    let status_of = |conn: &Connection,
+                     cache: &mut HashMap<(String, String), SecretStatus>,
+                     scope: &str,
+                     key: &str|
+     -> SecretStatus {
+        let k = (scope.to_string(), key.to_string());
+        if let Some(s) = cache.get(&k) {
+            return *s;
+        }
+        let s = secret_status(conn, scope, key);
+        cache.insert(k, s);
+        s
+    };
+
     // 收集 config_secrets 全部引用。
     let mut refs: Vec<(String, String, String, i64)> = Vec::new(); // scope,key,secret_ref,enc_len
     {
@@ -180,9 +200,10 @@ pub fn check(conn: &Connection) -> AppResult<IntegrityReport> {
             });
         }
 
-        // 1/5/9：凭据状态。
+        // 1/5/9：凭据状态（走缓存，同一条目只访问一次 Keychain）。
         if backend == "keychain" {
-            match secret_status(conn, scope, key) {
+            match status_of(conn, &mut status_cache, scope, key) {
+
                 SecretStatus::MissingCredential => {
                     issues.push(IntegrityIssue {
                         id: issue_id(IntegrityIssueKind::OrphanReference, secret_ref),
@@ -288,16 +309,17 @@ pub fn check(conn: &Connection) -> AppResult<IntegrityReport> {
             if has_ref {
                 continue;
             }
-            match get_secret_detailed(conn, scope, key) {
-                Ok(_) => issues.push(IntegrityIssue {
+            // Configured 即证明凭据可读；复用状态缓存，不再额外读明文。
+            if status_of(conn, &mut status_cache, scope, key) == SecretStatus::Configured {
+                issues.push(IntegrityIssue {
                     id: issue_id(IntegrityIssueKind::CredentialWithoutReference, &secret_ref),
                     kind: IntegrityIssueKind::CredentialWithoutReference,
                     secret_ref: secret_ref.clone(),
                     detail: "凭据存在但数据库未登记引用（可安全补登记）".into(),
                     auto_repairable: true,
-                }),
-                Err(_) => {} // NotFound 或其它：无凭据可补，交给迁移状态处理。
+                });
             }
+            // 其它状态（缺失 / 损坏 / 后端不可用）：无凭据可补，交给迁移状态处理。
         }
     }
 
@@ -308,7 +330,9 @@ pub fn check(conn: &Connection) -> AppResult<IntegrityReport> {
                 Some(pair) => pair,
                 None => continue,
             };
-            if backend == "keychain" && secret_status(conn, scope, key) != SecretStatus::Configured {
+            if backend == "keychain"
+                && status_of(conn, &mut status_cache, scope, key) != SecretStatus::Configured
+            {
                 issues.push(IntegrityIssue {
                     id: issue_id(IntegrityIssueKind::DbKeychainMismatch, &record.secret_ref),
                     kind: IntegrityIssueKind::DbKeychainMismatch,
@@ -413,8 +437,42 @@ mod tests {
         format!("p1c5-{}", now_ms())
     }
 
+    /// P3.1-D：同一次完整性检查内，同一凭据只读一次（状态缓存生效）。
+    #[test]
+    fn check_reads_each_credential_once() {
+        let _guard = super::super::secrets::test_lock();
+        let c = conn();
+        let key = unique_key();
+        let value = format!("sk-integrity-{key}");
+        super::super::secrets::set_secret(&c, "user", &key, &value).unwrap();
+        // 让该条目同时出现在：config_secrets 引用 + 已完成迁移记录。
+        // check 会走「引用状态」「迁移状态一致性」两处，旧实现各读一次。
+        super::super::migration::initialize_state(
+            &c,
+            &format!("user/{key}"),
+            CredentialKind::UserApiKey,
+            "test",
+            MigrationState::Completed,
+            "",
+            "",
+        )
+        .unwrap();
+        super::super::secrets::test_reset_read_count();
+
+        let _ = check(&c).unwrap();
+        // check 共检查 3 个不同条目：本次插入的 user/<key>、默认候选 user/apiKey、
+        // user/cliApiKey。状态缓存生效时每个条目恰好读一次 = 3；
+        // 若无缓存，user/<key> 会在「引用状态」与「迁移状态」各读一次 = 4。
+        assert_eq!(
+            super::super::secrets::test_read_count(),
+            3,
+            "每个凭据在一次 check 内应只读一次（无重复读取）"
+        );
+    }
+
     #[test]
     fn check_is_read_only() {
+        let _guard = super::super::secrets::test_lock();
         let c = conn();
         let before: String = c
             .query_row(
@@ -438,6 +496,7 @@ mod tests {
 
     #[test]
     fn orphan_reference_is_reported() {
+        let _guard = super::super::secrets::test_lock();
         let c = conn();
         let key = unique_key();
         c.execute(
@@ -452,6 +511,7 @@ mod tests {
 
     #[test]
     fn invalid_reference_is_reported() {
+        let _guard = super::super::secrets::test_lock();
         let c = conn();
         c.execute(
             &format!("INSERT INTO {TABLE_SECRETS}(scope,key,secret_ref,hint,value_enc,updated_at) VALUES('provider','x','wrong/ref','','',1)"),
@@ -463,6 +523,7 @@ mod tests {
 
     #[test]
     fn legacy_cipher_is_reported() {
+        let _guard = super::super::secrets::test_lock();
         let c = conn();
         c.execute(
             &format!("INSERT INTO {TABLE_SECRETS}(scope,key,secret_ref,hint,value_enc,updated_at) VALUES('provider','y','provider/y','','deadbeef',1)"),
@@ -474,6 +535,7 @@ mod tests {
 
     #[test]
     fn repair_rejects_non_auto_repairable() {
+        let _guard = super::super::secrets::test_lock();
         let c = conn();
         let key = unique_key();
         c.execute(

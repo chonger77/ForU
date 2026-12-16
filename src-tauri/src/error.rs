@@ -56,12 +56,32 @@ impl AppError {
     pub fn message(&self) -> String {
         self.to_string()
     }
+
+    /// 结构化错误码，供前端精确分支处理（P3.1-D）。
+    ///
+    /// - `Secret(code)`：原样透传 secrets 层的语义码
+    ///   （not_found / permission_denied / backend_unavailable / corrupted /
+    ///   invalid_reference / storage_error），以及 keygen 的错误码
+    ///   （missing_credential / prior_configuration_exists / …）。
+    /// - `PermissionDenied`：应用原生对话框拒绝，单独用 `consent_denied`，
+    ///   与系统钥匙串的 `permission_denied` 区分。
+    /// - 其它变体：回落到 kind，避免前端拿到空值。
+    ///
+    /// 前端应优先读此字段，而不是解析 `message` 字符串。
+    pub fn code(&self) -> &str {
+        match self {
+            AppError::Secret(code) => code,
+            AppError::PermissionDenied(_) => "consent_denied",
+            other => other.kind(),
+        }
+    }
 }
 
 impl Serialize for AppError {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut s = serializer.serialize_struct("AppError", 2)?;
+        let mut s = serializer.serialize_struct("AppError", 3)?;
         s.serialize_field("kind", self.kind())?;
+        s.serialize_field("code", self.code())?;
         s.serialize_field("message", &self.message())?;
         s.end()
     }
@@ -100,5 +120,34 @@ impl From<reqwest::Error> for AppError {
 impl From<tauri::Error> for AppError {
     fn from(e: tauri::Error) -> Self {
         AppError::Config(e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// P3.1-D：结构化 code 必须原样透传 secrets 语义码，
+    /// 应用层授权拒绝用独立 code 与系统钥匙串拒绝区分。
+    #[test]
+    fn structured_code_is_exposed_for_frontend() {
+        assert_eq!(AppError::Secret("permission_denied".into()).code(), "permission_denied");
+        assert_eq!(AppError::Secret("missing_credential".into()).code(), "missing_credential");
+        assert_eq!(AppError::Secret("backend_unavailable".into()).code(), "backend_unavailable");
+        assert_eq!(
+            AppError::PermissionDenied("x".into()).code(),
+            "consent_denied",
+            "应用原生对话框拒绝须与系统钥匙串 permission_denied 区分"
+        );
+        assert_eq!(AppError::Config("x".into()).code(), "config");
+    }
+
+    /// 序列化必须包含 code 字段，前端才能可靠读取而非解析 message。
+    #[test]
+    fn serialized_error_contains_code_field() {
+        let json = serde_json::to_value(AppError::Secret("permission_denied".into())).unwrap();
+        assert_eq!(json.get("kind").and_then(|v| v.as_str()), Some("secret"));
+        assert_eq!(json.get("code").and_then(|v| v.as_str()), Some("permission_denied"));
+        assert!(json.get("message").and_then(|v| v.as_str()).unwrap().contains("permission_denied"));
     }
 }

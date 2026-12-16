@@ -21,7 +21,7 @@ async fn session_workspace(state: &AppState, session_id: &str) -> AppResult<Work
     let sid = session_id.to_string();
     let config = db::call(&db, move |conn| store::get_session_config(conn, &sid)).await?;
     let db = state.db.clone();
-    let settings = db::call(&db, move |conn| Ok(crate::commands::settings::load(conn))).await?;
+    let settings = db::call(&db, move |conn| Ok(crate::commands::settings::load_config(conn))).await?;
     let configured = PathBuf::from(config.workspace_path.trim());
     if !configured.is_dir() {
         return Err(AppError::Config(
@@ -60,7 +60,7 @@ pub async fn workspace_scan(
         return Err(AppError::Config("所选路径不是文件夹".into()));
     }
     let db = state.db.clone();
-    let settings = db::call(&db, move |conn| Ok(crate::commands::settings::load(conn))).await?;
+    let settings = db::call(&db, move |conn| Ok(crate::commands::settings::load_config(conn))).await?;
     let max = max_files
         .map(|value| value as usize)
         .unwrap_or(settings.agent_max_index_files.clamp(20, 5000) as usize);
@@ -487,7 +487,7 @@ pub async fn workspace_diagnostics_command(
 ) -> AppResult<Option<DiagnosticCommand>> {
     let ws = session_workspace(&state, &session_id).await?;
     let db = state.db.clone();
-    let settings = db::call(&db, move |conn| Ok(crate::commands::settings::load(conn))).await?;
+    let settings = db::call(&db, move |conn| Ok(crate::commands::settings::load_config(conn))).await?;
     let configured = settings.agent_diagnose_command.trim().to_string();
     if !configured.is_empty() {
         return Ok(Some(DiagnosticCommand {
@@ -514,7 +514,7 @@ pub async fn workspace_diagnostics(
 ) -> AppResult<DiagnosticReport> {
     let ws = session_workspace(&state, &session_id).await?;
     let db = state.db.clone();
-    let settings = db::call(&db, move |conn| Ok(crate::commands::settings::load(conn))).await?;
+    let settings = db::call(&db, move |conn| Ok(crate::commands::settings::load_config(conn))).await?;
     let configured = settings.agent_diagnose_command.trim().to_string();
     let requested = command
         .map(|item| item.trim().to_string())

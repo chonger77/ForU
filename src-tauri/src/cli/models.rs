@@ -30,7 +30,8 @@ fn with_db<T>(f: impl FnOnce(&mut Connection) -> AppResult<T>) -> AppResult<T> {
 
 /// 当前生效的模型目录：设置页自定义路径优先，非法路径回退默认目录。
 fn models_dir(conn: &Connection, default_dir: &Path) -> PathBuf {
-    let configured = settings::load(conn).models_dir;
+    // 只读模型目录，不需要 API Key 明文。
+    let configured = settings::load_config(conn).models_dir;
     if configured.trim().is_empty() {
         return default_dir.to_path_buf();
     }

@@ -1,5 +1,5 @@
 import { create } from 'zustand'
-import { errorMessage, ipc } from '../lib/ipc'
+import { errorMessage, friendlyErrorMessage, ipc } from '../lib/ipc'
 import type { AppSettings, QuickPrompt } from '../lib/types'
 import { useUiStore } from './ui'
 
@@ -180,7 +180,9 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       } catch (error) {
         if (seq === settingsSaveSeq) {
           set({ dirty: true })
-          useUiStore.getState().toast('error', `保存设置失败：${errorMessage(error)}`)
+          // P3.1-D：凭据类错误（尤其 permission_denied）给出准确提示，
+          // 不再把「用户拒绝钥匙串授权」误报为普通「保存设置失败」。
+          useUiStore.getState().toast('error', friendlyErrorMessage(error, '保存设置失败：'))
         }
         return false
       }

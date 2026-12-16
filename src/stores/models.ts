@@ -1,5 +1,5 @@
 import { create } from 'zustand'
-import { errorMessage, ipc, startDownload } from '../lib/ipc'
+import { errorMessage, friendlyErrorMessage, ipc, startDownload } from '../lib/ipc'
 import type {
   CatalogModel,
   DownloadEvent,
@@ -487,7 +487,8 @@ export const useModelsStore = create<ModelsState>((set, get) => ({
       useUiStore.getState().toast('success', `已保存服务商「${config.name}」`)
       return true
     } catch (error) {
-      useUiStore.getState().toast('error', `保存失败：${errorMessage(error)}`)
+      // P3.1-D：provider 密钥写入走 Keychain，拒绝授权时给出准确提示。
+      useUiStore.getState().toast('error', friendlyErrorMessage(error, '保存失败：'))
       return false
     }
   },
@@ -506,7 +507,7 @@ export const useModelsStore = create<ModelsState>((set, get) => ({
       useUiStore.getState().toast('success', '已删除服务商配置')
       return true
     } catch (error) {
-      useUiStore.getState().toast('error', `删除失败：${errorMessage(error)}`)
+      useUiStore.getState().toast('error', friendlyErrorMessage(error, '删除失败：'))
       return false
     }
   },

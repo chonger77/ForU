@@ -88,6 +88,55 @@ export function errorMessage(error: unknown): string {
   return '未知错误'
 }
 
+/**
+ * 读取后端 AppError 的结构化 code（P3.1-D）。
+ * 后端在 AppError 上序列化了 `code` 字段：对 Secret 变体是 secrets/keygen 的语义码
+ * （permission_denied / not_found / missing_credential / backend_unavailable / …），
+ * 对应用层原生对话框拒绝是 `consent_denied`。
+ * 前端一律据此分支，不再解析 message 字符串。
+ */
+export function errorCode(error: unknown): string | undefined {
+  if (!error || typeof error !== 'object') return undefined
+  const code = (error as { code?: unknown }).code
+  return typeof code === 'string' && code.length > 0 ? code : undefined
+}
+
+/**
+ * 把凭据类错误码映射成准确的用户提示。返回 undefined 表示不属于凭据错误，
+ * 调用方应回退到通用 errorMessage。仅覆盖明确知道语义的 code，未知码不误判。
+ */
+export function credentialErrorMessage(code: string | undefined): string | undefined {
+  switch (code) {
+    case 'permission_denied':
+      return '你拒绝了 macOS 钥匙串访问授权，ForU 无法读取或保存相关凭据。请在系统授权弹窗中允许访问，然后重试。'
+    case 'consent_denied':
+      return '你未在确认对话框中授权此凭据操作，操作已取消。如需继续，请重新操作并点击「允许」。'
+    case 'missing_credential':
+      return '凭据曾配置但当前已丢失，请在下方「凭据与恢复」中处理，切勿重新生成覆盖旧 Key。'
+    case 'backend_unavailable':
+      return '系统凭据服务当前不可用（钥匙串可能已锁定），请解锁钥匙串后重试。'
+    case 'corrupted':
+      return '凭据内容已损坏，请在「凭据与恢复」中处理。'
+    case 'invalid_reference':
+      return '凭据引用无效，请检查配置后重试。'
+    case 'storage_error':
+      return '凭据存储操作失败，请稍后重试。'
+    case 'not_found':
+      return '凭据尚未设置，请先生成或配置。'
+    default:
+      return undefined
+  }
+}
+
+/** 组合：从任意错误对象得到面向用户的提示。
+ * 凭据类错误（尤其 permission_denied）直接用专门提示，不再拼「保存失败」等通用前缀，
+ * 避免把「用户拒绝授权」误报成普通保存失败；非凭据错误才回退到 prefix + message。 */
+export function friendlyErrorMessage(error: unknown, prefix = ''): string {
+  const hint = credentialErrorMessage(errorCode(error))
+  if (hint) return hint
+  return `${prefix}${errorMessage(error)}`
+}
+
 export const ipc = {
   ping: () => invoke<string>('ping'),
 

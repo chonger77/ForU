@@ -5186,7 +5186,8 @@ pub async fn chat_send(
     let (mut settings, session_cfg) = {
         let db = state.db.clone();
         db::call(&db, move |conn| {
-            let s = crate::commands::settings::load(conn);
+            // 对话只需采样参数，不需要 API Key 明文（provider 鉴权在引擎侧单独取）。
+            let s = crate::commands::settings::load_config(conn);
             let c = store::get_session_config(conn, &sid_for_cfg)?;
             Ok((s, c))
         })

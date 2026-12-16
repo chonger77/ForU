@@ -254,6 +254,24 @@ pub fn backend_status() -> SecretBackend {
 static TEST_CREDENTIALS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
+/// 测试专用：真实凭据读取次数计数（`keychain_get` 调用数）。
+/// P3.1-D 用它证明「普通配置读取零访问」「状态查询单次访问」「业务流程不去重重复」。
+#[cfg(test)]
+static TEST_KEYCHAIN_READS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// 测试专用：当前累计的凭据读取次数。
+#[cfg(test)]
+pub fn test_read_count() -> usize {
+    TEST_KEYCHAIN_READS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// 测试专用：重置凭据读取计数。
+#[cfg(test)]
+pub fn test_reset_read_count() {
+    TEST_KEYCHAIN_READS.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
 #[cfg(test)]
 fn test_store_lock() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, String>> {
     TEST_CREDENTIALS.lock().unwrap_or_else(|e| e.into_inner())
@@ -261,6 +279,7 @@ fn test_store_lock() -> std::sync::MutexGuard<'static, std::collections::HashMap
 
 #[cfg(test)]
 fn keychain_get(scope: &str, key: &str) -> Result<String, SecretError> {
+    TEST_KEYCHAIN_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let label = format!("凭据「{scope}/{key}」");
     let store = test_store_lock();
     match store.get(&secret_ref(scope, key)) {
@@ -483,10 +502,13 @@ pub fn delete_secret_in_tx(
 }
 
 /// 凭据状态（不返回明文）。
+///
+/// P3.1-D：直接依据**真实凭据条目**的读取结果分类，不再先做 `__backend_probe__`
+/// 探针。原因：探针是一次独立的 Keychain 访问，会在每次状态查询时额外触发一次
+/// 授权校验（签名身份失配时即一次弹窗），而它对目标条目的真实状态毫无信息量。
+/// 真实访问的错误类型已经完整覆盖后端不可用 / 权限拒绝的语义，判断更准确。
+/// 从 2 次 Keychain 访问降为 1 次。
 pub fn secret_status(conn: &Connection, scope: &str, key: &str) -> SecretStatus {
-    if backend_status() == SecretBackend::Unavailable {
-        return SecretStatus::BackendUnavailable;
-    }
     match keychain_get(scope, key) {
         Ok(_) => SecretStatus::Configured,
         Err(error) => match error.kind {
@@ -499,6 +521,9 @@ pub fn secret_status(conn: &Connection, scope: &str, key: &str) -> SecretStatus 
                 }
             }
             SecretErrorKind::Corrupted => SecretStatus::Corrupted,
+            // BackendUnavailable / PermissionDenied / InvalidReference / StorageError
+            // 均表示该条目当前不可可靠读取，统一收敛为 BackendUnavailable，
+            // 与去掉探针前的对外语义一致（不误报 Configured / NotConfigured）。
             _ => SecretStatus::BackendUnavailable,
         },
     }
@@ -559,6 +584,7 @@ pub static KEYCHAIN_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 pub fn test_lock() -> std::sync::MutexGuard<'static, ()> {
     let guard = KEYCHAIN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     test_store_lock().clear();
+    TEST_KEYCHAIN_READS.store(0, std::sync::atomic::Ordering::Relaxed);
     guard
 }
 
@@ -690,5 +716,34 @@ mod tests {
             matches!(status, SecretStatus::MissingCredential | SecretStatus::Corrupted),
             "旧密文残留不得显示为已配置: {status:?}"
         );
+    }
+
+    /// P3.1-D：secret_status 必须只产生一次真实凭据读取，不再做无意义探针。
+    #[test]
+    fn secret_status_reads_credential_only_once() {
+        let _guard = test_lock();
+        let c = conn();
+        let key = unique_key();
+        set_secret(&c, "test", &key, "secret-value").unwrap();
+        // set_secret 内部有一次「写后读回」校验 = 1 次读取；重置后只测 status。
+        assert_eq!(test_read_count(), 1, "写入应恰有 1 次读回校验");
+        test_reset_read_count();
+
+        assert_eq!(secret_status(&c, "test", &key), SecretStatus::Configured);
+        assert_eq!(
+            test_read_count(),
+            1,
+            "secret_status 只应读取真实条目 1 次（旧实现会额外探针一次）"
+        );
+    }
+
+    /// P3.1-D：不存在条目的状态查询也只读一次，且正确返回 NotConfigured。
+    #[test]
+    fn secret_status_of_missing_entry_reads_once() {
+        let _guard = test_lock();
+        let c = conn();
+        let status = secret_status(&c, "test", &format!("missing-{}", unique_key()));
+        assert_eq!(status, SecretStatus::NotConfigured);
+        assert_eq!(test_read_count(), 1);
     }
 }

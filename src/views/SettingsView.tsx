@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import { open } from '@tauri-apps/plugin-dialog'
-import { errorMessage, ipc } from '../lib/ipc'
+import { errorMessage, errorCode, credentialErrorMessage, ipc } from '../lib/ipc'
 import { configClient } from '../lib/configClient'
 import type { AppSettings, CliAgentInfo, CliInstallStatus, HwInfo, SearchProvider } from '../lib/types'
 import { formatGb } from '../lib/utils'
@@ -1042,12 +1042,12 @@ export function SettingsView() {
                                 toast('success', 'API Key 已生成并复制到剪贴板')
                               })
                               .catch((error: unknown) => {
-                                const code = String(error)
-                                const hint = code.includes('missing_credential')
-                                  ? '凭据曾配置但已丢失，请在下方「凭据与恢复」中处理'
-                                  : code.includes('prior_configuration_exists')
+                                // P3.1-D：优先用结构化 code 精确提示（含 permission_denied）。
+                                const code = errorCode(error)
+                                const hint = credentialErrorMessage(code)
+                                  ?? (code === 'prior_configuration_exists'
                                     ? '检测到曾配置记录，请用恢复包恢复，避免旧客户端失效'
-                                    : '生成失败，请确认系统凭据服务可用'
+                                    : '生成失败，请确认系统凭据服务可用')
                                 toast('error', hint)
                               })}>
                             生成 Key
