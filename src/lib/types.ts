@@ -1174,6 +1174,8 @@ export type RuntimeInstallEvent =
         total: number
         percent: number
         speedBps: number
+        /** pip 真实输出 / 阶段说明，可为空 */
+        message?: string
       }
     }
   | { event: 'done'; data: { runtimeId: string; version: string } }

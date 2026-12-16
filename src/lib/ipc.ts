@@ -490,6 +490,8 @@ export const ipc = {
   saveRuntimeConfig: (config: RuntimeConfig) => invoke<RuntimeConfig>('runtime_config_set', { config }),
   runtimeCheckUpdates: () => invoke<RuntimeInfo[]>('runtime_check_updates'),
   runtimeLlamacppVersions: () => invoke<RuntimeVersionOption[]>('runtime_llamacpp_versions'),
+  /** 所有运行时的实时可安装版本（与 llama.cpp 同一入口） */
+  runtimeVersions: (id: string) => invoke<RuntimeVersionOption[]>('runtime_versions', { id }),
   runtimeInstall: (
     id: string,
     version: string | undefined,

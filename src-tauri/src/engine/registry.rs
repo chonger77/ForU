@@ -77,13 +77,17 @@ pub fn load_runtime_config(conn: &rusqlite::Connection) -> RuntimeConfig {
 }
 
 /// pip 安装参数：默认 auto 同时给官方与清华源，国内外都可用。
+///
+/// 若用户配置了 GitHub 下载代理，说明当前网络访问海外站点不通畅；此时 auto
+/// 把清华源放主源、官方源放备源，避免 pip 先在官方源上耗满超时，界面长时间
+/// 停在「正在安装」却看不到任何反馈（与 llama.cpp 代理优先的策略一致）。
 fn pip_index_args(config: &RuntimeConfig) -> Vec<String> {
+    let official = "https://pypi.org/simple";
+    let tsinghua = "https://pypi.tuna.tsinghua.edu.cn/simple";
+    let prefer_domestic = !config.github_proxy.trim().is_empty();
     match config.pip_index.as_str() {
-        "official" => vec!["--index-url".into(), "https://pypi.org/simple".into()],
-        "tsinghua" => vec![
-            "--index-url".into(),
-            "https://pypi.tuna.tsinghua.edu.cn/simple".into(),
-        ],
+        "official" => vec!["--index-url".into(), official.into()],
+        "tsinghua" => vec!["--index-url".into(), tsinghua.into()],
         "aliyun" => vec![
             "--index-url".into(),
             "https://mirrors.aliyun.com/pypi/simple/".into(),
@@ -91,12 +95,18 @@ fn pip_index_args(config: &RuntimeConfig) -> Vec<String> {
         "custom" if !config.pip_custom.trim().is_empty() => {
             vec!["--index-url".into(), config.pip_custom.trim().to_string()]
         }
-        // auto：官方优先，清华兜底；任一可达即可安装。
+        // auto：未配代理时官方优先；配了代理时国内镜像优先，两边都保留兜底。
+        _ if prefer_domestic => vec![
+            "--index-url".into(),
+            tsinghua.into(),
+            "--extra-index-url".into(),
+            official.into(),
+        ],
         _ => vec![
             "--index-url".into(),
-            "https://pypi.org/simple".into(),
+            official.into(),
             "--extra-index-url".into(),
-            "https://pypi.tuna.tsinghua.edu.cn/simple".into(),
+            tsinghua.into(),
         ],
     }
 }
@@ -135,6 +145,173 @@ fn http_client() -> AppResult<reqwest::Client> {
         .user_agent(crate::constants::USER_AGENT)
         .build()
         .map_err(|e| AppError::Http(format!("HTTP 客户端初始化失败: {e}")))
+}
+
+/// 安装时写入的版本标记路径。与 llama.cpp 的 version.txt 同一思路：
+/// 子进程版本探测失败时（动态库/沙箱/venv 异常）仍能显示刚装下去的版本。
+fn version_marker_path(id: &str, data_dir: &Path) -> PathBuf {
+    let sub = match id {
+        "llamacpp" => "llama",
+        "mlx" => "mlx",
+        "mlx-vlm" => "mlx-vlm",
+        "mistralrs" => "mistralrs",
+        "onnx" => "onnx",
+        _ => id,
+    };
+    data_dir.join("runtime").join(sub).join("version.txt")
+}
+
+fn write_version_marker(id: &str, data_dir: &Path, version: &str) {
+    let version = version.trim();
+    if version.is_empty() {
+        return;
+    }
+    let path = version_marker_path(id, data_dir);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Err(error) = std::fs::write(&path, version.as_bytes()) {
+        log::warn!("写入 {id} 版本标记失败: {error}");
+    }
+}
+
+pub fn runtime_installed_version_marker(id: &str, data_dir: &Path) -> String {
+    std::fs::read_to_string(version_marker_path(id, data_dir))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+/// 把 pip 的一段输出归一成单行提示，并尽量读出百分比。
+/// pip 进度条用 `\r` 刷新，read_line 会把多次刷新塞进同一行，所以要拆开取最后一段。
+fn pip_line(text: &str) -> (String, Option<f64>) {
+    let last = text.split('\r').last().unwrap_or(text).trim();
+    let percent = last
+        .split_whitespace()
+        .rev()
+        .find_map(|word| word.strip_suffix('%').and_then(|v| v.parse::<f64>().ok()));
+    (last.chars().take(160).collect(), percent)
+}
+
+/// 读取 pip 的一个输出流（stdout 或 stderr），把真实日志推给前端并留末尾若干行。
+fn spawn_pip_reader<S>(
+    stream: S,
+    tail: std::sync::Arc<tokio::sync::Mutex<std::collections::VecDeque<String>>>,
+    runtime_id: String,
+    channel: Option<tauri::ipc::Channel<RuntimeInstallEvent>>,
+) -> tokio::task::JoinHandle<()>
+where
+    S: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let mut reader = BufReader::new(stream);
+        let mut raw = String::new();
+        let mut last_emit = Instant::now();
+        while reader.read_line(&mut raw).await.unwrap_or(0) > 0 {
+            let (text, percent) = pip_line(&raw);
+            raw.clear();
+            if text.is_empty() {
+                continue;
+            }
+            {
+                let mut lines = tail.lock().await;
+                if lines.len() >= 30 {
+                    lines.pop_front();
+                }
+                lines.push_back(text.clone());
+            }
+            // 关键行（下载/安装/错误/完成）必报；进度行按 200ms 节流。
+            let important = text.contains("Downloading")
+                || text.contains("Installing")
+                || text.contains("Successfully")
+                || text.contains("ERROR")
+                || text.contains("error");
+            if important || last_emit.elapsed().as_millis() >= 200 {
+                last_emit = Instant::now();
+                if let Some(channel) = &channel {
+                    let _ = channel.send(RuntimeInstallEvent::Progress {
+                        runtime_id: runtime_id.clone(),
+                        phase: "install".into(),
+                        received: 0,
+                        total: 0,
+                        percent: percent.unwrap_or(0.0),
+                        speed_bps: 0.0,
+                        message: text,
+                    });
+                }
+            }
+        }
+    })
+}
+
+/// 流式执行 pip 并把真实输出推给前端，替代「点了安装只有一个静止转圈」。
+/// 输出同时保留末尾若干行用于失败详情；单条安装设置硬超时，避免网络异常时永久卡住。
+async fn run_pip_streaming(
+    python: &Path,
+    args: &[&str],
+    label: &str,
+    runtime_id: &str,
+    on_event: Option<&Channel<RuntimeInstallEvent>>,
+) -> AppResult<()> {
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
+    // spawn 的任务要求 'static，把 Channel 克隆成 owned 值传进去。
+    let channel = on_event.cloned();
+    let mut child = tokio::process::Command::new(python)
+        .args(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| AppError::Engine(format!("安装 {label} 失败: {e}")))?;
+    let tail = Arc::new(Mutex::new(VecDeque::<String>::new()));
+    let mut readers = Vec::new();
+    if let Some(stream) = child.stdout.take() {
+        readers.push(spawn_pip_reader(
+            stream,
+            Arc::clone(&tail),
+            runtime_id.to_string(),
+            channel.clone(),
+        ));
+    }
+    if let Some(stream) = child.stderr.take() {
+        readers.push(spawn_pip_reader(
+            stream,
+            Arc::clone(&tail),
+            runtime_id.to_string(),
+            channel.clone(),
+        ));
+    }
+
+    let status = match tokio::time::timeout(std::time::Duration::from_secs(900), child.wait()).await {
+        Ok(Ok(status)) => status,
+        Ok(Err(e)) => return Err(AppError::Engine(format!("等待 {label} 安装失败: {e}"))),
+        Err(_) => {
+            // 超时必须真正杀掉 pip 子进程，否则它会在后台继续占住 venv/网络。
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(AppError::Engine(format!(
+                "安装 {label} 超过 15 分钟仍无结果，已终止。请检查 pip 源设置与网络后重试"
+            )));
+        }
+    };
+    for reader in readers {
+        let _ = reader.await;
+    }
+    if !status.success() {
+        let lines: Vec<String> = tail.lock().await.iter().cloned().collect();
+        let message: Vec<String> = lines.iter().rev().take(12).cloned().collect();
+        return Err(AppError::Engine(format!(
+            "安装 {label} 失败：\n{}",
+            if message.is_empty() {
+                "pip 未输出错误详情，请检查源设置后重试".to_string()
+            } else {
+                message.into_iter().rev().collect::<Vec<_>>().join("\n")
+            }
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -566,7 +743,12 @@ fn ensure_venv(
 /// pip 安装要跑 1~3 分钟，是典型的阻塞重活：venv 准备阶段（建目录、起 python
 /// 子进程校验版本、必要时重建 venv）整体放进 `spawn_blocking`，pip 本身改用
 /// `tokio::process` 以便 await（可被取消），两种情况都不会再冻结 tokio worker。
-pub async fn install_mlx(data_dir: &Path, version: Option<&str>, force: bool) -> AppResult<PathBuf> {
+pub async fn install_mlx(
+    data_dir: &Path,
+    version: Option<&str>,
+    force: bool,
+    on_event: Option<&Channel<RuntimeInstallEvent>>,
+) -> AppResult<PathBuf> {
     let pip_args = runtime_config()
         .read()
         .map(|c| pip_index_args(&c))
@@ -623,31 +805,21 @@ pub async fn install_mlx(data_dir: &Path, version: Option<&str>, force: bool) ->
     args.extend(pip_args.iter().map(String::as_str));
     args.push(&spec);
     log::info!("安装/升级 mlx-lm: {:?}", args);
-    let output = tokio::process::Command::new(&python)
-        .args(&args)
-        .output()
-        .await
-        .map_err(|e| AppError::Engine(format!("安装 mlx-lm 失败: {e}")))?;
+    run_pip_streaming(&python, &args, "mlx-lm", "mlx", on_event).await?;
     // pip 装完（哪怕是装到一半失败）后版本与体积都可能变了，缓存必须失效。
     invalidate_runtime_probe("mlx");
-    if !output.status.success() || !server.is_file() {
-        let detail = output_tail(&output);
-        let hint = if detail.contains("No matching distribution")
-            || detail.contains("Could not find a version")
-        {
-            "（通常是当前 venv 的 Python 版本过低，或 pip 源里没有该版本）"
-        } else {
-            ""
-        };
-        return Err(AppError::Engine(format!(
-            "安装 mlx-lm 失败{hint}：\n{}",
-            if detail.is_empty() {
-                "安装完成后未找到 mlx_lm.server".to_string()
-            } else {
-                detail
-            }
-        )));
+    if !server.is_file() {
+        return Err(AppError::Engine(
+            "安装 mlx-lm 成功但未找到 mlx_lm.server，请检查 venv 是否完整".into(),
+        ));
     }
+    let installed = runtime_version_live("mlx", data_dir).await;
+    let marker = if installed.is_empty() {
+        version.unwrap_or_default().to_string()
+    } else {
+        installed
+    };
+    write_version_marker("mlx", data_dir, &marker);
 
     let link = runtime_dir.join("mlx_lm.server");
     #[cfg(unix)]
@@ -673,9 +845,9 @@ pub async fn ensure_mlx_runtime(data_dir: &Path) -> AppResult<PathBuf> {
             return Ok(path);
         }
         log::info!("MLX 已安装版本与运行时中心锁定版本不一致，开始升级到 {version}");
-        return install_mlx(data_dir, Some(&version), true).await;
+        return install_mlx(data_dir, Some(&version), true, None).await;
     }
-    install_mlx(data_dir, Some(&version), false).await
+    install_mlx(data_dir, Some(&version), false, None).await
 }
 
 /// 自带 venv 里的 mlx_vlm.server（不经 PATH 查找，保证版本可控）。
@@ -735,7 +907,12 @@ fn version_at_least(installed: &str, required: &str) -> bool {
 ///
 /// 与 mlx-lm 共用同一个 venv：pip 装 mlx-vlm 时若拉高了 mlx-lm 的下限，
 /// 会顺带升级 mlx-lm，两个后端始终在同一套依赖里。
-pub async fn install_mlx_vlm(data_dir: &Path, version: &str, force: bool) -> AppResult<PathBuf> {
+pub async fn install_mlx_vlm(
+    data_dir: &Path,
+    version: &str,
+    force: bool,
+    on_event: Option<&Channel<RuntimeInstallEvent>>,
+) -> AppResult<PathBuf> {
     let pip_args = runtime_config()
         .read()
         .map(|c| pip_index_args(&c))
@@ -766,35 +943,24 @@ pub async fn install_mlx_vlm(data_dir: &Path, version: &str, force: bool) -> App
     args.extend(pip_args.iter().map(String::as_str));
     args.push(&spec);
     log::info!("安装/升级 mlx-vlm: {:?}", args);
-    let output = tokio::process::Command::new(&python)
-        .args(&args)
-        .output()
-        .await
-        .map_err(|e| AppError::Engine(format!("安装 mlx-vlm 失败: {e}")))?;
+    run_pip_streaming(&python, &args, "mlx-vlm", "mlx-vlm", on_event).await?;
     // pip 装完（哪怕是装到一半失败）后版本与体积都可能变了，缓存必须失效。
     // mlx-vlm 与 mlx-lm 共用同一个 venv：pip 可能顺带动了 mlx-lm，两个都要清。
     invalidate_runtime_probe("mlx-vlm");
     invalidate_runtime_probe("mlx");
-    if !output.status.success() || !server.is_file() {
-        let detail = output_tail(&output);
-        let detail = if detail.is_empty() {
-            "安装完成但未找到 mlx_vlm.server".to_string()
-        } else {
-            detail
-        };
-        let hint = if detail.contains("No matching distribution")
-            || detail.contains("Could not find a version")
-        {
-            "（通常是当前 venv 的 Python 版本过低，或 pip 源里没有该版本）"
-        } else {
-            ""
-        };
-        return Err(AppError::Engine(format!(
-            "安装 mlx-vlm {version} 失败{hint}：\n{detail}\n\n\
-             提示：mlx-vlm 需要 {version} 及以上（MiniCPM5 等新架构只在该版本之后才有实现）。\
-             请检查「运行时中心」的 pip 源设置与网络连通性后重试。"
-        )));
+    if !server.is_file() {
+        return Err(AppError::Engine(
+            "安装 mlx-vlm 成功但未找到 mlx_vlm.server，请检查 venv 是否完整".into(),
+        ));
     }
+    let installed = runtime_version_live("mlx-vlm", data_dir).await;
+    let marker = if installed.is_empty() && !is_pip_direct_reference(version) {
+        version.to_string()
+    } else {
+        installed
+    };
+    write_version_marker("mlx-vlm", data_dir, &marker);
+
     let link = runtime_dir.join("mlx_vlm.server");
     #[cfg(unix)]
     if !link.exists() {
@@ -824,7 +990,7 @@ pub async fn ensure_mlx_vlm_runtime(data_dir: &Path) -> AppResult<PathBuf> {
     if !installed.is_empty() {
         log::info!("mlx-vlm 已安装 {installed}，低于所需 {required}，开始升级");
     }
-    install_mlx_vlm(data_dir, &required, !installed.is_empty()).await
+    install_mlx_vlm(data_dir, &required, !installed.is_empty(), None).await
 }
 
 /// 实际要求的 mlx-vlm 版本：用户锁定版本与硬下限取更高者。
@@ -928,6 +1094,7 @@ pub async fn install_mistralrs(
     data_dir: &Path,
     version: Option<&str>,
     force: bool,
+    on_event: Option<&Channel<RuntimeInstallEvent>>,
 ) -> AppResult<PathBuf> {
     let asset = mistralrs_asset().ok_or_else(|| {
         AppError::Engine(
@@ -959,17 +1126,65 @@ pub async fn install_mistralrs(
 
     let client = http_client()?;
     let mut last_error = String::new();
-    let mut bytes = None;
+    let mut bytes: Option<Vec<u8>> = None;
+    // 与 llama.cpp 一致：逐块下载并推进度，代理配置时代理优先。
     for candidate in &urls {
         log::info!("下载 mistral.rs: {candidate}");
         match client.get(candidate).send().await {
-            Ok(resp) if resp.status().is_success() => match resp.bytes().await {
-                Ok(data) => {
-                    bytes = Some(data);
-                    break;
+            Ok(resp) if resp.status().is_success() => {
+                let total = resp.content_length().unwrap_or(0);
+                let started = Instant::now();
+                let mut last_emit = Instant::now();
+                let mut received = 0u64;
+                let mut buffer: Vec<u8> = Vec::with_capacity(total.min(64 * 1024 * 1024) as usize);
+                let mut stream = resp.bytes_stream();
+                let mut stream_error = None;
+                while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
+                    match chunk {
+                        Ok(part) => {
+                            received += part.len() as u64;
+                            buffer.extend_from_slice(&part);
+                            if last_emit.elapsed().as_millis() >= 150 {
+                                last_emit = Instant::now();
+                                let elapsed = started.elapsed().as_secs_f64();
+                                if let Some(channel) = on_event {
+                                    let _ = channel.send(RuntimeInstallEvent::Progress {
+                                        runtime_id: "mistralrs".into(),
+                                        phase: "download".into(),
+                                        received,
+                                        total,
+                                        percent: if total > 0 {
+                                            (received as f64 / total as f64 * 100.0).min(100.0)
+                                        } else {
+                                            0.0
+                                        },
+                                        speed_bps: if elapsed > 0.0 {
+                                            received as f64 / elapsed
+                                        } else {
+                                            0.0
+                                        },
+                                        message: String::new(),
+                                    });
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            stream_error = Some(e.to_string());
+                            break;
+                        }
+                    }
                 }
-                Err(e) => last_error = format!("读取安装包失败: {e}"),
-            },
+                if let Some(e) = stream_error {
+                    last_error = format!("读取安装包失败: {e}");
+                    continue;
+                }
+                if buffer.is_empty() {
+                    last_error = "下载内容为空".into();
+                    continue;
+                }
+                bytes = Some(buffer);
+                break;
+            }
             Ok(resp) => last_error = format!("HTTP {}", resp.status()),
             Err(e) => last_error = e.to_string(),
         }
@@ -982,6 +1197,17 @@ pub async fn install_mistralrs(
     })?;
     std::fs::write(&archive, &bytes)
         .map_err(|e| AppError::Engine(format!("写入 mistral.rs 安装包失败: {e}")))?;
+    if let Some(channel) = on_event {
+        let _ = channel.send(RuntimeInstallEvent::Progress {
+            runtime_id: "mistralrs".into(),
+            phase: "extract".into(),
+            received: 0,
+            total: 0,
+            percent: 0.0,
+            speed_bps: 0.0,
+            message: String::new(),
+        });
+    }
 
     // 解压是同步子进程，放阻塞线程池，避免占住 tokio worker 线程。
     let status = tokio::task::spawn_blocking({
@@ -1018,6 +1244,13 @@ pub async fn install_mistralrs(
         let _ = std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755));
     }
     let _ = std::fs::remove_file(&archive);
+    let installed = runtime_version_live("mistralrs", data_dir).await;
+    let marker_version = if installed.is_empty() {
+        tag.to_string()
+    } else {
+        installed
+    };
+    write_version_marker("mistralrs", data_dir, &marker_version);
     log::info!("mistral.rs 安装完成: {:?}", binary);
     Ok(binary)
 }
@@ -1175,6 +1408,7 @@ pub async fn install_llamacpp_with_progress(
                                     total,
                                     percent,
                                     speed_bps: if elapsed > 0.0 { received as f64 / elapsed } else { 0.0 },
+                                    message: String::new(),
                                 });
                             }
                         }
@@ -1197,6 +1431,7 @@ pub async fn install_llamacpp_with_progress(
                     total: if total > 0 { total } else { received },
                     percent: 100.0,
                     speed_bps: 0.0,
+                    message: String::new(),
                 });
                 bytes = Some(buf);
                 break;
@@ -1219,6 +1454,7 @@ pub async fn install_llamacpp_with_progress(
         total: 0,
         percent: 0.0,
         speed_bps: 0.0,
+        message: String::new(),
     });
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1304,7 +1540,7 @@ pub async fn ensure_mistralrs_runtime(data_dir: &Path) -> AppResult<PathBuf> {
         .ok()
         .map(|c| c.mistralrs_version.clone())
         .unwrap_or_default();
-    install_mistralrs(data_dir, Some(&version), false).await
+    install_mistralrs(data_dir, Some(&version), false, None).await
 }
 
 const ONNX_BRIDGE_PY: &str = include_str!("../../resources/engine/onnx/onnx_bridge.py");
@@ -1317,6 +1553,7 @@ pub async fn install_onnx(
     data_dir: &Path,
     version: Option<&str>,
     force: bool,
+    on_event: Option<&Channel<RuntimeInstallEvent>>,
 ) -> AppResult<(PathBuf, PathBuf)> {
     let pip_args = runtime_config()
         .read()
@@ -1358,24 +1595,28 @@ pub async fn install_onnx(
         args.extend(pip_args.iter().map(String::as_str));
         args.push(&spec);
         log::info!("安装/升级 onnxruntime-genai: {:?}", args);
-        let output = tokio::process::Command::new(&python)
-            .args(&args)
-            .output()
-            .await
-            .map_err(|e| AppError::Engine(format!("安装 onnxruntime-genai 失败: {e}")))?;
+        run_pip_streaming(
+            &python,
+            &args,
+            "onnxruntime-genai",
+            "onnx",
+            on_event,
+        )
+        .await?;
         // 装完（哪怕失败）后版本与体积都可能变了，缓存必须失效。
         invalidate_runtime_probe("onnx");
-        if !output.status.success() || !python.is_file() {
-            let detail = output_tail(&output);
-            return Err(AppError::Engine(format!(
-                "安装 onnxruntime-genai 失败（请检查 Python 版本或在运行时中心更换 pip 源）：\n{}",
-                if detail.is_empty() {
-                    "安装完成后未找到 venv Python".to_string()
-                } else {
-                    detail
-                }
-            )));
+        if !python.is_file() {
+            return Err(AppError::Engine(
+                "安装 onnxruntime-genai 成功但未找到 venv Python".into(),
+            ));
         }
+        let installed = runtime_version_live("onnx", data_dir).await;
+        let marker = if installed.is_empty() {
+            version.unwrap_or_default().to_string()
+        } else {
+            installed
+        };
+        write_version_marker("onnx", data_dir, &marker);
     }
 
     let bridge_current = std::fs::read_to_string(&bridge)
@@ -1413,7 +1654,7 @@ pub async fn ensure_onnx_runtime(data_dir: &Path) -> AppResult<(PathBuf, PathBuf
         }
         return Ok((python, bridge));
     }
-    install_onnx(data_dir, Some(&version), false).await
+    install_onnx(data_dir, Some(&version), false, None).await
 }
 
 /// Python 运行时的 venv 解释器版本，供运行时中心展示。
@@ -1576,23 +1817,8 @@ pub fn runtime_version(id: &str, data_dir: &Path) -> String {
             ],
         )
     };
-    match id {
-        "llamacpp" => {
-            let live = runtime_path(id, data_dir)
-                .map(|p| run_version(&p, &["--version"]))
-                .unwrap_or_default();
-            if live.is_empty() {
-                // 子进程可能因动态库/沙箱限制失败；回退到安装时写入的标记，
-                // 避免「明明装了 b13358 却显示版本未知」。
-                llamacpp_installed_tag(data_dir)
-            } else {
-                live
-            }
-        }
-        "mistralrs" => runtime_path(id, data_dir)
-            .map(|p| run_version(&p, &["--version"]))
-            .unwrap_or_default(),
-        "ollama" => runtime_path(id, data_dir)
+    let live = match id {
+        "llamacpp" | "mistralrs" | "ollama" => runtime_path(id, data_dir)
             .map(|p| run_version(&p, &["--version"]))
             .unwrap_or_default(),
         "mlx" => python_version(venv_python(&data_dir.join("runtime/mlx-venv")), "mlx-lm"),
@@ -1606,6 +1832,13 @@ pub fn runtime_version(id: &str, data_dir: &Path) -> String {
             "onnxruntime-genai",
         ),
         _ => String::new(),
+    };
+    // 与 llama.cpp 同一策略：子进程探测失败时读安装时写入的标记，
+    // 避免「明明装好了却显示版本未知」（pip venv 异常、动态库被拦截等）。
+    if live.is_empty() {
+        runtime_installed_version_marker(id, data_dir)
+    } else {
+        live
     }
 }
 
@@ -1734,17 +1967,30 @@ async fn filter_installable_versions(
     client: &reqwest::Client,
     proxy: &str,
     items: Vec<RuntimeVersionOption>,
+    id: &str,
 ) -> Vec<RuntimeVersionOption> {
     // 全被过滤（HEAD 被代理拦成 405 等）时退回原列表，交给安装阶段兜底报错。
     let original = items.clone();
     let mut handles = Vec::with_capacity(items.len());
     for item in &items {
-        let Some(asset) = llamacpp_asset(&item.version) else {
+        // llama.cpp 与 mistral.rs 都从 GitHub Release 下载预编译包，列表里可能
+        // 出现「只有发布说明、资产还没上传」的 tag，必须逐个探测避免点安装 404。
+        let asset = match id {
+            "llamacpp" => llamacpp_asset(&item.version),
+            "mistralrs" => mistralrs_asset().map(str::to_string),
+            _ => None,
+        };
+        let Some(asset) = asset else {
             handles.push(None);
             continue;
         };
+        let repo = if id == "mistralrs" {
+            "EricLBuehler/mistral.rs"
+        } else {
+            "ggml-org/llama.cpp"
+        };
         let url = format!(
-            "https://github.com/ggml-org/llama.cpp/releases/download/{}/{asset}",
+            "https://github.com/{repo}/releases/download/{}/{asset}",
             item.version
         );
         let candidates = github_download_urls(&url, proxy);
@@ -1821,7 +2067,7 @@ pub async fn llamacpp_versions(client: &reqwest::Client) -> Vec<RuntimeVersionOp
         // atom 会在预编译包上传前就列出 tag（实测 b13359/b13360 只有发布说明、
         // 资产仍是 404）。逐个探测资产存在性，只把真正能装的展示给用户，
         // 避免「点安装最新版 → HTTP 404」。12 个版本并发探测，短超时。
-        let items = filter_installable_versions(client, &proxy, items).await;
+        let items = filter_installable_versions(client, &proxy, items, "llamacpp").await;
         if items.is_empty() {
             continue;
         }
@@ -1838,6 +2084,242 @@ pub async fn llamacpp_versions(client: &reqwest::Client) -> Vec<RuntimeVersionOp
         .unwrap_or_default()
 }
 
+/// 通用版本排序键：把 `b13358` / `v0.9.5` / `0.32.2` 归一成可比较的整数，
+/// 供非 llama.cpp 运行时按版本倒序展示、判定「当前/最新」。
+/// llama.cpp 的 bNNNN 保持原有语义（build 号），与既有测试/UI 兼容。
+fn version_sort_key(version: &str) -> u64 {
+    let raw = version.trim();
+    let first = raw.chars().next().unwrap_or(' ');
+    if matches!(first, 'b' | 'B') {
+        return raw[1..].trim().parse::<u64>().unwrap_or(0);
+    }
+    // 用户手填版本号时可能只写构建号（不带 b），与 bNNNN 等价。
+    if let Ok(value) = raw.parse::<u64>() {
+        return value;
+    }
+    let digits: Vec<u64> = raw
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|p| !p.is_empty())
+        .filter_map(|p| p.parse::<u64>().ok())
+        .take(4)
+        .collect();
+    if digits.is_empty() {
+        return 0;
+    }
+    let mut key = 0u64;
+    for (index, part) in digits.iter().enumerate() {
+        let shift = 3u32.saturating_sub(index as u32);
+        key = key.saturating_add((*part).min(9999).saturating_mul(10_000u64.pow(shift)));
+    }
+    key
+}
+
+/// 解析 GitHub releases.atom 的 (标题, 发布日期) 列表，供各 GitHub 运行时复用。
+fn parse_release_atom(xml: &str) -> Vec<(String, String)> {
+    xml.split("<entry>")
+        .skip(1)
+        .map(|chunk| {
+            let title = chunk
+                .split("<title>")
+                .nth(1)
+                .and_then(|rest| rest.split("</title>").next())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let date = chunk
+                .split("<updated>")
+                .nth(1)
+                .and_then(|rest| rest.split("</updated>").next())
+                .unwrap_or("")
+                .trim()
+                .chars()
+                .take(10)
+                .collect();
+            (title, date)
+        })
+        .filter(|(title, _)| !title.is_empty())
+        .collect()
+}
+
+/// mistral.rs 的可安装版本来自 GitHub releases.atom，避开未认证 JSON API 的限流。
+fn parse_mistralrs_atom(xml: &str) -> Vec<RuntimeVersionOption> {
+    let mut items: Vec<RuntimeVersionOption> = parse_release_atom(xml)
+        .into_iter()
+        .filter(|(title, _)| title.starts_with('v'))
+        .map(|(title, released_at)| RuntimeVersionOption {
+            build: version_sort_key(&title),
+            version: title,
+            released_at,
+        })
+        .filter(|item| item.build > 0)
+        .collect();
+    items.sort_by(|a, b| b.build.cmp(&a.build));
+    items.dedup_by(|a, b| a.version == b.version);
+    items.truncate(12);
+    items
+}
+
+/// PyPI JSON 地址：跟随「pip 安装源」配置，让版本列表与实际安装走同一个源。
+/// custom 填的是 simple 索引，去掉 /simple 后拼 JSON API；全部失败再回退官方源。
+fn pypi_json_urls(config: &RuntimeConfig, package: &str) -> Vec<String> {
+    let official = format!("https://pypi.org/pypi/{package}/json");
+    let tsinghua = format!("https://pypi.tuna.tsinghua.edu.cn/pypi/{package}/json");
+    let prefer_domestic = !config.github_proxy.trim().is_empty();
+    match config.pip_index.as_str() {
+        "official" => vec![official],
+        "tsinghua" => vec![tsinghua, official],
+        "aliyun" => vec![official, tsinghua],
+        "custom" if !config.pip_custom.trim().is_empty() => {
+            let base = config.pip_custom.trim().trim_end_matches('/');
+            let base = base.strip_suffix("/simple").unwrap_or(base);
+            vec![format!("{base}/pypi/{package}/json"), official]
+        }
+        _ if prefer_domestic => vec![tsinghua, official],
+        _ => vec![official, tsinghua],
+    }
+}
+
+/// 从 PyPI JSON 的 releases 里取最近的可安装版本。只看至少有一个未 yank 文件的版本，
+/// 发布日期取第一个文件的 upload_time（PyPI 的 key 顺序即发布顺序近似）。
+fn parse_pypi_versions(json: &serde_json::Value, limit: usize) -> Vec<RuntimeVersionOption> {
+    let Some(releases) = json.get("releases").and_then(|v| v.as_object()) else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    for (version, files) in releases {
+        let build = version_sort_key(version);
+        if build == 0 {
+            continue;
+        }
+        let files = files.as_array();
+        let available = files
+            .map(|list| {
+                list.iter().any(|file| {
+                    !file
+                        .get("yanked")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false);
+        if !available {
+            continue;
+        }
+        let released_at = files
+            .and_then(|list| list.first())
+            .and_then(|file| {
+                file.get("upload_time_iso_8601")
+                    .or_else(|| file.get("upload_time"))
+            })
+            .and_then(|v| v.as_str())
+            .map(|s| s.chars().take(10).collect())
+            .unwrap_or_default();
+        items.push(RuntimeVersionOption {
+            version: version.clone(),
+            build,
+            released_at,
+        });
+    }
+    items.sort_by(|a, b| b.build.cmp(&a.build));
+    items.truncate(limit);
+    items
+}
+
+/// 所有运行时的版本列表缓存（llama.cpp 单独用 atom 专用缓存）。
+static RUNTIME_VERSIONS_CACHE: OnceLock<Mutex<HashMap<String, (Instant, Vec<RuntimeVersionOption>)>>> =
+    OnceLock::new();
+
+/// 统一的可安装版本入口：llama.cpp / mistral.rs 走 GitHub atom（带代理优先与
+/// 资产存在性探测），Python 运行时走配置的 PyPI 镜像 JSON。失败返回空列表，
+/// 前端给出「刷新版本 / 手动输入」提示，不再写死版本号。
+pub async fn runtime_versions(client: &reqwest::Client, id: &str) -> Vec<RuntimeVersionOption> {
+    if id == "llamacpp" {
+        return llamacpp_versions(client).await;
+    }
+    let cache = RUNTIME_VERSIONS_CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()));
+    {
+        if let Ok(guard) = cache.lock() {
+            if let Some((fetched_at, items)) = guard.get(id) {
+                if !items.is_empty() && fetched_at.elapsed().as_secs() < LLAMACPP_VERSIONS_TTL_SECS {
+                    return items.clone();
+                }
+            }
+        }
+    }
+    let proxy = runtime_config()
+        .read()
+        .ok()
+        .map(|c| c.github_proxy.clone())
+        .unwrap_or_default();
+    let items = match id {
+        "mistralrs" => {
+            let atom = "https://github.com/EricLBuehler/mistral.rs/releases.atom";
+            let mut found = Vec::new();
+            for candidate in github_download_urls(atom, &proxy) {
+                let resp = match tokio::time::timeout(
+                    std::time::Duration::from_secs(RUNTIME_VERSION_CHECK_TIMEOUT_SECS),
+                    client.get(&candidate).send(),
+                )
+                .await
+                {
+                    Ok(Ok(resp)) if resp.status().is_success() => resp,
+                    _ => continue,
+                };
+                let Ok(xml) = resp.text().await else { continue };
+                found = parse_mistralrs_atom(&xml);
+                if !found.is_empty() {
+                    break;
+                }
+            }
+            filter_installable_versions(client, &proxy, found, "mistralrs").await
+        }
+        "mlx" | "mlx-vlm" | "onnx" => {
+            let package = match id {
+                "mlx" => "mlx-lm",
+                "mlx-vlm" => "mlx-vlm",
+                _ => "onnxruntime-genai",
+            };
+            let config = runtime_config()
+                .read()
+                .map(|c| c.clone())
+                .unwrap_or_default();
+            let mut found = Vec::new();
+            for url in pypi_json_urls(&config, package) {
+                let resp = match tokio::time::timeout(
+                    std::time::Duration::from_secs(RUNTIME_VERSION_CHECK_TIMEOUT_SECS),
+                    client.get(&url).send(),
+                )
+                .await
+                {
+                    Ok(Ok(resp)) if resp.status().is_success() => resp,
+                    _ => continue,
+                };
+                let Ok(json) = resp.json::<serde_json::Value>().await else {
+                    continue;
+                };
+                found = parse_pypi_versions(&json, 10);
+                if !found.is_empty() {
+                    break;
+                }
+            }
+            found
+        }
+        _ => Vec::new(),
+    };
+    if !items.is_empty() {
+        if let Ok(mut guard) = cache.lock() {
+            guard.insert(id.to_string(), (Instant::now(), items.clone()));
+        }
+    } else if let Ok(guard) = cache.lock() {
+        // 网络失败时退回过期缓存，至少还能点已见过的版本安装。
+        if let Some((_, old)) = guard.get(id) {
+            return old.clone();
+        }
+    }
+    items
+}
+
 /// 在线检查上游最新版本：GitHub Releases / PyPI JSON。
 /// 失败时返回空串，界面显示「检查失败」而不是误报「已是最新」。
 pub async fn check_latest(client: &reqwest::Client, id: &str) -> String {
@@ -1850,6 +2332,18 @@ pub async fn check_latest(client: &reqwest::Client, id: &str) -> String {
             .next()
             .map(|v| v.version)
             .unwrap_or_default();
+    }
+    // 其余运行时复用同一个版本列表入口：mistral.rs 避开 GitHub API 限流，
+    // Python 运行时跟随用户配置的 pip 镜像，不再固定打官方 JSON。
+    if matches!(id, "mistralrs" | "mlx" | "mlx-vlm" | "onnx") {
+        let latest = runtime_versions(client, id)
+            .await
+            .into_iter()
+            .next()
+            .map(|v| v.version);
+        if latest.is_some() {
+            return latest.unwrap();
+        }
     }
     let urls: Vec<String> = match id {
         "mistralrs" => vec![
@@ -2081,6 +2575,72 @@ mod tests {
     }
 
     #[test]
+    fn pip_line_keeps_last_carriage_return_progress() {
+        // pip 用 \r 刷新进度条，read_line 会把多次刷新拼在一行里。
+        let (text, percent) = pip_line("Downloading mlx_lm-0.30.1.whl\r  42% |█████     |\n");
+        assert!(text.contains("42%"));
+        assert_eq!(percent, Some(42.0));
+        assert_eq!(pip_line("Successfully installed mlx-lm\n").1, None);
+    }
+
+    #[test]
+    fn version_marker_falls_back_when_probe_fails() {
+        let tmp = std::env::temp_dir().join(format!(
+            "foru-version-marker-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        write_version_marker("mlx-vlm", &tmp, "0.8.5");
+        assert_eq!(runtime_installed_version_marker("mlx-vlm", &tmp), "0.8.5");
+        assert_eq!(
+            runtime_version("mlx-vlm", &tmp),
+            "0.8.5",
+            "没有可用 venv 时应回退到安装标记"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn version_sort_key_covers_llama_build_and_semver() {
+        assert_eq!(version_sort_key("b13358"), 13358);
+        assert_eq!(version_sort_key("13358"), 13358);
+        assert!(version_sort_key("0.32.2") > version_sort_key("0.31.9"));
+        assert!(version_sort_key("v0.9.5") > version_sort_key("v0.9.4"));
+        assert_eq!(version_sort_key("not-a-version"), 0);
+    }
+
+    #[test]
+    fn parse_pypi_versions_filters_yanked_and_sorts() {
+        let json: serde_json::Value = serde_json::json!({
+            "releases": {
+                "0.30.1": [{"yanked": false, "upload_time_iso_8601": "2026-12-10T01:02:03Z"}],
+                "0.31.0": [{"yanked": true, "upload_time": "2026-12-12T00:00:00Z"}],
+                "0.29.9": [{"yanked": false, "upload_time": "2026-11-01T00:00:00Z"}]
+            }
+        });
+        let items = parse_pypi_versions(&json, 10);
+        assert_eq!(items.len(), 2, "全 yank 的版本不能被当作可安装版本");
+        assert_eq!(items[0].version, "0.30.1");
+        assert_eq!(items[0].released_at, "2026-12-10");
+    }
+
+    #[test]
+    fn parse_mistralrs_atom_keeps_semver_tags_only() {
+        let xml = r#"<feed>
+<entry><updated>2026-12-14T00:00:00Z</updated><title>v0.9.4</title></entry>
+<entry><updated>2026-12-15T00:00:00Z</updated><title>v0.9.5</title></entry>
+<entry><updated>2026-12-16T00:00:00Z</updated><title>nightly</title></entry>
+</feed>"#;
+        let items = parse_mistralrs_atom(xml);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].version, "v0.9.5");
+        assert_eq!(items[0].released_at, "2026-12-15");
+    }
+
+    #[test]
     fn pip_direct_reference_detection() {
         // 普通版本号：必须走 `mlx-lm==<版本>`，不能被误判成 URL。
         assert!(!is_pip_direct_reference("0.32.2"));
@@ -2121,6 +2681,14 @@ mod tests {
             ..Default::default()
         };
         assert!(pip_index_args(&custom).iter().any(|a| a == "https://mirror.local/simple"));
+        // 配置了 GitHub 代理时应先走国内 pip 镜像，避免 pip 卡在官方源。
+        let behind_proxy = RuntimeConfig {
+            github_proxy: "https://ghproxy.net".into(),
+            ..Default::default()
+        };
+        let args = pip_index_args(&behind_proxy);
+        assert_eq!(args[1], "https://pypi.tuna.tsinghua.edu.cn/simple");
+        assert!(args.contains(&"https://pypi.org/simple".to_string()));
     }
 
     #[test]

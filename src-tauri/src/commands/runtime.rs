@@ -240,6 +240,16 @@ pub async fn runtime_llamacpp_versions(
     Ok(registry::llamacpp_versions(&state.http).await)
 }
 
+/// 统一版本列表：所有可安装运行时都像 llama.cpp 一样展示实时可安装版本。
+/// 失败返回空列表，由前端提示刷新/手动输入，不误报「已是最新」。
+#[tauri::command]
+pub async fn runtime_versions(
+    state: State<'_, AppState>,
+    id: String,
+) -> AppResult<Vec<RuntimeVersionOption>> {
+    Ok(registry::runtime_versions(&state.http, &id).await)
+}
+
 /// 手动安装 / 升级运行时。version 为空表示使用配置里的默认版本。
 /// on_event 推送真实下载进度，解决「点安装只转圈、不知在不在下载」的问题。
 #[tauri::command]
@@ -258,32 +268,26 @@ pub async fn runtime_install(
             log::warn!("升级运行时前停止引擎失败: {error}");
         }
     }
-    // 非 llama.cpp 的运行时（Python/pip 类）没有逐字节下载流，发一个「安装中」阶段，
-    // 让前端不再只有一个静止的转圈；llama.cpp 走带进度的专用安装函数。
+    // 与 llama.cpp 一致：明确告知用户开始安装哪个版本；真正的阶段/进度由各安装器
+    // 推送——pip 输出真实日志，GitHub 包逐字节报下载百分比，不再只有静止的转圈。
     if id != "llamacpp" {
         let _ = on_event.send(RuntimeInstallEvent::Starting {
             runtime_id: id.clone(),
-            version: requested.clone().unwrap_or_default(),
+            version: requested.clone().unwrap_or_else(|| "默认/最新".into()),
             message: "正在准备安装环境…".into(),
-        });
-        let _ = on_event.send(RuntimeInstallEvent::Progress {
-            runtime_id: id.clone(),
-            phase: "install".into(),
-            received: 0,
-            total: 0,
-            percent: 0.0,
-            speed_bps: 0.0,
         });
     }
     let install_result: AppResult<()> = match id.as_str() {
         "mistralrs" => {
-            registry::install_mistralrs(&data_dir, requested.as_deref(), true)
+            registry::install_mistralrs(&data_dir, requested.as_deref(), true, Some(&on_event))
                 .await
                 .map(|_| ())
         }
-        "mlx" => registry::install_mlx(&data_dir, requested.as_deref(), true)
-            .await
-            .map(|_| ()),
+        "mlx" => {
+            registry::install_mlx(&data_dir, requested.as_deref(), true, Some(&on_event))
+                .await
+                .map(|_| ())
+        }
         "mlx-vlm" => {
             // 版本留空时用运行时中心的锁定值；锁定值也为空则用内置下限。
             let pinned = requested.clone().or_else(|| {
@@ -294,13 +298,15 @@ pub async fn runtime_install(
                     .filter(|v| !v.is_empty())
             });
             let version = pinned.unwrap_or_else(|| crate::constants::MLX_VLM_VERSION.to_string());
-            registry::install_mlx_vlm(&data_dir, &version, true)
+            registry::install_mlx_vlm(&data_dir, &version, true, Some(&on_event))
                 .await
                 .map(|_| ())
         }
-        "onnx" => registry::install_onnx(&data_dir, requested.as_deref(), true)
-            .await
-            .map(|_| ()),
+        "onnx" => {
+            registry::install_onnx(&data_dir, requested.as_deref(), true, Some(&on_event))
+                .await
+                .map(|_| ())
+        }
         "llamacpp" => {
             // 一键安装/升级到数据目录，resolve_binary 会优先于应用内置版本使用它。
             // 未指定版本时先查可安装的 nightly 版本：GitHub latest 可能是无二进制的
@@ -343,7 +349,14 @@ pub async fn runtime_install(
         .find(|item| item.0 == id)
         .map(|item| (item.1, item.2, item.3))
         .ok_or_else(|| AppError::Config(format!("未知运行时: {id}")))?;
-    Ok(build_info(&id, name, kind, can_install, &data_dir).await)
+    let updated = build_info(&id, name, kind, can_install, &data_dir).await;
+    if id != "llamacpp" {
+        let _ = on_event.send(RuntimeInstallEvent::Done {
+            runtime_id: id.clone(),
+            version: updated.version.clone(),
+        });
+    }
+    Ok(updated)
 }
 
 /// 查询本机 MLX 运行时支持的模型架构，并标出每个架构由哪个后端承载。

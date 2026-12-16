@@ -554,6 +554,7 @@ pub fn run() {
             commands::runtime::runtime_config_set,
             commands::runtime::runtime_check_updates,
             commands::runtime::runtime_llamacpp_versions,
+            commands::runtime::runtime_versions,
             commands::runtime::runtime_install,
             commands::runtime::runtime_arch_support,
             commands::runtime::runtime_probe_service,

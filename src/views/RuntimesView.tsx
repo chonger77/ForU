@@ -52,17 +52,27 @@ interface InstallProgress {
   received: number
   total: number
   speedBps: number
+  message?: string
 }
 
 const PHASE_LABEL: Record<string, string> = {
   download: '正在下载',
   extract: '正在解压',
   install: '正在安装',
+  prepare: '正在准备',
+  failed: '安装失败',
 }
 
-function versionBuild(version: string): number {
-  const matched = version.match(/^b?(\d+)/i)
-  return matched ? Number(matched[1]) : 0
+/** 与后端 version_sort_key 一致：bNNNN 直接取构建号，语义化版本按段编码。 */
+function versionKey(version: string): number {
+  const raw = version.trim()
+  if (/^[bB]\d+/.test(raw)) {
+    return Number(raw.match(/^\D*(\d+)/)?.[1] ?? 0)
+  }
+  if (/^\d+$/.test(raw)) return Number(raw)
+  const parts = (raw.match(/\d+/g) ?? []).slice(0, 4).map((part) => Math.min(Number(part), 9999))
+  if (parts.length === 0) return 0
+  return parts.reduce((key, part, index) => key + part * 10000 ** (3 - index), 0)
 }
 
 export function RuntimesView() {
@@ -87,10 +97,10 @@ export function RuntimesView() {
   const [archs, setArchs] = useState<ArchSupport[]>([])
   const [archQuery, setArchQuery] = useState('')
   const [expandedId, setExpandedId] = useState('')
-  // llama.cpp 实时版本：进入页面拉取一次，支持手动刷新；失败时降级为空并提示。
-  const [llamaVersions, setLlamaVersions] = useState<RuntimeVersionOption[]>([])
-  const [versionsLoading, setVersionsLoading] = useState(false)
-  const [versionsError, setVersionsError] = useState('')
+  // 所有可安装运行时共用同一套实时版本列表（后端按 id 缓存），失败只提示该行。
+  const [versions, setVersions] = useState<Record<string, RuntimeVersionOption[]>>({})
+  const [versionsLoadingId, setVersionsLoadingId] = useState('')
+  const [versionsError, setVersionsError] = useState<Record<string, string>>({})
   const autoChecked = useRef(false)
   const versionsLoaded = useRef(false)
 
@@ -105,21 +115,21 @@ export function RuntimesView() {
     }
   }, [toast])
 
-  // llama.cpp 可安装版本来自 GitHub releases.atom（后端 10 分钟缓存），
-  // 不再写死。静默拉取，失败只记录一行提示，不打断其它功能。
-  const loadLlamaVersions = useCallback(async (force = false) => {
-    if (!force && versionsLoaded.current) return
-    versionsLoaded.current = true
-    setVersionsLoading(true)
-    setVersionsError('')
+  // 每个运行时的可安装版本都实时拉取（llama.cpp 走 atom，pip 类走配置的镜像），
+  // 后端按 id 缓存 10 分钟；静默失败，只在该行显示提示与手动刷新入口。
+  const loadVersions = useCallback(async (id: string, force = false) => {
+    if (!force && versions[id]?.length) return
+    setVersionsLoadingId(id)
+    setVersionsError((prev) => ({ ...prev, [id]: '' }))
     try {
-      setLlamaVersions(await ipc.runtimeLlamacppVersions())
+      const items = await ipc.runtimeVersions(id)
+      setVersions((prev) => ({ ...prev, [id]: items }))
     } catch (error) {
-      setVersionsError(errorMessage(error))
+      setVersionsError((prev) => ({ ...prev, [id]: errorMessage(error) }))
     } finally {
-      setVersionsLoading(false)
+      setVersionsLoadingId('')
     }
-  }, [])
+  }, [versions])
 
   // 后台静默检查：进页面自动触发时用，不占用按钮转圈、不弹 toast，避免用户
   // 「什么都没干却看到一直在转」。手动点按钮才给完整反馈。
@@ -161,17 +171,17 @@ export function RuntimesView() {
     void checkUpdates({ silent: true })
   }, [checkUpdates, config.autoCheck, loading])
 
-  // 进入「运行时状态」页时拉一次实时版本列表（后端缓存，Repeat 打开不重复打网络）。
-  // 放在 promise 回调里而非 effect 同步体，避免 cascading render 的 lint 警告。
+  // 进入「运行时状态」页时静默拉一次所有运行时的实时版本；后端有缓存，
+  // 重复打开页面不会反复打网络。失败不弹窗，展开面板里给出刷新入口。
   useEffect(() => {
-    if (tab === 'engines') {
-      let active = true
-      void Promise.resolve().then(() => {
-        if (active) void loadLlamaVersions()
-      })
-      return () => { active = false }
-    }
-  }, [tab, loadLlamaVersions])
+    if (tab !== 'engines' || versionsLoaded.current || infos.length === 0) return
+    versionsLoaded.current = true
+    void Promise.resolve().then(() => {
+      for (const info of infos) {
+        if (info.canInstall) void loadVersions(info.id)
+      }
+    })
+  }, [tab, infos, loadVersions])
 
   // 架构清单只依赖本机运行时的 models 目录，进入本页拉一次即可。
   useEffect(() => {
@@ -198,7 +208,14 @@ export function RuntimesView() {
     setInstallProgress(null)
     const onEvent = (event: RuntimeInstallEvent) => {
       if (event.event === 'starting') {
-        setInstallProgress({ phase: 'download', percent: 0, received: 0, total: 0, speedBps: 0 })
+        setInstallProgress({
+          phase: 'prepare',
+          percent: 0,
+          received: 0,
+          total: 0,
+          speedBps: 0,
+          message: event.data.message,
+        })
       } else if (event.event === 'progress') {
         setInstallProgress({
           phase: event.data.phase,
@@ -206,6 +223,16 @@ export function RuntimesView() {
           received: event.data.received,
           total: event.data.total,
           speedBps: event.data.speedBps,
+          message: event.data.message,
+        })
+      } else if (event.event === 'failed') {
+        setInstallProgress({
+          phase: 'failed',
+          percent: 0,
+          received: 0,
+          total: 0,
+          speedBps: 0,
+          message: event.data.message,
         })
       }
     }
@@ -324,6 +351,8 @@ export function RuntimesView() {
                   const needsAction = !info.installed || outdated || unknown
                   const tone = !info.installed || unknown || custom ? 'neutral' : outdated ? 'warning' : 'success'
                   const expanded = expandedId === info.id
+                  const versionItems = versions[info.id] ?? []
+                  const versionError = versionsError[info.id] ?? ''
                   const showProgress = busyKey.startsWith(`${info.id}:`) && installProgress
                   const upgradeKey = `${info.id}:${info.latest?.trim() || 'default'}`
                   return (
@@ -404,9 +433,15 @@ export function RuntimesView() {
                             />
                           </div>
                           <div className="runtime-install-progress__hint muted">
-                            {installProgress.speedBps > 0 && installProgress.phase === 'download'
-                              ? `速度 ${formatBytes(installProgress.speedBps)}/s · 使用配置中的 GitHub 代理`
-                              : '正在准备文件，请稍候…'}
+                            {installProgress.message
+                              ? <span className="mono">{installProgress.message}</span>
+                              : installProgress.phase === 'failed'
+                                ? '安装失败，请看上方提示'
+                                : installProgress.speedBps > 0 && installProgress.phase === 'download'
+                                  ? `速度 ${formatBytes(installProgress.speedBps)}/s · 使用配置中的 GitHub 代理`
+                                  : installProgress.phase === 'prepare'
+                                    ? '正在准备安装环境，请稍候…'
+                                    : '正在安装，请稍候…'}
                           </div>
                         </div>
                       ) : null}
@@ -414,66 +449,66 @@ export function RuntimesView() {
                       {expanded && info.canInstall ? (
                         <div className="runtime-version-panel">
                           {info.note ? <p className="runtime-version-panel__note">{info.note}</p> : null}
-                          {info.id === 'llamacpp' ? (
-                            <>
-                              <div className="runtime-version-panel__head">
-                                <div>
-                                  <strong>可安装版本</strong>
-                                  <span className="muted">实时来自 GitHub，新版本发布后自动出现</span>
-                                </div>
-                                <Button
-                                  variant="ghost"
-                                  size="sm"
-                                  loading={versionsLoading}
-                                  onClick={() => void loadLlamaVersions(true)}
-                                >
-                                  <RefreshIcon size={13} />刷新版本
-                                </Button>
-                              </div>
-                              {versionsError ? (
-                                <p className="runtime-version-panel__error">
-                                  <AlertIcon size={13} /> 版本列表获取失败：{versionsError}
-                                  {config.githubProxy ? '' : '。可到「镜像与版本」填写 GitHub 代理后刷新，或在下方手动输入版本号安装'}
-                                </p>
-                              ) : null}
-                              {versionsLoading && llamaVersions.length === 0 ? (
-                                <p className="muted runtime-version-panel__empty">正在获取实时版本…</p>
-                              ) : null}
-                              {!versionsLoading && !versionsError && llamaVersions.length === 0 ? (
-                                <p className="muted runtime-version-panel__empty">
-                                  暂无可用版本。{config.githubProxy ? '点「刷新版本」重试。' : '到「镜像与版本」填写 GitHub 代理可加速获取；也可在下方手动输入版本号安装。'}
-                                </p>
-                              ) : null}
-                              {llamaVersions.length > 0 ? (
-                                <div className="runtime-version-grid">
-                                  {llamaVersions.map((v) => {
-                                    const isCurrent = versionBuild(info.version) === v.build
-                                    const isLatest = v.build === Math.max(...llamaVersions.map((x) => x.build))
-                                    const isBusy = busyKey === `${info.id}:${v.version}`
-                                    return (
-                                      <div className={`runtime-version-card${isCurrent ? ' is-current' : ''}`} key={v.version}>
-                                        <div className="runtime-version-card__top">
-                                          <span className="mono runtime-version-card__ver">{v.version}</span>
-                                          {isLatest ? <Badge tone="accent">最新</Badge> : null}
-                                          {v.build >= LLAMACPP_MIN_BUILD && !isLatest ? <Badge tone="success">支持 Qwen4</Badge> : null}
-                                          {isCurrent ? <Badge tone="neutral">当前</Badge> : null}
-                                        </div>
-                                        <div className="runtime-version-card__date muted">{v.releasedAt || '发布日期未知'}</div>
-                                        <Button
-                                          variant={isCurrent ? 'ghost' : 'outline'}
-                                          size="sm"
-                                          loading={isBusy}
-                                          disabled={Boolean(busyKey) && !isBusy}
-                                          onClick={() => void install(info, v.version)}
-                                        >
-                                          {isBusy ? '安装中' : isCurrent ? '重装' : <><DownloadIcon size={13} />安装</>}
-                                        </Button>
-                                      </div>
-                                    )
-                                  })}
-                                </div>
-                              ) : null}
-                            </>
+                          <div className="runtime-version-panel__head">
+                            <div>
+                              <strong>可安装版本</strong>
+                              <span className="muted">
+                                实时来自{info.id === 'llamacpp' || info.id === 'mistralrs' ? ' GitHub Releases' : ' pip 镜像'}，新版本发布后自动出现
+                              </span>
+                            </div>
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              loading={versionsLoadingId === info.id}
+                              onClick={() => void loadVersions(info.id, true)}
+                            >
+                              <RefreshIcon size={13} />刷新版本
+                            </Button>
+                          </div>
+                          {versionError ? (
+                            <p className="runtime-version-panel__error">
+                              <AlertIcon size={13} /> 版本列表获取失败：{versionError}
+                              {'；可到「镜像与版本」调整代理 / pip 源后刷新，或在下方手动输入版本号安装'}
+                            </p>
+                          ) : null}
+                          {versionsLoadingId === info.id && versionItems.length === 0 ? (
+                            <p className="muted runtime-version-panel__empty">正在获取实时版本…</p>
+                          ) : null}
+                          {!versionsLoadingId && !versionError && versionItems.length === 0 ? (
+                            <p className="muted runtime-version-panel__empty">
+                              暂无可用版本。点「刷新版本」重试；也可在下方手动输入版本号安装。
+                            </p>
+                          ) : null}
+                          {versionItems.length > 0 ? (
+                            <div className="runtime-version-grid">
+                              {versionItems.map((v) => {
+                                const isCurrent = versionKey(info.version) === v.build
+                                  || info.version.trim().replace(/^v/i, '') === v.version.replace(/^v/i, '')
+                                const isLatest = v.build === Math.max(...versionItems.map((x) => x.build))
+                                const isBusy = busyKey === `${info.id}:${v.version}`
+                                return (
+                                  <div className={`runtime-version-card${isCurrent ? ' is-current' : ''}`} key={v.version}>
+                                    <span className="mono runtime-version-card__ver">{v.version}</span>
+                                    <span className="runtime-version-card__date muted">{v.releasedAt || '日期未知'}</span>
+                                    <span className="runtime-version-card__badges">
+                                      {isLatest ? <Badge tone="accent">最新</Badge> : null}
+                                      {info.id === 'llamacpp' && v.build >= LLAMACPP_MIN_BUILD && !isLatest
+                                        ? <Badge tone="success">支持 Qwen4</Badge> : null}
+                                      {isCurrent ? <Badge tone="neutral">当前</Badge> : null}
+                                    </span>
+                                    <Button
+                                      variant={isCurrent ? 'ghost' : 'outline'}
+                                      size="sm"
+                                      loading={isBusy}
+                                      disabled={Boolean(busyKey) && !isBusy}
+                                      onClick={() => void install(info, v.version)}
+                                    >
+                                      {isBusy ? '安装中' : isCurrent ? '重装' : <><DownloadIcon size={13} />安装</>}
+                                    </Button>
+                                  </div>
+                                )
+                              })}
+                            </div>
                           ) : null}
                           <div className="runtime-version-custom">
                             <span className="muted">指定版本（版本号 / b 号 / 分支地址）</span>

@@ -918,6 +918,9 @@ pub enum RuntimeInstallEvent {
         total: u64,
         percent: f64,
         speed_bps: f64,
+        /// 当前阶段的文字说明（pip 真实输出 / 阶段描述），可为空。
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        message: String,
     },
     /// 安装完成。
     Done { runtime_id: String, version: String },
