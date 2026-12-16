@@ -23,7 +23,12 @@ use crate::error::{AppError, AppResult};
 use super::service::TABLE_SECRETS;
 
 /// 钥匙串服务名（应用级）。
+/// P1.1-D（F-4）：测试构建改用独立服务名；配合下方 #[cfg(test)] 的内存后端，
+/// 双重保证任何测试都不会读写用户真实的 `com.foru.desktop` 凭据。
+#[cfg(not(test))]
 const KEYCHAIN_SERVICE: &str = "com.foru.desktop";
+#[cfg(test)]
+const KEYCHAIN_SERVICE: &str = "com.foru.desktop.test-only";
 
 /// 凭据错误语义分类。
 ///
@@ -176,6 +181,7 @@ fn secret_ref(scope: &str, key: &str) -> String {
     format!("{scope}/{key}")
 }
 
+#[cfg(not(test))]
 fn entry(scope: &str, key: &str) -> Result<keyring::Entry, SecretError> {
     let label = format!("凭据「{scope}/{key}」");
     keyring::Entry::new(KEYCHAIN_SERVICE, &secret_ref(scope, key))
@@ -183,6 +189,7 @@ fn entry(scope: &str, key: &str) -> Result<keyring::Entry, SecretError> {
 }
 
 /// 从系统钥匙串读取凭据。任何错误都保留语义，绝不返回空串。
+#[cfg(not(test))]
 fn keychain_get(scope: &str, key: &str) -> Result<String, SecretError> {
     let got = entry(scope, key)?
         .get_password()
@@ -198,6 +205,7 @@ fn keychain_get(scope: &str, key: &str) -> Result<String, SecretError> {
 }
 
 /// 写入系统钥匙串。
+#[cfg(not(test))]
 fn keychain_set(scope: &str, key: &str, value: &str) -> Result<(), SecretError> {
     if value.trim().is_empty() {
         return Err(SecretError::new(
@@ -211,6 +219,7 @@ fn keychain_set(scope: &str, key: &str, value: &str) -> Result<(), SecretError> 
 }
 
 /// 删除系统钥匙串条目。`NoEntry` 视为幂等成功。
+#[cfg(not(test))]
 fn keychain_delete(scope: &str, key: &str) -> Result<(), SecretError> {
     let item = entry(scope, key)?;
     match item.delete_credential() {
@@ -221,6 +230,7 @@ fn keychain_delete(scope: &str, key: &str) -> Result<(), SecretError> {
 }
 
 /// 当前凭据后端状态。
+#[cfg(not(test))]
 pub fn backend_status() -> SecretBackend {
     // 用一个不会真实存在的只读探针判断服务是否可达：
     // - NoEntry / 有值 → 服务可用；
@@ -232,6 +242,64 @@ pub fn backend_status() -> SecretBackend {
         },
         Err(_) => SecretBackend::Unavailable,
     }
+}
+
+// ===== P1.1-D（F-4）：测试专用内存凭据后端 =====
+// 测试构建完全不加载系统钥匙串：没有 keyring::Entry 调用、没有真实 service、没有
+// 权限弹窗。用户真实 Keychain 中的 ForU 凭据在测试期间绝不会被读取、覆盖或删除。
+// 语义与系统后端一致：NotFound / Corrupted / 空值拒绝 / 删除幂等 / 后端恒可用。
+
+/// 进程内隔离凭据存储。以 `scope/key` 为键；由 `test_lock()` 串行化整个测试。
+#[cfg(test)]
+static TEST_CREDENTIALS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+#[cfg(test)]
+fn test_store_lock() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, String>> {
+    TEST_CREDENTIALS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+fn keychain_get(scope: &str, key: &str) -> Result<String, SecretError> {
+    let label = format!("凭据「{scope}/{key}」");
+    let store = test_store_lock();
+    match store.get(&secret_ref(scope, key)) {
+        Some(value) if !value.is_empty() => Ok(value.clone()),
+        Some(_) => Err(SecretError::new(
+            SecretErrorKind::Corrupted,
+            format!("{label}：内容为空，已损坏"),
+        )),
+        None => Err(SecretError::new(
+            SecretErrorKind::NotFound,
+            format!("{label}：凭据不存在"),
+        )),
+    }
+}
+
+#[cfg(test)]
+fn keychain_set(scope: &str, key: &str, value: &str) -> Result<(), SecretError> {
+    if value.trim().is_empty() {
+        return Err(SecretError::new(
+            SecretErrorKind::InvalidReference,
+            "凭据值不能为空，请使用删除接口",
+        ));
+    }
+    let mut store = test_store_lock();
+    store.insert(secret_ref(scope, key), value.to_string());
+    Ok(())
+}
+
+#[cfg(test)]
+fn keychain_delete(scope: &str, key: &str) -> Result<(), SecretError> {
+    let mut store = test_store_lock();
+    store.remove(&secret_ref(scope, key));
+    Ok(())
+}
+
+#[cfg(test)]
+pub fn backend_status() -> SecretBackend {
+    // 内存后端恒可用：测试不再因「系统凭据服务不可用」而静默跳过。
+    SecretBackend::Keychain
 }
 
 /// 兼容旧调用：当前后端名称。
@@ -481,15 +549,17 @@ pub fn get_secret_detailed(
     keychain_get(scope, key)
 }
 
-/// 测试专用：钥匙串是进程外全局资源，所有触及真实钥匙串的测试必须
-/// 串行执行，避免并发写同名条目导致「写后读回」互相干扰。
+/// 测试专用全局串行锁：P1.1-D 后后端为进程内内存存储，仍串行化以保证每个测试
+/// 拥有干净的隔离环境（获取锁即清空内存存储，测试失败也不会污染下一个测试）。
 #[cfg(test)]
 pub static KEYCHAIN_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// 获取测试锁（ poisoned 时也继续执行）。
+/// 获取测试锁并清空测试凭据存储（poisoned 时也继续执行）。
 #[cfg(test)]
 pub fn test_lock() -> std::sync::MutexGuard<'static, ()> {
-    KEYCHAIN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    let guard = KEYCHAIN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    test_store_lock().clear();
+    guard
 }
 
 #[cfg(test)]
@@ -555,9 +625,6 @@ mod tests {
     #[test]
     fn keychain_round_trip_with_status() {
         let _guard = test_lock();
-        if backend_status() != SecretBackend::Keychain {
-            return; // 测试环境无系统凭据服务时跳过，不降级到明文。
-        }
         let c = conn();
         let key = unique_key();
         let secret = format!("test-secret-{key}");
@@ -587,9 +654,6 @@ mod tests {
     #[test]
     fn missing_credential_reports_not_found() {
         let _guard = test_lock();
-        if backend_status() != SecretBackend::Keychain {
-            return;
-        }
         let c = conn();
         let error =
             get_secret_detailed(&c, "test", &format!("missing-{}", unique_key())).unwrap_err();
@@ -600,9 +664,6 @@ mod tests {
     #[test]
     fn delete_is_idempotent() {
         let _guard = test_lock();
-        if backend_status() != SecretBackend::Keychain {
-            return;
-        }
         let c = conn();
         let key = unique_key();
         set_secret(&c, "test", &key, "value-to-delete").unwrap();

@@ -881,9 +881,7 @@ mod tests {
     #[test]
     fn full_migration_reaches_completed() {
         let _guard = super::super::secrets::test_lock();
-        if super::super::secrets::backend_status() != super::super::secrets::SecretBackend::Keychain {
-            return;
-        }
+        // P1.1-D（F-4）：测试后端恒为隔离内存实现，不再因真实后端状态而跳过。
         let c = conn();
         let key = unique_key();
         let value = format!("sk-migrate-{key}");
@@ -910,9 +908,7 @@ mod tests {
     #[test]
     fn resume_from_in_progress_with_written_secret() {
         let _guard = super::super::secrets::test_lock();
-        if super::super::secrets::backend_status() != super::super::secrets::SecretBackend::Keychain {
-            return;
-        }
+        // P1.1-D（F-4）：测试后端恒为隔离内存实现，不再因真实后端状态而跳过。
         let c = conn();
         let key = unique_key();
         let value = format!("sk-resume-{key}");
@@ -945,9 +941,7 @@ mod tests {
     #[test]
     fn conflict_never_overwrites_existing_credential() {
         let _guard = super::super::secrets::test_lock();
-        if super::super::secrets::backend_status() != super::super::secrets::SecretBackend::Keychain {
-            return;
-        }
+        // P1.1-D（F-4）：测试后端恒为隔离内存实现，不再因真实后端状态而跳过。
         let c = conn();
         let key = unique_key();
         let existing = format!("sk-existing-{key}");
@@ -1019,9 +1013,7 @@ mod tests {
     #[test]
     fn mark_recovered_requires_real_credential() {
         let _guard = super::super::secrets::test_lock();
-        if super::super::secrets::backend_status() != super::super::secrets::SecretBackend::Keychain {
-            return;
-        }
+        // P1.1-D（F-4）：测试后端恒为隔离内存实现，不再因真实后端状态而跳过。
         let c = conn();
         let key = unique_key();
         let r = format!("user/{key}");
@@ -1031,6 +1023,99 @@ mod tests {
         set_secret(&c, "user", &key, &value).unwrap();
         assert!(mark_recovered(&c, "user", &key).unwrap());
         assert_eq!(get_record(&c, &r).unwrap().unwrap().state, MigrationState::Completed);
+        let _ = super::super::secrets::delete_secret(&c, "user", &key);
+    }
+
+    /// P1.1-D：模拟启动期 reconcile，覆盖三种现状，且证明它不修改凭据/引用/kv。
+    #[test]
+    fn startup_reconcile_classifies_states_without_mutating_credentials() {
+        let _guard = super::super::secrets::test_lock();
+        let c = conn();
+        // 必须是 reconcile 的已知候选引用，才能覆盖"有引用+有凭据"与"有凭据无引用"两条分支。
+        let configured_key = "apiKey".to_string();
+        let no_ref_key = "cliApiKey".to_string();
+        let legacy_key = format!("p1d-legacy-{}", unique_key());
+        let configured_value = format!("sk-startup-configured-{}", unique_key());
+        let no_ref_value = format!("sk-startup-noref-{}", unique_key());
+
+        // 1) 引用 + 凭据都在 → completed。
+        set_secret(&c, "user", &configured_key, &configured_value).unwrap();
+        // 2) 凭据在、引用不在 → verified（只登记状态，不补引用）。
+        set_secret(&c, "user", &no_ref_key, &no_ref_value).unwrap();
+        c.execute(
+            &format!("DELETE FROM {TABLE_SECRETS} WHERE scope='user' AND key=?1"),
+            [&no_ref_key],
+        )
+        .unwrap();
+        // 3) 引用在、value_enc 非空 → legacy_incompatible（禁止自动处理）。
+        c.execute(
+            &format!("INSERT INTO {TABLE_SECRETS}(scope,key,secret_ref,hint,value_enc,updated_at)
+                      VALUES('provider',?1,?2,'','deadbeef',1)"),
+            rusqlite::params![legacy_key, format!("provider/{legacy_key}")],
+        )
+        .unwrap();
+
+        let refs_before: String = c
+            .query_row(
+                &format!("SELECT group_concat(scope||'/'||key||':'||value_enc) FROM {TABLE_SECRETS}"),
+                [],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .unwrap()
+            .unwrap_or_default();
+        let kv_before: Option<String> = crate::infra::db::kv_get(&c, "providers").unwrap();
+
+        let changed = reconcile_current_states(&c).unwrap();
+        assert!(changed >= 3, "三种现状都应被登记: {changed}");
+
+        assert_eq!(
+            get_record(&c, &format!("user/{configured_key}")).unwrap().unwrap().state,
+            MigrationState::Completed
+        );
+        assert_eq!(
+            get_record(&c, &format!("user/{no_ref_key}")).unwrap().unwrap().state,
+            MigrationState::Verified
+        );
+        let legacy = get_record(&c, &format!("provider/{legacy_key}"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(legacy.state, MigrationState::LegacyIncompatible);
+        assert_eq!(legacy.last_error, "legacy_value_enc");
+
+        // 只读状态推断：凭据值、引用表与 kv 均不得变化。
+        assert_eq!(
+            get_secret_detailed(&c, "user", &configured_key).unwrap(),
+            configured_value
+        );
+        assert_eq!(
+            get_secret_detailed(&c, "user", &no_ref_key).unwrap(),
+            no_ref_value
+        );
+        let refs_after: String = c
+            .query_row(
+                &format!("SELECT group_concat(scope||'/'||key||':'||value_enc) FROM {TABLE_SECRETS}"),
+                [],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .unwrap()
+            .unwrap_or_default();
+        assert_eq!(refs_before, refs_after, "reconcile 不得修改引用或 value_enc");
+        assert_eq!(crate::infra::db::kv_get(&c, "providers").unwrap(), kv_before);
+    }
+
+    /// 非终态记录代表迁移正在进行，启动 reconcile 不得覆盖。
+    #[test]
+    fn startup_reconcile_preserves_in_progress_record() {
+        let _guard = super::super::secrets::test_lock();
+        let c = conn();
+        let key = format!("p1d-inprogress-{}", unique_key());
+        let r = format!("user/{key}");
+        initialize_state(&c, &r, CredentialKind::UserApiKey, "legacy_kv", MigrationState::InProgress, "", "").unwrap();
+        set_secret(&c, "user", &key, &format!("sk-inprogress-{key}")).unwrap();
+
+        reconcile_current_states(&c).unwrap();
+        let record = get_record(&c, &r).unwrap().unwrap();
+        assert_eq!(record.state, MigrationState::InProgress, "进行中的迁移不得被启动协调覆盖");
         let _ = super::super::secrets::delete_secret(&c, "user", &key);
     }
 }

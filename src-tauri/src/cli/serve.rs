@@ -142,12 +142,9 @@ fn read_cli_key_strict(conn: &rusqlite::Connection) -> AppResult<Option<String>>
 /// （数据库有登记、钥匙串条目丢失）必须走用户重新配置流程，不能静默
 /// 生成一个新 Key 冒充用户的原凭据。
 fn init_cli_key(conn: &rusqlite::Connection) -> AppResult<String> {
-    if crate::config::secrets::is_orphan_reference(conn, CLI_KEY_SCOPE, CLI_KEY_NAME) {
-        return Err(AppError::Secret("missing_credential".into()));
-    }
-    let generated = uuid::Uuid::new_v4().simple().to_string();
-    crate::config::secrets::set_secret(conn, CLI_KEY_SCOPE, CLI_KEY_NAME, &generated)?;
-    Ok(generated)
+    // P1.1-D（F-3）：CLI Key 也走统一决策。曾配置过但凭据丢失时不得静默重建，
+    // 否则旧调用方的 Key 全部失效且用户无从得知。
+    crate::config::keygen::generate_first_time(conn, CLI_KEY_SCOPE, CLI_KEY_NAME)
 }
 
 /// 读取生效的 API 配置。CLI 参数优先于持久化设置。

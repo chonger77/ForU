@@ -491,7 +491,6 @@ mod tests {
     #[test]
     fn repair_registers_missing_reference() {
         let _guard = super::super::secrets::test_lock();
-        if backend_status() != SecretBackend::Keychain { return; }
         let c = conn();
         let key = unique_key();
         let value = format!("sk-repair-{key}");

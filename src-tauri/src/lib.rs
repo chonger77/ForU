@@ -549,6 +549,7 @@ pub fn run() {
             commands::download::download_open_task_dir,
             commands::settings::settings_get,
             commands::settings::settings_set,
+            commands::settings::api_key_generate,
             commands::settings::db_vacuum,
             commands::settings::autostart_enabled,
             commands::settings::autostart_set,

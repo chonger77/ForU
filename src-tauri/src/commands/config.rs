@@ -173,26 +173,39 @@ pub async fn secret_get(
 }
 
 /// 写入敏感凭据（存系统钥匙串，数据库只存引用）。
+/// P1.1-D（F-1）：必须先在 Rust 侧弹出系统原生对话框取得用户授权。
 #[tauri::command]
 pub async fn secret_set(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     scope: String,
     key: String,
     value: String,
 ) -> AppResult<()> {
-    let db = state.db.clone();
-    db::call(&db, move |conn| secrets::set_secret(conn, &scope, &key, &value)).await
+    use crate::config::consent::{self, ConsentPrompter, ConsentRequest, NativeDialogPrompter};
+    let prompter = NativeDialogPrompter::new(app);
+    let request = ConsentRequest::SetSecret {
+        reference: format!("{scope}/{key}"),
+    };
+    let grant = consent::require_consent(&prompter, &request).await?;
+    consent::guarded_set_secret(&state.db, &grant, scope, key, value).await
 }
 
-/// 删除敏感凭据。
+/// 删除敏感凭据。P1.1-D（F-1）：需系统原生对话框授权。
 #[tauri::command]
 pub async fn secret_delete(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     scope: String,
     key: String,
 ) -> AppResult<()> {
-    let db = state.db.clone();
-    db::call(&db, move |conn| secrets::delete_secret(conn, &scope, &key)).await
+    use crate::config::consent::{self, ConsentPrompter, ConsentRequest, NativeDialogPrompter};
+    let prompter = NativeDialogPrompter::new(app);
+    let request = ConsentRequest::DeleteSecret {
+        reference: format!("{scope}/{key}"),
+    };
+    let grant = consent::require_consent(&prompter, &request).await?;
+    consent::guarded_delete_secret(&state.db, &grant, scope, key).await
 }
 
 /// 敏感凭据是否已设置（不返回明文）。
@@ -251,15 +264,18 @@ pub async fn secret_migration_status(
 /// 用户主动重新配置凭据后，确认恢复完成（仅当凭据确实可读）。
 #[tauri::command]
 pub async fn secret_migration_mark_recovered(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     scope: String,
     key: String,
 ) -> AppResult<bool> {
-    let db = state.db.clone();
-    db::call(&db, move |conn| {
-        crate::config::migration::mark_recovered(conn, &scope, &key)
-    })
-    .await
+    use crate::config::consent::{self, ConsentPrompter, ConsentRequest, NativeDialogPrompter};
+    let prompter = NativeDialogPrompter::new(app);
+    let request = ConsentRequest::MarkRecovered {
+        reference: format!("{scope}/{key}"),
+    };
+    let grant = consent::require_consent(&prompter, &request).await?;
+    consent::guarded_mark_recovered(&state.db, &grant, scope, key).await
 }
 
 /// 重新执行一次启动协调（只读推断，不修改凭据）。
@@ -279,13 +295,20 @@ pub async fn secret_integrity_check(
 }
 
 /// 凭据一致性修复（仅处理明确授权且可证明安全的问题）。
+/// P1.1-D（F-1）：除 issue id 显式授权外，还须系统原生对话框确认。
 #[tauri::command]
 pub async fn secret_integrity_repair(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     issue_ids: Vec<String>,
 ) -> AppResult<Vec<crate::config::integrity::RepairResult>> {
-    let db = state.db.clone();
-    db::call(&db, move |conn| crate::config::integrity::repair(conn, &issue_ids)).await
+    use crate::config::consent::{self, ConsentPrompter, ConsentRequest, NativeDialogPrompter};
+    let prompter = NativeDialogPrompter::new(app);
+    let request = ConsentRequest::RepairIntegrity {
+        issue_ids: issue_ids.clone(),
+    };
+    let grant = consent::require_consent(&prompter, &request).await?;
+    consent::guarded_repair_integrity(&state.db, &grant, issue_ids).await
 }
 
 // ===== P1.1-C.4：加密恢复包（用户主动导出/导入） =====
@@ -338,6 +361,55 @@ pub async fn secret_recovery_list(state: State<'_, AppState>) -> AppResult<Vec<R
     .await
 }
 
+/// 恢复包导出核心（可单测）：读取凭据明文仅在内存，加密后写用户选定路径。
+pub(crate) fn recovery_export_core(
+    conn: &rusqlite::Connection,
+    password: &str,
+    path_buf: &std::path::Path,
+) -> AppResult<usize> {
+    use crate::config::recovery::{create_package, serialize_package, CredentialToExport};
+    let _guard = crate::config::migration::migration_lock();
+    let mut creds = Vec::new();
+    // 读取可导出的凭据明文（仅在内存）。
+    for (scope, key, kind) in [
+        ("user", "apiKey", "user_api_key"),
+        ("user", "cliApiKey", "cli_api_key"),
+    ] {
+        if secrets::secret_exists(conn, scope, key) {
+            let value = secrets::get_secret(conn, scope, key)?;
+            creds.push(CredentialToExport {
+                secret_ref: format!("{scope}/{key}"),
+                kind: kind.into(),
+                value,
+            });
+        }
+    }
+    if let Ok(Some(raw)) = crate::infra::db::kv_get(conn, "providers") {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(list) = value.as_array() {
+                for item in list {
+                    if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+                        if secrets::secret_exists(conn, "provider", id) {
+                            let value = secrets::get_secret(conn, "provider", id)?;
+                            creds.push(CredentialToExport {
+                                secret_ref: format!("provider/{id}"),
+                                kind: "provider".into(),
+                                value,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let count = creds.len();
+    let pkg = create_package(&creds, password, env!("CARGO_PKG_VERSION"))?;
+    let bytes = serialize_package(&pkg)?;
+    std::fs::write(path_buf, bytes).map_err(|e| AppError::Io(e.to_string()))?;
+    // 凭据副本在 creds 中随函数结束释放；不缓存、不写日志。
+    Ok(count)
+}
+
 /// 创建加密恢复包并写入用户选定路径。密码只在内存用于派生密钥，不落盘。
 #[tauri::command]
 pub async fn secret_recovery_export(
@@ -347,47 +419,7 @@ pub async fn secret_recovery_export(
 ) -> AppResult<usize> {
     let db = state.db.clone();
     let path_buf = std::path::PathBuf::from(&path);
-    db::call(&db, move |conn| {
-        use crate::config::recovery::{create_package, serialize_package, CredentialToExport};
-        let _guard = crate::config::migration::migration_lock();
-        let mut creds = Vec::new();
-        // 读取可导出的凭据明文（仅在内存）。
-        for (scope, key, kind) in [("user", "apiKey", "user_api_key"), ("user", "cliApiKey", "cli_api_key")] {
-            if secrets::secret_exists(conn, scope, key) {
-                let value = secrets::get_secret(conn, scope, key)?;
-                creds.push(CredentialToExport {
-                    secret_ref: format!("{scope}/{key}"),
-                    kind: kind.into(),
-                    value,
-                });
-            }
-        }
-        if let Ok(Some(raw)) = crate::infra::db::kv_get(conn, "providers") {
-            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) {
-                if let Some(list) = value.as_array() {
-                    for item in list {
-                        if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
-                            if secrets::secret_exists(conn, "provider", id) {
-                                let value = secrets::get_secret(conn, "provider", id)?;
-                                creds.push(CredentialToExport {
-                                    secret_ref: format!("provider/{id}"),
-                                    kind: "provider".into(),
-                                    value,
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let count = creds.len();
-        let pkg = create_package(&creds, &password, env!("CARGO_PKG_VERSION"))?;
-        let bytes = serialize_package(&pkg)?;
-        std::fs::write(&path_buf, bytes).map_err(|e| AppError::Io(e.to_string()))?;
-        // 凭据副本在 creds 中随函数结束释放；不缓存、不写日志。
-        Ok(count)
-    })
-    .await
+    db::call(&db, move |conn| recovery_export_core(conn, &password, &path_buf)).await
 }
 
 /// 恢复结果条目。
@@ -399,6 +431,52 @@ pub struct RecoveryRestoreItem {
     pub detail: String,
 }
 
+/// 恢复包导入核心（可单测）：每条先探测冲突，存在不同有效凭据时不覆盖。
+pub(crate) fn recovery_import_core(
+    conn: &rusqlite::Connection,
+    password: &str,
+    path_buf: &std::path::Path,
+) -> AppResult<Vec<RecoveryRestoreItem>> {
+    use crate::config::recovery::{decrypt_package, parse_package};
+    use crate::config::secrets::SecretErrorKind;
+    let _guard = crate::config::migration::migration_lock();
+    let bytes = std::fs::read(path_buf).map_err(|e| AppError::Io(e.to_string()))?;
+    let pkg = parse_package(&bytes)?;
+    let decrypted = decrypt_package(&pkg, password)?;
+    let mut results = Vec::new();
+    for (secret_ref, _kind, value) in decrypted {
+        let (scope, key) = match secret_ref.split_once('/') {
+            Some(pair) => pair,
+            None => continue,
+        };
+        let mut restored = false;
+        let detail;
+        match secrets::get_secret_detailed(conn, scope, key) {
+            Ok(existing) if existing == value => {
+                detail = "凭据已存在且一致，跳过".into();
+            }
+            Ok(_) => {
+                detail = "目标已存在不同凭据，为保护现有凭据未覆盖".into();
+            }
+            Err(error) if error.kind == SecretErrorKind::NotFound => {
+                secrets::set_secret(conn, scope, key, &value)?;
+                let _ = crate::config::migration::mark_recovered(conn, scope, key);
+                restored = true;
+                detail = "已恢复并校验".into();
+            }
+            Err(error) => {
+                detail = format!("凭据服务状态 {}，未写入", error.kind.as_str());
+            }
+        }
+        results.push(RecoveryRestoreItem {
+            secret_ref,
+            restored,
+            detail,
+        });
+    }
+    Ok(results)
+}
+
 /// 从恢复包导入凭据。每条先探测冲突，存在不同有效凭据时不覆盖。
 #[tauri::command]
 pub async fn secret_recovery_import(
@@ -408,43 +486,7 @@ pub async fn secret_recovery_import(
 ) -> AppResult<Vec<RecoveryRestoreItem>> {
     let db = state.db.clone();
     let path_buf = std::path::PathBuf::from(&path);
-    db::call(&db, move |conn| {
-        use crate::config::recovery::{decrypt_package, parse_package};
-        use crate::config::secrets::SecretErrorKind;
-        let _guard = crate::config::migration::migration_lock();
-        let bytes = std::fs::read(&path_buf).map_err(|e| AppError::Io(e.to_string()))?;
-        let pkg = parse_package(&bytes)?;
-        let decrypted = decrypt_package(&pkg, &password)?;
-        let mut results = Vec::new();
-        for (secret_ref, _kind, value) in decrypted {
-            let (scope, key) = match secret_ref.split_once('/') {
-                Some(pair) => pair,
-                None => continue,
-            };
-            let mut restored = false;
-            let detail;
-            match secrets::get_secret_detailed(conn, scope, key) {
-                Ok(existing) if existing == value => {
-                    detail = "凭据已存在且一致，跳过".into();
-                }
-                Ok(_) => {
-                    detail = "目标已存在不同凭据，为保护现有凭据未覆盖".into();
-                }
-                Err(error) if error.kind == SecretErrorKind::NotFound => {
-                    secrets::set_secret(conn, scope, key, &value)?;
-                    let _ = crate::config::migration::mark_recovered(conn, scope, key);
-                    restored = true;
-                    detail = "已恢复并校验".into();
-                }
-                Err(error) => {
-                    detail = format!("凭据服务状态 {}，未写入", error.kind.as_str());
-                }
-            }
-            results.push(RecoveryRestoreItem { secret_ref, restored, detail });
-        }
-        Ok(results)
-    })
-    .await
+    db::call(&db, move |conn| recovery_import_core(conn, &password, &path_buf)).await
 }
 
 
@@ -509,5 +551,224 @@ mod tests {
         ];
         let text = format_validation(&errors);
         assert!(text.contains('；'), "多个错误应合并展示: {text}");
+    }
+
+    // ===== P1.1-D：恢复包 IPC 核心函数的合成数据行为测试 =====
+    // 全部使用内存凭据后端 + 临时文件，不读取真实数据库、不触碰真实 Keychain。
+
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn synthetic_conn() -> rusqlite::Connection {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::infra::migrations::run(&mut conn).unwrap();
+        conn
+    }
+
+    fn unique_tag() -> String {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        format!(
+            "{}-{}",
+            crate::infra::fsutil::now_ms(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        )
+    }
+
+    fn temp_package_path(tag: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "foru-p1.1d-recovery-{}-{}-{}.json",
+            std::process::id(),
+            unique_tag(),
+            tag
+        ));
+        // 只删除本测试自己生成的临时路径；不存在时无需处理。
+        let _ = std::fs::remove_file(&path);
+        path
+    }
+
+    #[test]
+    fn recovery_export_core_writes_encrypted_package_without_plaintext() {
+        let _guard = secrets::test_lock();
+        let conn = synthetic_conn();
+        let user_key = format!("sk-export-user-{}", unique_tag());
+        let cli_key = format!("cli-export-{}", unique_tag());
+        let provider_id = format!("p1d-provider-{}", unique_tag());
+        let provider_key = format!("sk-export-provider-{}", unique_tag());
+        secrets::set_secret(&conn, "user", "apiKey", &user_key).unwrap();
+        secrets::set_secret(&conn, "user", "cliApiKey", &cli_key).unwrap();
+        secrets::set_secret(&conn, "provider", &provider_id, &provider_key).unwrap();
+        crate::infra::db::kv_set(
+            &conn,
+            "providers",
+            &serde_json::json!([{ "id": provider_id, "name": "synthetic" }]).to_string(),
+        )
+        .unwrap();
+
+        let path = temp_package_path("export");
+        let count = recovery_export_core(&conn, "correct-password", &path).unwrap();
+        assert_eq!(count, 3, "应导出 user / cli / provider 三类凭据");
+
+        let bytes = std::fs::read(&path).unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        for plaintext in [&user_key, &cli_key, &provider_key] {
+            assert!(!text.contains(plaintext), "恢复包不得包含明文凭据");
+        }
+        let pkg = crate::config::recovery::parse_package(&bytes).unwrap();
+        let decrypted = crate::config::recovery::decrypt_package(&pkg, "correct-password").unwrap();
+        assert_eq!(decrypted.len(), 3);
+        let refs: Vec<&str> = decrypted.iter().map(|item| item.0.as_str()).collect();
+        assert!(refs.contains(&"user/apiKey"));
+        assert!(refs.contains(&"user/cliApiKey"));
+        assert!(refs.contains(&format!("provider/{provider_id}").as_str()));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn recovery_import_core_restores_into_clean_target() {
+        let _guard = secrets::test_lock();
+        let source = synthetic_conn();
+        let user_key = format!("sk-import-user-{}", unique_tag());
+        let cli_key = format!("cli-import-{}", unique_tag());
+        secrets::set_secret(&source, "user", "apiKey", &user_key).unwrap();
+        secrets::set_secret(&source, "user", "cliApiKey", &cli_key).unwrap();
+        let path = temp_package_path("clean-import");
+        recovery_export_core(&source, "correct-password", &path).unwrap();
+
+        let target = synthetic_conn();
+        // 测试凭据后端是进程内共享的：先把源端写入的值从全局测试存储清掉，
+        // 模拟「另一台设备上的干净目标」。
+        let _ = secrets::delete_secret(&target, "user", "apiKey");
+        let _ = secrets::delete_secret(&target, "user", "cliApiKey");
+        // 模拟"此前已登记需恢复"的凭据：导入成功后应被推进为 completed。
+        crate::config::migration::initialize_state(
+            &target,
+            "user/apiKey",
+            crate::config::migration::CredentialKind::UserApiKey,
+            "recovery_package",
+            crate::config::migration::MigrationState::RecoveryRequired,
+            "missing_credential",
+            "",
+        )
+        .unwrap();
+        let results = recovery_import_core(&target, "correct-password", &path).unwrap();
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().all(|item| item.restored), "干净目标应全部恢复");
+        assert_eq!(
+            secrets::get_secret(&target, "user", "apiKey").unwrap(),
+            user_key
+        );
+        assert_eq!(
+            secrets::get_secret(&target, "user", "cliApiKey").unwrap(),
+            cli_key
+        );
+        let record = crate::config::migration::get_record(&target, "user/apiKey")
+            .unwrap()
+            .expect("恢复后应留下迁移记录");
+        assert_eq!(record.state, crate::config::migration::MigrationState::Completed);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn recovery_import_core_never_overwrites_existing_credential() {
+        let _guard = secrets::test_lock();
+        let source = synthetic_conn();
+        let api_a = format!("sk-source-api-{}", unique_tag());
+        let cli_b = format!("cli-source-{}", unique_tag());
+        let provider_c = format!("sk-source-provider-{}", unique_tag());
+        let provider_id = format!("p1d-conflict-{}", unique_tag());
+        secrets::set_secret(&source, "user", "apiKey", &api_a).unwrap();
+        secrets::set_secret(&source, "user", "cliApiKey", &cli_b).unwrap();
+        secrets::set_secret(&source, "provider", &provider_id, &provider_c).unwrap();
+        crate::infra::db::kv_set(
+            &source,
+            "providers",
+            &serde_json::json!([{ "id": provider_id }]).to_string(),
+        )
+        .unwrap();
+        let path = temp_package_path("conflict");
+        recovery_export_core(&source, "correct-password", &path).unwrap();
+
+        let target = synthetic_conn();
+        let api_existing = format!("sk-existing-api-{}", unique_tag());
+        secrets::set_secret(&target, "user", "apiKey", &api_existing).unwrap();
+        secrets::set_secret(&target, "user", "cliApiKey", &cli_b).unwrap();
+        // provider 在源端写入后仍留在共享测试存储中，清掉以模拟目标端缺失。
+        let _ = secrets::delete_secret(&target, "provider", &provider_id);
+
+        let results = recovery_import_core(&target, "correct-password", &path).unwrap();
+        assert_eq!(results.len(), 3);
+        let api_result = results
+            .iter()
+            .find(|item| item.secret_ref == "user/apiKey")
+            .unwrap();
+        assert!(!api_result.restored);
+        assert!(api_result.detail.contains("未覆盖"));
+        assert_eq!(
+            secrets::get_secret(&target, "user", "apiKey").unwrap(),
+            api_existing,
+            "不同凭据绝不能被恢复包覆盖"
+        );
+
+        let cli_result = results
+            .iter()
+            .find(|item| item.secret_ref == "user/cliApiKey")
+            .unwrap();
+        assert!(!cli_result.restored);
+        assert!(cli_result.detail.contains("一致"));
+        assert_eq!(
+            secrets::get_secret(&target, "user", "cliApiKey").unwrap(),
+            cli_b
+        );
+
+        let provider_result = results
+            .iter()
+            .find(|item| item.secret_ref == format!("provider/{provider_id}"))
+            .unwrap();
+        assert!(provider_result.restored, "缺失的目标应允许恢复");
+        assert_eq!(
+            secrets::get_secret(&target, "provider", &provider_id).unwrap(),
+            provider_c
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn recovery_core_rejects_wrong_password_and_short_password() {
+        let _guard = secrets::test_lock();
+        let source = synthetic_conn();
+        secrets::set_secret(
+            &source,
+            "user",
+            "apiKey",
+            &format!("sk-password-test-{}", unique_tag()),
+        )
+        .unwrap();
+        let path = temp_package_path("password");
+        recovery_export_core(&source, "correct-password", &path).unwrap();
+
+        let target = synthetic_conn();
+        // 共享测试存储中仍有源端值；清掉后才能真正验证「密码错误不写入」。
+        let _ = secrets::delete_secret(&target, "user", "apiKey");
+        let wrong = recovery_import_core(&target, "wrong-password", &path).unwrap_err();
+        assert!(
+            wrong
+                .message()
+                .contains(crate::config::recovery::RecoveryError::InvalidPasswordOrTampered.as_str()),
+            "错误密码必须被明确拒绝: {}",
+            wrong.message()
+        );
+        assert!(
+            !secrets::secret_exists(&target, "user", "apiKey"),
+            "密码错误时不得写入任何凭据"
+        );
+
+        let short = recovery_export_core(&source, "short", &path).unwrap_err();
+        assert!(short.message().contains(
+            crate::config::recovery::RecoveryError::PasswordTooShort.as_str()
+        ));
+
+        let _ = std::fs::remove_file(&path);
     }
 }

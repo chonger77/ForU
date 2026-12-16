@@ -1022,16 +1022,37 @@ export function SettingsView() {
                       <input className="input mono" aria-label="API 端口" type="number" value={settings.apiPort}
                         onChange={(event) => update({ apiPort: Math.max(1024, Math.min(65535, Number(event.target.value) || 13300)) })} />
                     </Field>
-                    <Field label="API Key" hint="仅显示掩码；点击「复制」时才从系统钥匙串读取真实 Key。此 Key 用于本机 127.0.0.1 服务，不是云端账号密钥。">
+                    <Field label="API Key" hint="仅显示掩码；点击「复制」时才从系统钥匙串读取真实 Key。首次使用需显式生成；已有 Key 不会被覆盖。">
                       <div className="embed-config">
-                        <input className="input mono" readOnly aria-label="API Key" value={settings.apiKey} placeholder="保存后自动生成" />
-                        <Button variant="outline" disabled={!settings.apiKey}
-                          onClick={() => void configClient.secretGet('user', 'apiKey')
-                            .then((key) => navigator.clipboard.writeText(key))
-                            .then(() => toast('success', 'API Key 已复制'))
-                            .catch(() => toast('error', '读取或复制失败，请确认系统凭据可用'))}>
-                          <CopyIcon size={14} />复制
-                        </Button>
+                        <input className="input mono" readOnly aria-label="API Key" value={settings.apiKey} placeholder={settings.apiKey ? '' : '尚未设置 — 请点击「生成 Key」'} />
+                        {settings.apiKey ? (
+                          <Button variant="outline"
+                            onClick={() => void configClient.secretGet('user', 'apiKey')
+                              .then((key) => navigator.clipboard.writeText(key))
+                              .then(() => toast('success', 'API Key 已复制'))
+                              .catch(() => toast('error', '读取或复制失败，请确认系统凭据可用'))}>
+                            <CopyIcon size={14} />复制
+                          </Button>
+                        ) : (
+                          <Button variant="outline"
+                            onClick={() => void configClient.apiKeyGenerate()
+                              .then(async (key) => {
+                                await navigator.clipboard.writeText(key)
+                                await load()
+                                toast('success', 'API Key 已生成并复制到剪贴板')
+                              })
+                              .catch((error: unknown) => {
+                                const code = String(error)
+                                const hint = code.includes('missing_credential')
+                                  ? '凭据曾配置但已丢失，请在下方「凭据与恢复」中处理'
+                                  : code.includes('prior_configuration_exists')
+                                    ? '检测到曾配置记录，请用恢复包恢复，避免旧客户端失效'
+                                    : '生成失败，请确认系统凭据服务可用'
+                                toast('error', hint)
+                              })}>
+                            生成 Key
+                          </Button>
+                        )}
                       </div>
                     </Field>
                     <Field label="模型名称" hint="可直接复制到 Cline / Cursor 等客户端的 Model 字段；未加载模型时显示已选模型。">

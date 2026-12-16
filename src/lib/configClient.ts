@@ -162,6 +162,14 @@ export const configClient = {
   secretExists: (scope: string, key: string): Promise<boolean> =>
     invoke<boolean>('secret_exists', { scope, key }),
 
+  /**
+   * P1.1-D（F-3）：显式首次生成 API Key。
+   * 后端会在系统原生对话框中请求用户授权，且只在「从未配置过」时生成；
+   * 已有 Key / 孤儿引用 / 曾配置 / 损坏 / 后端不可用一律拒绝。
+   * 返回生成的新 Key 明文，仅在本次内存中用于展示/复制，不得持久化。
+   */
+  apiKeyGenerate: (): Promise<string> => invoke<string>('api_key_generate'),
+
   /** 当前凭据存储后端。 */
   secretBackend: (): Promise<SecretBackend> =>
     invoke<SecretBackend>('secret_backend'),

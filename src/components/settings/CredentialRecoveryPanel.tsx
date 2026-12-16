@@ -38,6 +38,21 @@ const MIGRATION_LABEL: Record<string, string> = {
   legacy_incompatible: '旧数据不兼容',
 }
 
+/** 状态到用户可见文案的纯映射（导出供测试直接验证，不依赖 DOM）。 */
+export function credentialStatusLabel(status: SecretStatus) {
+  return STATUS_LABEL[status]
+}
+
+/** 只有"凭据丢失"与"凭据损坏"才提示用户重新配置，绝不自动恢复。 */
+export function needsCredentialRecovery(status: SecretStatus | null) {
+  return status === 'missing_credential' || status === 'corrupted'
+}
+
+/** 未知状态原样显示，避免把迁移状态吞掉。 */
+export function credentialMigrationLabel(state: string) {
+  return MIGRATION_LABEL[state] ?? state
+}
+
 /** 单个凭据的状态行。 */
 function CredentialRow({ secretRef, label }: { secretRef: string; label: string }) {
   const [status, setStatus] = useState<SecretStatus | null>(null)
@@ -60,8 +75,8 @@ function CredentialRow({ secretRef, label }: { secretRef: string; label: string 
 
   useEffect(refresh, [secretRef])
 
-  const info = status ? STATUS_LABEL[status] : null
-  const needsRecovery = status === 'missing_credential' || status === 'corrupted'
+  const info = status ? credentialStatusLabel(status) : null
+  const needsRecovery = needsCredentialRecovery(status)
 
   return (
     <div className="cred-row">
@@ -74,7 +89,7 @@ function CredentialRow({ secretRef, label }: { secretRef: string; label: string 
       </div>
       {migration ? (
         <div className="cred-row__meta">
-          迁移状态：{MIGRATION_LABEL[migration.state] ?? migration.state}
+          迁移状态：{credentialMigrationLabel(migration.state)}
           {migration.lastError ? ` · ${migration.lastError}` : ''}
         </div>
       ) : null}
@@ -266,7 +281,7 @@ export function CredentialRecoveryPanel() {
           <h3>迁移记录</h3>
           {migrations.map((m) => (
             <div className="cred-row__meta" key={m.secretRef}>
-              <span className="mono">{m.secretRef}</span>：{MIGRATION_LABEL[m.state] ?? m.state}
+              <span className="mono">{m.secretRef}</span>：{credentialMigrationLabel(m.state)}
             </div>
           ))}
         </div>

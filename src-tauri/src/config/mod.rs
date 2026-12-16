@@ -10,8 +10,12 @@
 //! - `migration`：凭据迁移状态机（P1.1-C），独立于 user_version 追踪进度。
 //! - `integrity`：凭据一致性诊断与受限修复（P1.1-C.5）。
 //! - `recovery`：用户主动导出的加密凭据恢复包（P1.1-C.4）。
+//! - `consent`：敏感凭据操作的后端授权边界（P1.1-D / F-1）。
+//! - `keygen`：API Key 首次生成的显式决策（P1.1-D / F-3）。
 
+pub mod consent;
 pub mod integrity;
+pub mod keygen;
 pub mod migration;
 pub mod recovery;
 pub mod schema;

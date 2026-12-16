@@ -22,6 +22,11 @@ pub enum AppError {
     /// 仅 not_found 允许按业务规则触发「首次生成」。
     #[error("凭据错误: {0}")]
     Secret(String),
+    /// 用户对一次敏感凭据操作未授权 / 拒绝授权（P1.1-D F-1）。
+    /// 与 Secret 的 permission_denied（系统钥匙串拒绝）区分：这里是应用层的
+    /// 原生对话框确认结果，前端可据此给出明确提示，且绝不自动重试。
+    #[error("操作未授权: {0}")]
+    PermissionDenied(String),
     #[error("下载错误: {0}")]
     Download(String),
     #[error("生成已取消")]
@@ -41,6 +46,7 @@ impl AppError {
             AppError::Engine(_) => "engine",
             AppError::Config(_) => "config",
             AppError::Secret(_) => "secret",
+            AppError::PermissionDenied(_) => "permission_denied",
             AppError::Download(_) => "download",
             AppError::Cancelled => "cancelled",
             AppError::Paused => "paused",
