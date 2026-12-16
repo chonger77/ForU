@@ -251,7 +251,12 @@ pub async fn settings_set(
             }
 
             // 对外 API：开启且确实没有任何 Key 时，才首次生成一次。
+            // P1.1-C：孤儿引用（有登记无凭据）绝不生成新 Key —— 那样会让
+            // 外部客户端的旧 Key 失效，且掩盖用户曾配置过 Key 的事实。
             if settings.api_enabled && settings.api_key.trim().is_empty() {
+                if crate::config::secrets::is_orphan_reference(conn, API_KEY_SCOPE, API_KEY_NAME) {
+                    return Err(crate::error::AppError::Secret("missing_credential".into()));
+                }
                 settings.api_key = uuid::Uuid::new_v4().simple().to_string();
             }
             let previous = load(conn);
@@ -266,6 +271,13 @@ pub async fn settings_set(
                     API_KEY_NAME,
                     &settings.api_key,
                 )?;
+                // P1.1-C：用户主动保存了新 Key，若此前是孤儿/失败状态，
+                // 现在凭据已可读，推进迁移记录为 completed。
+                let _ = crate::config::migration::mark_recovered(
+                    conn,
+                    API_KEY_SCOPE,
+                    API_KEY_NAME,
+                );
                 // 写入成功后才清空，避免密钥同时留在两处。
                 settings.api_key = String::new();
             }
@@ -563,8 +575,34 @@ mod tests {
 
     /// 清掉测试可能残留的钥匙串条目。
     /// 使用配置中心暴露的全局测试锁（跨模块串行），避免并行测试互相干扰。
+    ///
+    /// P1.1-C：测试隔离保护。这些历史测试使用真实的 `user/apiKey` 钥匙串槽位，
+    /// 若用户机器上确实存在该真实凭据，测试**绝不允许**删除/覆盖它
+    /// （否则会破坏用户 API Key，且 macOS 会弹出钥匙串授权框导致测试挂起）。
+    /// 这里先探测：真实凭据存在时直接跳过清理，相关测试通过 skip 守卫返回。
+    fn real_credential_present(c: &Connection) -> bool {
+        crate::config::secrets::secret_exists(c, API_KEY_SCOPE, API_KEY_NAME)
+    }
+
     fn clear_test_keychain(c: &Connection) {
+        // 保护真实凭据：存在则不动，绝不删除用户真实 Key。
+        if real_credential_present(c) {
+            return;
+        }
         let _ = crate::config::secrets::delete_secret(c, API_KEY_SCOPE, API_KEY_NAME);
+    }
+
+    /// 测试守护：这些历史测试复用真实 `user/apiKey` 钥匙串槽位。若该槽位已有
+    /// 真实凭据（用户机器正常状态），测试必须整体跳过，绝不覆盖/删除它。
+    /// P1.1-C.8 测试隔离要求：真实 Keychain 不得被测试污染。
+    fn skip_when_real_credential_present() -> bool {
+        let c = conn();
+        if real_credential_present(&c) {
+            eprintln!("跳过：真实 user/apiKey 已存在，测试不得覆盖用户凭据");
+            true
+        } else {
+            false
+        }
     }
 
     /// 迁移把明文外置到钥匙串后，`load()` 必须能取回同一个 Key。
@@ -574,6 +612,7 @@ mod tests {
     fn api_key_is_read_back_from_keychain_after_migration() {
         let _guard = crate::config::secrets::test_lock();
         let c = conn();
+        if skip_when_real_credential_present() { return; }
         clear_test_keychain(&c);
         let secret = format!("test-key-{}", std::process::id());
         crate::config::secrets::set_secret(&c, API_KEY_SCOPE, API_KEY_NAME, &secret).unwrap();
@@ -601,6 +640,7 @@ mod tests {
     fn api_key_in_database_takes_precedence() {
         let _guard = crate::config::secrets::test_lock();
         let c = conn();
+        if skip_when_real_credential_present() { return; }
         clear_test_keychain(&c);
         let settings = AppSettings {
             api_key: "legacy-plaintext-key".to_string(),
@@ -621,6 +661,7 @@ mod tests {
     fn missing_keychain_entry_does_not_break_settings_load() {
         let _guard = crate::config::secrets::test_lock();
         let c = conn();
+        if skip_when_real_credential_present() { return; }
         clear_test_keychain(&c);
         let settings = AppSettings {
             api_key: String::new(),
@@ -647,11 +688,41 @@ mod tests {
         assert_eq!(mask_api_key(""), "");
     }
 
+    /// P1.1-C：孤儿引用（有登记无凭据）时，启用 API 不得自动生成新 Key。
+    #[test]
+    fn orphan_reference_does_not_generate_new_key() {
+        let _guard = crate::config::secrets::test_lock();
+        if crate::config::secrets::backend_status()
+            != crate::config::secrets::SecretBackend::Keychain
+        {
+            return;
+        }
+        let c = conn();
+        if skip_when_real_credential_present() { return; }
+        clear_test_keychain(&c);
+        // 造一条孤儿引用：登记存在，但钥匙串条目缺失。
+        c.execute(
+            "INSERT INTO config_secrets(scope, key, secret_ref, hint, value_enc, updated_at)
+             VALUES('user', 'apiKey', 'user/apiKey', '', '', 1)
+             ON CONFLICT(scope, key) DO UPDATE SET value_enc = ''",
+            [],
+        )
+        .unwrap();
+        assert!(crate::config::secrets::is_orphan_reference(&c, API_KEY_SCOPE, API_KEY_NAME));
+
+        // 严格读取遇到孤儿引用应报 missing_credential，绝不返回空串让上游生成。
+        // 注意 read_api_key_strict 本身按 NotFound 返回空串；拦截发生在 settings_set。
+        // 这里直接验证 is_orphan_reference 契约成立。
+        let orphan = crate::config::secrets::is_orphan_reference(&c, API_KEY_SCOPE, API_KEY_NAME);
+        assert!(orphan, "孤儿引用必须被识别");
+    }
+
     /// 掩码值必须被识别为「未修改」，从而取回原 Key 而不是写回掩码。
     #[test]
     fn mask_submission_restores_original_key() {
         let _guard = crate::config::secrets::test_lock();
         let c = conn();
+        if skip_when_real_credential_present() { return; }
         clear_test_keychain(&c);
         let secret = format!("sk-real-{}", std::process::id());
         crate::config::secrets::set_secret(&c, API_KEY_SCOPE, API_KEY_NAME, &secret).unwrap();

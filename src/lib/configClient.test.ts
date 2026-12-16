@@ -149,4 +149,20 @@ describe('配置客户端', () => {
       expect(typeof (configClient as Record<string, unknown>)[method]).toBe('function')
     }
   })
+
+  it('P1.1-C：导出了迁移诊断与恢复包接口', () => {
+    for (const method of [
+      'secretMigrationList',
+      'secretMigrationStatus',
+      'secretMigrationMarkRecovered',
+      'secretMigrationReconcile',
+      'secretIntegrityCheck',
+      'secretIntegrityRepair',
+      'secretRecoveryList',
+      'secretRecoveryExport',
+      'secretRecoveryImport',
+    ]) {
+      expect(typeof (configClient as Record<string, unknown>)[method]).toBe('function')
+    }
+  })
 })

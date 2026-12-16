@@ -88,3 +88,7 @@ libc = "0.2"
 #   Linux  → Secret Service (zbus / D-Bus)
 # P1.1-B 起不再有任何本地加密降级路径；后端不可用时明确报错。
 keyring = "=4.2.0"
+# P1.1-C 恢复包：ring 已在依赖树（rustls/reqwest 传递依赖，0.17.14），
+# 显式声明以使用其经过审查的 PBKDF2-HMAC-SHA256 + AES-256-GCM + CSPRNG。
+# 不引入任何新密码学依赖，不自制加密算法。
+ring = "0.17.14"

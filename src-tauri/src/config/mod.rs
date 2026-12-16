@@ -7,7 +7,13 @@
 //! - `schema`：参数定义的**唯一权威来源**（Rust 侧），前端 TS 类型由它生成。
 //! - `service`：配置读写、校验、分层解析、历史与导入导出。
 //! - `secrets`：敏感凭据存系统钥匙串，数据库只存引用。
+//! - `migration`：凭据迁移状态机（P1.1-C），独立于 user_version 追踪进度。
+//! - `integrity`：凭据一致性诊断与受限修复（P1.1-C.5）。
+//! - `recovery`：用户主动导出的加密凭据恢复包（P1.1-C.4）。
 
+pub mod integrity;
+pub mod migration;
+pub mod recovery;
 pub mod schema;
 pub mod secrets;
 pub mod service;

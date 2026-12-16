@@ -441,6 +441,12 @@ pub fn secret_exists(conn: &Connection, scope: &str, key: &str) -> bool {
     matches!(secret_status(conn, scope, key), SecretStatus::Configured)
 }
 
+/// 是否为孤儿引用：数据库有引用登记，但钥匙串凭据缺失。
+/// 状态机据此禁止「自动生成新 Key 覆盖用户旧凭据」。
+pub fn is_orphan_reference(conn: &Connection, scope: &str, key: &str) -> bool {
+    matches!(secret_status(conn, scope, key), SecretStatus::MissingCredential)
+}
+
 /// 凭据的掩码提示（只显示首尾各 1 位）。
 pub fn mask_hint(value: &str) -> String {
     let trimmed = value.trim();

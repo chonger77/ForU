@@ -137,7 +137,14 @@ fn read_cli_key_strict(conn: &rusqlite::Connection) -> AppResult<Option<String>>
 }
 
 /// 首次初始化 CLI Key：生成并写入 Secret Service（不写 KV）。
+///
+/// P1.1-C：只有「确无凭据、也无孤儿引用」时才允许首次生成。孤儿引用
+/// （数据库有登记、钥匙串条目丢失）必须走用户重新配置流程，不能静默
+/// 生成一个新 Key 冒充用户的原凭据。
 fn init_cli_key(conn: &rusqlite::Connection) -> AppResult<String> {
+    if crate::config::secrets::is_orphan_reference(conn, CLI_KEY_SCOPE, CLI_KEY_NAME) {
+        return Err(AppError::Secret("missing_credential".into()));
+    }
     let generated = uuid::Uuid::new_v4().simple().to_string();
     crate::config::secrets::set_secret(conn, CLI_KEY_SCOPE, CLI_KEY_NAME, &generated)?;
     Ok(generated)

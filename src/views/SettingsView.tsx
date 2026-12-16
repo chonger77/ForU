@@ -31,6 +31,7 @@ import { RoleSelector } from '../components/chat/RoleSelector'
 import { McpServersPanel } from '../components/settings/McpServersPanel'
 import { LspServersPanel } from '../components/settings/LspServersPanel'
 import { LaunchArgsEditor } from '../components/settings/LaunchArgsEditor'
+import { CredentialRecoveryPanel } from '../components/settings/CredentialRecoveryPanel'
 import { ROLE_PRESETS } from '../lib/roles'
 
 type Category = 'general' | 'appearance' | 'model' | 'service' | 'chat' | 'agent' | 'advanced'
@@ -985,6 +986,10 @@ export function SettingsView() {
                     </details>
                   </>
                 ) : <div className="panel-empty">正在读取硬件信息…</div>}
+              </SettingsSection>
+
+              <SettingsSection title="凭据与恢复" desc="系统钥匙串中的密钥状态、一致性诊断与加密恢复包。">
+                <CredentialRecoveryPanel />
               </SettingsSection>
 
               <SettingsSection title="嵌入模型" desc="预留配置。当前附件检索使用本机词法检索，不会调用此模型。"

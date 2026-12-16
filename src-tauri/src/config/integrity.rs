@@ -1,0 +1,517 @@
+//! 凭据一致性诊断与安全修复（P1.1-C.5）。
+//!
+//! - `check` **只读**：不修改任何凭据、引用或状态，覆盖 10 类一致性问题。
+//! - `repair` 必须**明确授权**（调用方传入要修复的 issue id），且只处理
+//!   能够证明安全的情况；不确定的问题一律交给用户，绝不自动删除未知
+//!   Keychain 条目或覆盖未知凭据。
+//! - 所有对外返回**不含明文**，只含引用名、状态与错误码。
+
+use std::collections::{HashMap, HashSet};
+
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+
+use crate::error::{AppResult, AppError};
+use crate::infra::fsutil::now_ms;
+
+use super::migration::{list_records, CredentialKind, MigrationState};
+use super::secrets::{
+    backend_status, get_secret_detailed, mask_hint, secret_status, set_secret,
+    SecretBackend, SecretStatus,
+};
+use super::service::TABLE_SECRETS;
+
+/// 一致性问题类别。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntegrityIssueKind {
+    /// 1. 有引用、无凭据（孤儿引用）。
+    OrphanReference,
+    /// 2. 有凭据、无引用。
+    CredentialWithoutReference,
+    /// 3. 多个引用指向同一凭据名。
+    DuplicateReference,
+    /// 4. 引用格式无效。
+    InvalidReference,
+    /// 5. 凭据状态损坏（非空但无法读取）。
+    CorruptedCredential,
+    /// 6. 后端不可用。
+    BackendUnavailable,
+    /// 7. Provider 已删除但凭据/引用仍存在。
+    StaleProviderCredential,
+    /// 8. 迁移状态未完成（非终态）。
+    MigrationIncomplete,
+    /// 9. 数据库与钥匙串状态不一致。
+    DbKeychainMismatch,
+    /// 10. 旧版密文残留（legacy_incompatible）。
+    LegacyIncompatible,
+}
+
+impl IntegrityIssueKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OrphanReference => "orphan_reference",
+            Self::CredentialWithoutReference => "credential_without_reference",
+            Self::DuplicateReference => "duplicate_reference",
+            Self::InvalidReference => "invalid_reference",
+            Self::CorruptedCredential => "corrupted_credential",
+            Self::BackendUnavailable => "backend_unavailable",
+            Self::StaleProviderCredential => "stale_provider_credential",
+            Self::MigrationIncomplete => "migration_incomplete",
+            Self::DbKeychainMismatch => "db_keychain_mismatch",
+            Self::LegacyIncompatible => "legacy_incompatible",
+        }
+    }
+
+    /// 是否可以自动修复（仅在能够证明安全时）。
+    pub fn auto_repairable(self) -> bool {
+        // 目前只有「有凭据无引用」可安全自动修复：凭据是真值，补登记引用
+        // 不会覆盖任何用户数据，也不会生成新 Key。其余均需用户确认。
+        matches!(self, Self::CredentialWithoutReference)
+    }
+}
+
+/// 一条一致性问题（对外展示，不含明文）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IntegrityIssue {
+    /// 稳定 id，供 repair 精确指定（如 `orphan_reference:user/apiKey`）。
+    pub id: String,
+    pub kind: IntegrityIssueKind,
+    /// 凭据引用（scope/key），不含明文。
+    pub secret_ref: String,
+    pub detail: String,
+    /// 该问题是否可由系统安全自动修复。
+    pub auto_repairable: bool,
+}
+
+/// 完整诊断报告。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IntegrityReport {
+    pub checked_at: i64,
+    pub backend: String,
+    /// 引用的凭据总数（config_secrets 行数）。
+    pub reference_count: usize,
+    pub issues: Vec<IntegrityIssue>,
+    pub healthy: bool,
+}
+
+/// 修复结果。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepairResult {
+    pub issue_id: String,
+    pub repaired: bool,
+    pub message: String,
+}
+
+fn issue_id(kind: IntegrityIssueKind, secret_ref: &str) -> String {
+    format!("{}:{}", kind.as_str(), secret_ref)
+}
+
+/// 只读诊断：覆盖任务要求的 10 类检查。不修改任何数据。
+pub fn check(conn: &Connection) -> AppResult<IntegrityReport> {
+    let checked_at = now_ms();
+    let backend = match backend_status() {
+        SecretBackend::Keychain => "keychain",
+        SecretBackend::Unavailable => "unavailable",
+    };
+    let mut issues: Vec<IntegrityIssue> = Vec::new();
+
+    // 收集 config_secrets 全部引用。
+    let mut refs: Vec<(String, String, String, i64)> = Vec::new(); // scope,key,secret_ref,enc_len
+    {
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT scope, key, secret_ref, length(COALESCE(value_enc,'')) FROM {TABLE_SECRETS} ORDER BY scope, key"
+            ))
+            .map_err(|e| AppError::Db(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })
+            .map_err(|e| AppError::Db(e.to_string()))?;
+        for row in rows {
+            refs.push(row.map_err(|e| AppError::Db(e.to_string()))?);
+        }
+    }
+
+    if backend == "unavailable" {
+        issues.push(IntegrityIssue {
+            id: issue_id(IntegrityIssueKind::BackendUnavailable, "*"),
+            kind: IntegrityIssueKind::BackendUnavailable,
+            secret_ref: "*".into(),
+            detail: "系统凭据服务当前不可用，无法读取或保存密钥".into(),
+            auto_repairable: false,
+        });
+    }
+
+    // 检查 1/3/4/5/9/10：孤儿、重复、无效、损坏、不一致、旧密文。
+    let mut ref_names: HashMap<String, usize> = HashMap::new();
+    for (scope, key, secret_ref, enc_len) in &refs {
+        *ref_names.entry(secret_ref.clone()).or_insert(0) += 1;
+
+        // 4. 无效引用：secret_ref 应为 scope/key。
+        let expected = format!("{scope}/{key}");
+        if secret_ref != &expected {
+            issues.push(IntegrityIssue {
+                id: issue_id(IntegrityIssueKind::InvalidReference, secret_ref),
+                kind: IntegrityIssueKind::InvalidReference,
+                secret_ref: secret_ref.clone(),
+                detail: format!("引用名与作用域不匹配，应为 {expected}"),
+                auto_repairable: false,
+            });
+        }
+
+        // 10. 旧版密文残留。
+        if *enc_len > 0 {
+            issues.push(IntegrityIssue {
+                id: issue_id(IntegrityIssueKind::LegacyIncompatible, secret_ref),
+                kind: IntegrityIssueKind::LegacyIncompatible,
+                secret_ref: secret_ref.clone(),
+                detail: "检测到旧版 value_enc 密文，禁止自动处理，需用户确认".into(),
+                auto_repairable: false,
+            });
+        }
+
+        // 1/5/9：凭据状态。
+        if backend == "keychain" {
+            match secret_status(conn, scope, key) {
+                SecretStatus::MissingCredential => {
+                    issues.push(IntegrityIssue {
+                        id: issue_id(IntegrityIssueKind::OrphanReference, secret_ref),
+                        kind: IntegrityIssueKind::OrphanReference,
+                        secret_ref: secret_ref.clone(),
+                        detail: "数据库有引用登记，但凭据不存在（需重新配置，不会自动生成）".into(),
+                        auto_repairable: false,
+                    });
+                }
+                SecretStatus::Corrupted => {
+                    issues.push(IntegrityIssue {
+                        id: issue_id(IntegrityIssueKind::CorruptedCredential, secret_ref),
+                        kind: IntegrityIssueKind::CorruptedCredential,
+                        secret_ref: secret_ref.clone(),
+                        detail: "凭据损坏或含旧版密文，需重新配置".into(),
+                        auto_repairable: false,
+                    });
+                }
+                SecretStatus::BackendUnavailable => {
+                    // 已在上面统一报告。
+                }
+                SecretStatus::Configured | SecretStatus::NotConfigured => {}
+            }
+        }
+    }
+
+    // 3. 多个引用指向同一凭据名。
+    for (name, count) in &ref_names {
+        if *count > 1 {
+            issues.push(IntegrityIssue {
+                id: issue_id(IntegrityIssueKind::DuplicateReference, name),
+                kind: IntegrityIssueKind::DuplicateReference,
+                secret_ref: name.clone(),
+                detail: format!("有 {count} 条引用登记指向同一凭据"),
+                auto_repairable: false,
+            });
+        }
+    }
+
+    // 7. Provider 已删除但凭据/引用仍存在。
+    let provider_ids: HashSet<String> = crate::infra::db::kv_get(conn, "providers")
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|v| v.as_array().cloned())
+        .map(|list| {
+            list.iter()
+                .filter_map(|item| item.get("id").and_then(|v| v.as_str()).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    // 只有确实存在 providers 配置时才判断"已删除"，避免空配置误报所有 provider。
+    let has_provider_config = crate::infra::db::kv_get(conn, "providers")
+        .ok()
+        .flatten()
+        .is_some();
+    if has_provider_config {
+        for (scope, key, secret_ref, _) in &refs {
+            if scope == "provider" && !provider_ids.contains(key) {
+                issues.push(IntegrityIssue {
+                    id: issue_id(IntegrityIssueKind::StaleProviderCredential, secret_ref),
+                    kind: IntegrityIssueKind::StaleProviderCredential,
+                    secret_ref: secret_ref.clone(),
+                    detail: "Provider 已从配置中删除，但凭据引用仍存在".into(),
+                    auto_repairable: false,
+                });
+            }
+        }
+    }
+
+    // 8. 迁移状态未完成。
+    for record in list_records(conn)? {
+        if !record.state.is_terminal() {
+            issues.push(IntegrityIssue {
+                id: issue_id(IntegrityIssueKind::MigrationIncomplete, &record.secret_ref),
+                kind: IntegrityIssueKind::MigrationIncomplete,
+                secret_ref: record.secret_ref.clone(),
+                detail: format!(
+                    "迁移状态为 {}（{}），尚未完成",
+                    record.state.as_str(),
+                    record.last_error
+                ),
+                auto_repairable: false,
+            });
+        }
+    }
+
+    // 2. 有凭据、无引用：扫描候选引用（仅 user 两类 + providers）。
+    //    由于 keyring 无法枚举全部条目，这里只对已知引用做判定。
+    if backend == "keychain" {
+        let mut known: Vec<(CredentialKind, &str, &str)> = vec![
+            (CredentialKind::UserApiKey, "user", "apiKey"),
+            (CredentialKind::CliApiKey, "user", "cliApiKey"),
+        ];
+        // providers 列表中的 id 也是已知引用。
+        let provider_keys: Vec<String> = provider_ids.iter().cloned().collect();
+        for id in &provider_keys {
+            known.push((CredentialKind::Provider, "provider", id));
+        }
+        for (_, scope, key) in known {
+            let secret_ref = format!("{scope}/{key}");
+            let has_ref = refs.iter().any(|(_, _, r, _)| r == &secret_ref);
+            if has_ref {
+                continue;
+            }
+            match get_secret_detailed(conn, scope, key) {
+                Ok(_) => issues.push(IntegrityIssue {
+                    id: issue_id(IntegrityIssueKind::CredentialWithoutReference, &secret_ref),
+                    kind: IntegrityIssueKind::CredentialWithoutReference,
+                    secret_ref: secret_ref.clone(),
+                    detail: "凭据存在但数据库未登记引用（可安全补登记）".into(),
+                    auto_repairable: true,
+                }),
+                Err(_) => {} // NotFound 或其它：无凭据可补，交给迁移状态处理。
+            }
+        }
+    }
+
+    // 9. 数据库与钥匙串状态不一致：引用存在且状态为 completed，但凭据不可读。
+    for record in list_records(conn)? {
+        if record.state == MigrationState::Completed {
+            let (scope, key) = match record.secret_ref.split_once('/') {
+                Some(pair) => pair,
+                None => continue,
+            };
+            if backend == "keychain" && secret_status(conn, scope, key) != SecretStatus::Configured {
+                issues.push(IntegrityIssue {
+                    id: issue_id(IntegrityIssueKind::DbKeychainMismatch, &record.secret_ref),
+                    kind: IntegrityIssueKind::DbKeychainMismatch,
+                    secret_ref: record.secret_ref.clone(),
+                    detail: "状态标记为完成，但凭据当前不可读".into(),
+                    auto_repairable: false,
+                });
+            }
+        }
+    }
+
+    Ok(IntegrityReport {
+        checked_at,
+        backend: backend.to_string(),
+        reference_count: refs.len(),
+        healthy: issues.is_empty(),
+        issues,
+    })
+}
+
+/// 修复指定的问题。
+///
+/// 安全约束：
+/// - 只处理调用方显式列出的 issue id；
+/// - 只有 `auto_repairable()` 为真的问题才可自动修复；
+/// - 「有凭据无引用」修复时从凭据读回值重新登记引用，不生成新 Key；
+/// - 其余问题返回 `repaired=false` 并说明需用户处理，绝不删除 Keychain 条目。
+pub fn repair(conn: &Connection, issue_ids: &[String]) -> AppResult<Vec<RepairResult>> {
+    let _guard = super::migration::migration_lock();
+    let report = check(conn)?;
+    let mut results = Vec::new();
+
+    for requested in issue_ids {
+        let Some(issue) = report.issues.iter().find(|i| &i.id == requested) else {
+            results.push(RepairResult {
+                issue_id: requested.clone(),
+                repaired: false,
+                message: "该问题不存在或已修复".into(),
+            });
+            continue;
+        };
+        if !issue.kind.auto_repairable() {
+            results.push(RepairResult {
+                issue_id: requested.clone(),
+                repaired: false,
+                message: format!(
+                    "此问题需用户确认处理，不允许自动修复：{}",
+                    issue.detail
+                ),
+            });
+            continue;
+        }
+        let (scope, key) = match issue.secret_ref.split_once('/') {
+            Some(pair) => pair,
+            None => {
+                results.push(RepairResult {
+                    issue_id: requested.clone(),
+                    repaired: false,
+                    message: "引用格式无效，无法自动修复".into(),
+                });
+                continue;
+            }
+        };
+        // 从凭据读回真实值：若能读回，说明凭据存在；重新登记引用（set_secret 内部读回校验）。
+        match get_secret_detailed(conn, scope, key) {
+            Ok(value) if !value.trim().is_empty() => {
+                set_secret(conn, scope, key, &value)?;
+                // 掩码仅用于展示，值本身不落库。
+                let _ = mask_hint(&value);
+                results.push(RepairResult {
+                    issue_id: requested.clone(),
+                    repaired: true,
+                    message: "已补登记凭据引用（未生成新 Key）".into(),
+                });
+            }
+            _ => {
+                results.push(RepairResult {
+                    issue_id: requested.clone(),
+                    repaired: false,
+                    message: "凭据当前不可读，无法补登记".into(),
+                });
+            }
+        }
+    }
+
+    Ok(results)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::secrets::{delete_secret, SecretBackend};
+    use crate::infra::migrations;
+
+    fn conn() -> Connection {
+        let mut c = Connection::open_in_memory().unwrap();
+        migrations::run(&mut c).unwrap();
+        c
+    }
+
+    fn unique_key() -> String {
+        format!("p1c5-{}", now_ms())
+    }
+
+    #[test]
+    fn check_is_read_only() {
+        let c = conn();
+        let before: String = c
+            .query_row(
+                &format!("SELECT group_concat(scope||'/'||key) FROM {TABLE_SECRETS}"),
+                [],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .unwrap()
+            .unwrap_or_default();
+        let _ = check(&c).unwrap();
+        let after: String = c
+            .query_row(
+                &format!("SELECT group_concat(scope||'/'||key) FROM {TABLE_SECRETS}"),
+                [],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .unwrap()
+            .unwrap_or_default();
+        assert_eq!(before, after, "诊断不得修改引用");
+    }
+
+    #[test]
+    fn orphan_reference_is_reported() {
+        let c = conn();
+        let key = unique_key();
+        c.execute(
+            &format!("INSERT INTO {TABLE_SECRETS}(scope,key,secret_ref,hint,value_enc,updated_at) VALUES('user',?1,?2,'','',1)"),
+            rusqlite::params![key, format!("user/{key}")],
+        ).unwrap();
+        let report = check(&c).unwrap();
+        assert!(report.issues.iter().any(|i| {
+            i.kind == IntegrityIssueKind::OrphanReference && i.secret_ref == format!("user/{key}")
+        }), "孤儿引用应被报告");
+    }
+
+    #[test]
+    fn invalid_reference_is_reported() {
+        let c = conn();
+        c.execute(
+            &format!("INSERT INTO {TABLE_SECRETS}(scope,key,secret_ref,hint,value_enc,updated_at) VALUES('provider','x','wrong/ref','','',1)"),
+            [],
+        ).unwrap();
+        let report = check(&c).unwrap();
+        assert!(report.issues.iter().any(|i| i.kind == IntegrityIssueKind::InvalidReference));
+    }
+
+    #[test]
+    fn legacy_cipher_is_reported() {
+        let c = conn();
+        c.execute(
+            &format!("INSERT INTO {TABLE_SECRETS}(scope,key,secret_ref,hint,value_enc,updated_at) VALUES('provider','y','provider/y','','deadbeef',1)"),
+            [],
+        ).unwrap();
+        let report = check(&c).unwrap();
+        assert!(report.issues.iter().any(|i| i.kind == IntegrityIssueKind::LegacyIncompatible));
+    }
+
+    #[test]
+    fn repair_rejects_non_auto_repairable() {
+        let c = conn();
+        let key = unique_key();
+        c.execute(
+            &format!("INSERT INTO {TABLE_SECRETS}(scope,key,secret_ref,hint,value_enc,updated_at) VALUES('user',?1,?2,'','',1)"),
+            rusqlite::params![key, format!("user/{key}")],
+        ).unwrap();
+        let id = issue_id(IntegrityIssueKind::OrphanReference, &format!("user/{key}"));
+        let results = repair(&c, &[id.clone()]).unwrap();
+        assert_eq!(results[0].repaired, false, "孤儿引用不得自动修复");
+        // 修复不得凭空生成凭据。
+        assert!(!crate::config::secrets::secret_exists(&c, "user", &key));
+    }
+
+    /// 有凭据无引用 → 可安全补登记，且不生成新 Key。
+    #[test]
+    fn repair_registers_missing_reference() {
+        let _guard = super::super::secrets::test_lock();
+        if backend_status() != SecretBackend::Keychain { return; }
+        let c = conn();
+        let key = unique_key();
+        let value = format!("sk-repair-{key}");
+        // 让 provider id 出现在 kv.providers，使其成为「已知引用」。
+        // keyring 无法枚举全部条目，只检查 kv.providers 中的已知 id。
+        let providers = serde_json::json!([{"id": key, "name": "test"}]);
+        crate::infra::db::kv_set(&c, "providers", &providers.to_string()).unwrap();
+        // 写凭据会顺带登记引用；手动删掉引用以模拟「有凭据无引用」。
+        set_secret(&c, "provider", &key, &value).unwrap();
+        c.execute(&format!("DELETE FROM {TABLE_SECRETS} WHERE scope='provider' AND key=?1"), [&key]).unwrap();
+
+        let report = check(&c).unwrap();
+        let id = issue_id(IntegrityIssueKind::CredentialWithoutReference, &format!("provider/{key}"));
+        assert!(report.issues.iter().any(|i| i.id == id), "应报告有凭据无引用: {:?}", report.issues);
+        let results = repair(&c, &[id]).unwrap();
+        assert!(results[0].repaired, "有凭据无引用应可安全修复: {}", results[0].message);
+        let ref_count: i64 = c.query_row(
+            &format!("SELECT count(*) FROM {TABLE_SECRETS} WHERE scope='provider' AND key=?1"),
+            [&key], |r| r.get(0)).unwrap();
+        assert_eq!(ref_count, 1);
+        let _ = delete_secret(&c, "provider", &key);
+    }
+}

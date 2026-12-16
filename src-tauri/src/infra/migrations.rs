@@ -31,6 +31,7 @@ pub fn run(conn: &mut Connection) -> AppResult<()> {
         v11_message_elapsed,
         v12_agent_checks,
         v13_config_center,
+        v14_credential_migration_state,
     ];
 
     for (index, migration) in migrations.iter().enumerate().skip(current.max(0) as usize) {
@@ -512,6 +513,33 @@ fn v13_config_center(tx: &Transaction) -> AppResult<()> {
     Ok(())
 }
 
+/// v14：凭据迁移状态记录（P1.1-C）。
+///
+/// 与 `user_version` 解耦：SQLite 事务无法回滚已经写入系统钥匙串的操作，
+/// 因此每个凭据引用单独记录迁移进度，支持崩溃后续跑、幂等重试与冲突处理。
+/// 只新增表，不修改 v13 及更早的任何表；**不存储任何明文凭据**。
+fn v14_credential_migration_state(tx: &Transaction) -> AppResult<()> {
+    tx.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS credential_migrations (
+          secret_ref        TEXT PRIMARY KEY,
+          kind              TEXT NOT NULL,
+          state             TEXT NOT NULL,
+          attempt           INTEGER NOT NULL DEFAULT 0,
+          last_error        TEXT NOT NULL DEFAULT '',
+          source_kind       TEXT NOT NULL DEFAULT 'none',
+          hint              TEXT NOT NULL DEFAULT '',
+          created_at        INTEGER NOT NULL,
+          updated_at        INTEGER NOT NULL,
+          verified_at       INTEGER,
+          committed_at      INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS idx_cred_mig_state ON credential_migrations(state);
+        "#,
+    )?;
+    Ok(())
+}
+
 /// 事务内读 kv。
 fn kv_get_in_tx(tx: &Transaction, key: &str) -> AppResult<Option<String>> {
     let mut stmt = tx.prepare("SELECT v FROM kv WHERE k = ?1")?;
@@ -896,7 +924,83 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 13, "迁移后版本号应为 13");
+        assert_eq!(version, 14, "迁移后版本号应为 14（含 P1.1-C 凭据状态表）");
+        // v14 只新增状态表，不得改动 v13 各表。
+        let mig_table: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='credential_migrations'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(mig_table, 1, "凭据迁移状态表必须创建");
+    }
+
+    /// P1.1-C.6：在合成库副本上验证 WAL checkpoint(TRUNCATE) 与 VACUUM 行为。
+    /// 只在临时文件上执行，绝不触碰真实数据库。
+    #[test]
+    fn wal_checkpoint_and_vacuum_on_synthetic_copy() {
+        let dir = std::env::temp_dir().join(format!(
+            "foru-p1c6-wal-{}",
+            crate::infra::fsutil::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("synthetic.db");
+        {
+            let mut conn = Connection::open(&db_path).unwrap();
+            conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+            run(&mut conn).unwrap();
+            // 写入再删除一批"敏感标记"页，制造 WAL 与 freelist 残留。
+            for i in 0..50 {
+                conn.execute(
+                    "INSERT INTO kv(k, v) VALUES(?1, ?2)",
+                    rusqlite::params![format!("tmp-secret-{i}"), "SENSITIVE_MARKER_REPEATED"],
+                )
+                .unwrap();
+            }
+            for i in 0..50 {
+                conn.execute(
+                    "DELETE FROM kv WHERE k = ?1",
+                    [format!("tmp-secret-{i}")],
+                )
+                .unwrap();
+            }
+            // 造一些核心数据，验证维护不丢数据。
+            conn.execute(
+                "INSERT INTO sessions(id, title, created_at, updated_at, meta_json)
+                 VALUES('s-wal', '会话', 1, 2, '{}')",
+                [],
+            )
+            .unwrap();
+            let wal_before = std::fs::metadata(dir.join("synthetic.db-wal"))
+                .map(|m| m.len())
+                .unwrap_or(0);
+            assert!(wal_before > 0, "合成库应产生 WAL 文件");
+            // 维护操作第 1 步：checkpoint(TRUNCATE) 截断 WAL。
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .unwrap();
+            let wal_after_checkpoint = std::fs::metadata(dir.join("synthetic.db-wal"))
+                .map(|m| m.len())
+                .unwrap_or(0);
+            assert_eq!(
+                wal_after_checkpoint, 0,
+                "TRUNCATE 后 WAL 应被截断为 0 字节（实测 {wal_after_checkpoint}）"
+            );
+            // 第 2 步：VACUUM 回收主库空洞。注意 VACUUM 本身会写 WAL，
+            // 因此 WAL 会重新增长——这正是"先 checkpoint 再 VACUUM"顺序的
+            // 已知边界（见 C.6 文档），不能宣称维护后 WAL 恒为 0。
+            conn.execute_batch("VACUUM;").unwrap();
+            // 核心数据不丢。
+            let sessions: i64 = conn
+                .query_row("SELECT count(*) FROM sessions WHERE id='s-wal'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(sessions, 1, "维护不得丢失核心数据");
+            let quick: String = conn
+                .pragma_query_value(None, "quick_check", |r| r.get(0))
+                .unwrap();
+            assert_eq!(quick, "ok");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

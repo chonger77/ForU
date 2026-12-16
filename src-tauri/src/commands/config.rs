@@ -225,6 +225,229 @@ pub async fn secret_status(
         .await
 }
 
+// ===== P1.1-C：凭据迁移状态机与一致性诊断 =====
+
+/// 全部凭据迁移记录（不含明文）。
+#[tauri::command]
+pub async fn secret_migration_list(state: State<'_, AppState>) -> AppResult<Vec<crate::config::migration::MigrationRecord>> {
+    let db = state.db.clone();
+    db::call(&db, |conn| crate::config::migration::list_records(conn)).await
+}
+
+/// 单条凭据的迁移状态（不存在返回 None）。
+#[tauri::command]
+pub async fn secret_migration_status(
+    state: State<'_, AppState>,
+    scope: String,
+    key: String,
+) -> AppResult<Option<crate::config::migration::MigrationRecord>> {
+    let db = state.db.clone();
+    db::call(&db, move |conn| {
+        crate::config::migration::get_record(conn, &format!("{scope}/{key}"))
+    })
+    .await
+}
+
+/// 用户主动重新配置凭据后，确认恢复完成（仅当凭据确实可读）。
+#[tauri::command]
+pub async fn secret_migration_mark_recovered(
+    state: State<'_, AppState>,
+    scope: String,
+    key: String,
+) -> AppResult<bool> {
+    let db = state.db.clone();
+    db::call(&db, move |conn| {
+        crate::config::migration::mark_recovered(conn, &scope, &key)
+    })
+    .await
+}
+
+/// 重新执行一次启动协调（只读推断，不修改凭据）。
+#[tauri::command]
+pub async fn secret_migration_reconcile(state: State<'_, AppState>) -> AppResult<usize> {
+    let db = state.db.clone();
+    db::call(&db, |conn| crate::config::migration::reconcile_current_states(conn)).await
+}
+
+/// 凭据一致性诊断（只读，不返回明文）。
+#[tauri::command]
+pub async fn secret_integrity_check(
+    state: State<'_, AppState>,
+) -> AppResult<crate::config::integrity::IntegrityReport> {
+    let db = state.db.clone();
+    db::call(&db, |conn| crate::config::integrity::check(conn)).await
+}
+
+/// 凭据一致性修复（仅处理明确授权且可证明安全的问题）。
+#[tauri::command]
+pub async fn secret_integrity_repair(
+    state: State<'_, AppState>,
+    issue_ids: Vec<String>,
+) -> AppResult<Vec<crate::config::integrity::RepairResult>> {
+    let db = state.db.clone();
+    db::call(&db, move |conn| crate::config::integrity::repair(conn, &issue_ids)).await
+}
+
+// ===== P1.1-C.4：加密恢复包（用户主动导出/导入） =====
+
+/// 恢复条目摘要（供前端展示将要导出的凭据，不含明文）。
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveryCredentialInfo {
+    pub secret_ref: String,
+    pub kind: String,
+}
+
+/// 列出当前可导出的凭据（只返回引用，不返回明文）。
+#[tauri::command]
+pub async fn secret_recovery_list(state: State<'_, AppState>) -> AppResult<Vec<RecoveryCredentialInfo>> {
+    let db = state.db.clone();
+    db::call(&db, |conn| {
+        let mut out = Vec::new();
+        let pairs: &[(&str, &str, &str)] = &[
+            ("user", "apiKey", "user_api_key"),
+            ("user", "cliApiKey", "cli_api_key"),
+        ];
+        for (scope, key, kind) in pairs {
+            if secrets::secret_exists(conn, scope, key) {
+                out.push(RecoveryCredentialInfo {
+                    secret_ref: format!("{scope}/{key}"),
+                    kind: kind.to_string(),
+                });
+            }
+        }
+        // provider/{id}：来自 kv.providers 的已知 id。
+        if let Ok(Some(raw)) = crate::infra::db::kv_get(conn, "providers") {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(list) = value.as_array() {
+                    for item in list {
+                        if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+                            if secrets::secret_exists(conn, "provider", id) {
+                                out.push(RecoveryCredentialInfo {
+                                    secret_ref: format!("provider/{id}"),
+                                    kind: "provider".into(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
+    })
+    .await
+}
+
+/// 创建加密恢复包并写入用户选定路径。密码只在内存用于派生密钥，不落盘。
+#[tauri::command]
+pub async fn secret_recovery_export(
+    state: State<'_, AppState>,
+    password: String,
+    path: String,
+) -> AppResult<usize> {
+    let db = state.db.clone();
+    let path_buf = std::path::PathBuf::from(&path);
+    db::call(&db, move |conn| {
+        use crate::config::recovery::{create_package, serialize_package, CredentialToExport};
+        let _guard = crate::config::migration::migration_lock();
+        let mut creds = Vec::new();
+        // 读取可导出的凭据明文（仅在内存）。
+        for (scope, key, kind) in [("user", "apiKey", "user_api_key"), ("user", "cliApiKey", "cli_api_key")] {
+            if secrets::secret_exists(conn, scope, key) {
+                let value = secrets::get_secret(conn, scope, key)?;
+                creds.push(CredentialToExport {
+                    secret_ref: format!("{scope}/{key}"),
+                    kind: kind.into(),
+                    value,
+                });
+            }
+        }
+        if let Ok(Some(raw)) = crate::infra::db::kv_get(conn, "providers") {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(list) = value.as_array() {
+                    for item in list {
+                        if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+                            if secrets::secret_exists(conn, "provider", id) {
+                                let value = secrets::get_secret(conn, "provider", id)?;
+                                creds.push(CredentialToExport {
+                                    secret_ref: format!("provider/{id}"),
+                                    kind: "provider".into(),
+                                    value,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let count = creds.len();
+        let pkg = create_package(&creds, &password, env!("CARGO_PKG_VERSION"))?;
+        let bytes = serialize_package(&pkg)?;
+        std::fs::write(&path_buf, bytes).map_err(|e| AppError::Io(e.to_string()))?;
+        // 凭据副本在 creds 中随函数结束释放；不缓存、不写日志。
+        Ok(count)
+    })
+    .await
+}
+
+/// 恢复结果条目。
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveryRestoreItem {
+    pub secret_ref: String,
+    pub restored: bool,
+    pub detail: String,
+}
+
+/// 从恢复包导入凭据。每条先探测冲突，存在不同有效凭据时不覆盖。
+#[tauri::command]
+pub async fn secret_recovery_import(
+    state: State<'_, AppState>,
+    password: String,
+    path: String,
+) -> AppResult<Vec<RecoveryRestoreItem>> {
+    let db = state.db.clone();
+    let path_buf = std::path::PathBuf::from(&path);
+    db::call(&db, move |conn| {
+        use crate::config::recovery::{decrypt_package, parse_package};
+        use crate::config::secrets::SecretErrorKind;
+        let _guard = crate::config::migration::migration_lock();
+        let bytes = std::fs::read(&path_buf).map_err(|e| AppError::Io(e.to_string()))?;
+        let pkg = parse_package(&bytes)?;
+        let decrypted = decrypt_package(&pkg, &password)?;
+        let mut results = Vec::new();
+        for (secret_ref, _kind, value) in decrypted {
+            let (scope, key) = match secret_ref.split_once('/') {
+                Some(pair) => pair,
+                None => continue,
+            };
+            let mut restored = false;
+            let detail;
+            match secrets::get_secret_detailed(conn, scope, key) {
+                Ok(existing) if existing == value => {
+                    detail = "凭据已存在且一致，跳过".into();
+                }
+                Ok(_) => {
+                    detail = "目标已存在不同凭据，为保护现有凭据未覆盖".into();
+                }
+                Err(error) if error.kind == SecretErrorKind::NotFound => {
+                    secrets::set_secret(conn, scope, key, &value)?;
+                    let _ = crate::config::migration::mark_recovered(conn, scope, key);
+                    restored = true;
+                    detail = "已恢复并校验".into();
+                }
+                Err(error) => {
+                    detail = format!("凭据服务状态 {}，未写入", error.kind.as_str());
+                }
+            }
+            results.push(RecoveryRestoreItem { secret_ref, restored, detail });
+        }
+        Ok(results)
+    })
+    .await
+}
+
+
 /// 把字段级校验错误格式化成一条可读消息。
 fn format_validation(errors: &[ConfigValidationError]) -> String {
     let parts: Vec<String> = errors

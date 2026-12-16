@@ -226,6 +226,12 @@ pub fn run() {
                 .into());
             }
 
+            // P1.1-C：按当前实际状态补齐凭据迁移记录。只写状态表，不修改任何
+            // 凭据/引用/kv；孤儿引用与旧密文会被明确标记，等待用户恢复。
+            if let Err(err) = config::migration::reconcile_current_states(&conn) {
+                log::error!("凭据迁移状态协调失败（不影响启动）: {err}");
+            }
+
             // 启动时读一次关闭行为到内存缓存，主线程红叉回调只读原子变量。
             CLOSE_ACTION_HIDE.store(
                 commands::settings::load(&conn).close_action != "quit",
@@ -582,6 +588,15 @@ pub fn run() {
             commands::config::secret_exists,
             commands::config::secret_backend,
             commands::config::secret_status,
+            commands::config::secret_migration_list,
+            commands::config::secret_migration_status,
+            commands::config::secret_migration_mark_recovered,
+            commands::config::secret_migration_reconcile,
+            commands::config::secret_integrity_check,
+            commands::config::secret_integrity_repair,
+            commands::config::secret_recovery_list,
+            commands::config::secret_recovery_export,
+            commands::config::secret_recovery_import,
         ]);
 
     let app = match builder.build(tauri::generate_context!()) {

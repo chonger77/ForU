@@ -169,6 +169,103 @@ export const configClient = {
   /** 凭据状态（推荐普通页面使用：只返回状态，不返回明文）。 */
   secretStatus: (scope: string, key: string): Promise<SecretStatus> =>
     invoke<SecretStatus>('secret_status', { scope, key }),
+
+  // ===== P1.1-C：迁移状态、一致性诊断与恢复包 =====
+
+  /** 全部凭据迁移记录（不含明文）。 */
+  secretMigrationList: (): Promise<MigrationRecord[]> =>
+    invoke<MigrationRecord[]>('secret_migration_list'),
+
+  /** 单条凭据的迁移状态。 */
+  secretMigrationStatus: (scope: string, key: string): Promise<MigrationRecord | null> =>
+    invoke<MigrationRecord | null>('secret_migration_status', { scope, key }),
+
+  /** 用户重新配置后确认恢复完成。 */
+  secretMigrationMarkRecovered: (scope: string, key: string): Promise<boolean> =>
+    invoke<boolean>('secret_migration_mark_recovered', { scope, key }),
+
+  /** 重新协调迁移状态（只读推断）。 */
+  secretMigrationReconcile: (): Promise<number> =>
+    invoke<number>('secret_migration_reconcile'),
+
+  /** 凭据一致性诊断（只读，不返回明文）。 */
+  secretIntegrityCheck: (): Promise<IntegrityReport> =>
+    invoke<IntegrityReport>('secret_integrity_check'),
+
+  /** 凭据一致性修复（仅明确授权且可证明安全的问题）。 */
+  secretIntegrityRepair: (issueIds: string[]): Promise<RepairResult[]> =>
+    invoke<RepairResult[]>('secret_integrity_repair', { issueIds }),
+
+  /** 列出可导出的凭据（只含引用，不含明文）。 */
+  secretRecoveryList: (): Promise<RecoveryCredentialInfo[]> =>
+    invoke<RecoveryCredentialInfo[]>('secret_recovery_list'),
+
+  /** 创建加密恢复包并返回导出的凭据数量。 */
+  secretRecoveryExport: (password: string, path: string): Promise<number> =>
+    invoke<number>('secret_recovery_export', { password, path }),
+
+  /** 从恢复包导入凭据，返回逐条结果。 */
+  secretRecoveryImport: (password: string, path: string): Promise<RecoveryRestoreItem[]> =>
+    invoke<RecoveryRestoreItem[]>('secret_recovery_import', { password, path }),
+}
+
+/** 凭据迁移状态（与 Rust MigrationState 对齐）。 */
+export type MigrationState =
+  | 'pending'
+  | 'in_progress'
+  | 'secret_written'
+  | 'verified'
+  | 'reference_committed'
+  | 'completed'
+  | 'failed'
+  | 'recovery_required'
+  | 'legacy_incompatible'
+
+export interface MigrationRecord {
+  secretRef: string
+  kind: 'user_api_key' | 'cli_api_key' | 'provider'
+  state: MigrationState
+  attempt: number
+  lastError: string
+  sourceKind: string
+  hint: string
+  createdAt: number
+  updatedAt: number
+  verifiedAt: number | null
+  committedAt: number | null
+}
+
+export interface IntegrityIssue {
+  id: string
+  kind: string
+  secretRef: string
+  detail: string
+  autoRepairable: boolean
+}
+
+export interface IntegrityReport {
+  checkedAt: number
+  backend: string
+  referenceCount: number
+  issues: IntegrityIssue[]
+  healthy: boolean
+}
+
+export interface RepairResult {
+  issueId: string
+  repaired: boolean
+  message: string
+}
+
+export interface RecoveryCredentialInfo {
+  secretRef: string
+  kind: string
+}
+
+export interface RecoveryRestoreItem {
+  secretRef: string
+  restored: boolean
+  detail: string
 }
 
 /**

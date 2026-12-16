@@ -192,7 +192,10 @@ pub async fn save(db: &Db, config: ProviderConfig) -> AppResult<Vec<ProviderConf
         let key_to_store = new_key.clone();
         let store_id = id.clone();
         db::call(db, move |conn| {
-            secrets::set_secret(conn, PROVIDER_SCOPE, &store_id, &key_to_store)
+            secrets::set_secret(conn, PROVIDER_SCOPE, &store_id, &key_to_store)?;
+            // P1.1-C：用户主动保存 provider 密钥后，推进迁移记录为已完成。
+            let _ = crate::config::migration::mark_recovered(conn, PROVIDER_SCOPE, &store_id);
+            Ok(())
         })
         .await?;
     }
