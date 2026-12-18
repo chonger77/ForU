@@ -44,3 +44,6 @@ test-reports/
 *.njsproj
 *.sln
 *.sw?
+
+# WorkBuddy / 本地设计稿等未跟踪杂项
+*.miora
