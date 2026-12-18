@@ -2005,18 +2005,21 @@ fn run_version(program: &Path, args: &[&str]) -> String {
         Ok(out) => out,
         Err(_) => return String::new(),
     };
-    let text = if output.status.success() {
-        String::from_utf8_lossy(&output.stdout)
+    let out = String::from_utf8_lossy(&output.stdout);
+    let err = String::from_utf8_lossy(&output.stderr);
+    // llama-server / llama-cli 把 `--version` 写到 stderr 且退出码为 0；只按退出码
+    // 挑 stdout 会读成空串，导致版本探测回退到可能已谎写的 version.txt，界面显示
+    // b13358 而实际跑着 b12728（Qwen4 报 unknown pre-tokenizer）。优先 stdout，
+    // 为空时查 stderr；失败路径同样兼容 stdout 有内容的情况。
+    fn first_line(s: &str) -> Option<&str> {
+        s.lines().map(str::trim).find(|line| !line.is_empty())
+    }
+    let line = if output.status.success() {
+        first_line(&out).or_else(|| first_line(&err))
     } else {
-        String::from_utf8_lossy(&output.stderr)
+        first_line(&err).or_else(|| first_line(&out))
     };
-    text.lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or("")
-        .chars()
-        .take(120)
-        .collect()
+    line.unwrap_or("").chars().take(120).collect()
 }
 
 /// 运行时版本。Python 包用 importlib.metadata 读取，避免解析 pip freeze。
@@ -2772,6 +2775,22 @@ pub async fn check_latest(client: &reqwest::Client, id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn run_version_reads_stderr_when_binary_prints_version_there() {
+        // llama-server 把 --version 写到 stderr 且退出码为 0；只挑 stdout 会读成空串，
+        // 版本徽标回退到可能谎写的 version.txt（b13358 vs 实际 b12728）。
+        let sh = which("sh").expect("sh should exist on unix");
+        let got = run_version(&sh, &["-c", "echo 'version: 1.0.0-dev (build 12728)' >&2"]);
+        assert_eq!(got, "version: 1.0.0-dev (build 12728)");
+        // stdout 优先：两边都有内容时取 stdout 的首行。
+        let got = run_version(
+            &sh,
+            &["-c", "echo stdout-line; echo stderr-line >&2"],
+        );
+        assert_eq!(got, "stdout-line");
+    }
 
     #[test]
     fn parse_llamacpp_atom_returns_live_sorted_installable_versions() {

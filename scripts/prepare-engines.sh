@@ -37,6 +37,20 @@ mirror_to_dev_target() {
   fi
 }
 
+# 从 llama-server --version 输出提取构建号（形如 "build 13358" → b13358）。
+# @rpath 依赖同目录 dylib，故二进制必须在原位执行；探测失败返回空串。
+detect_llama_build() {
+  local bin="$1"
+  local version_out
+  # llama-server 把 --version 写到 stderr（不是 stdout），必须一起捕获。
+  version_out="$("$bin" --version 2>&1)" || return 0
+  local build
+  build="$(printf '%s\n' "$version_out" | sed -nE 's/.*build[[:space:]]+([0-9]+).*/\1/p' | head -1)"
+  if [[ -n "$build" ]]; then
+    printf 'b%s\n' "$build"
+  fi
+}
+
 prepare_llama() {
   local pkg
   case "$OS:$ARCH" in
@@ -58,13 +72,20 @@ prepare_llama() {
       ;;
   esac
 
+  # 关键：不仅要看文件是否在，还要核对二进制真实版本。历史 bug 是只要
+  # llama-server + dylib 存在就跳过，导致内置 b12728 二进制配着 b13358 的
+  # version.txt 被当成"已就绪"，Qwen4 加载时仍报 unknown pre-tokenizer。
+  # version.txt 只是给人看的标记，唯一可信来源是 llama-server --version。
   if [[ -x "$LLAMA_BIN" ]] && compgen -G "$RESOURCES/libggml*.dylib" >/dev/null; then
-    # 旧构建产物没有版本标记，补齐后运行时中心不再显示「版本未知」。
-    if [[ ! -f "$RESOURCES/version.txt" ]]; then
+    local actual_tag
+    actual_tag="$(detect_llama_build "$LLAMA_BIN")"
+    if [[ "$actual_tag" == "$LLAMA_TAG" ]]; then
+      # 二进制与目标版本一致，同步标记（修正谎写/缺失的 version.txt）。
       printf '%s\n' "$LLAMA_TAG" > "$RESOURCES/version.txt"
+      echo "==> 内置 llama-server 已就绪：$RESOURCES (build $actual_tag)"
+      return 0
     fi
-    echo "==> 内置 llama-server 已就绪：$RESOURCES"
-    return 0
+    echo "==> 内置 llama-server 版本不符（实际 ${actual_tag:-未知}，期望 $LLAMA_TAG），重新下载…" >&2
   fi
 
   local url="https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_TAG}/${pkg}"
