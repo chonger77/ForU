@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useRef, useState } from 'react'
 import { open as openDialog } from '@tauri-apps/plugin-dialog'
 import { errorMessage, ipc } from '../lib/ipc'
 import type {
@@ -42,15 +42,33 @@ const STATUS_META: Record<TaskStatus, { label: string; className: string }> = {
   cancelled: { label: '已取消', className: 'task-badge--cancelled' },
 }
 
-/** 按高频巡检 / 人工介入优先级排列；计数只在两个需要行动的 Tab 上展示。 */
-const STATUS_FILTERS: Array<{ value: TaskStatus | ''; label: string; countKey?: 'running' | 'approval' }> = [
-  { value: '', label: '全部' },
+type TaskCounts = Record<TaskStatus | 'all', number>
+
+const EMPTY_COUNTS: TaskCounts = {
+  all: 0,
+  pending: 0,
+  running: 0,
+  waiting_approval: 0,
+  completed: 0,
+  failed: 0,
+  cancelled: 0,
+}
+
+/** 进行中 / 已结束分组：需要人工介入的状态用数量强调，终态只做轻量计数。 */
+const STATUS_FILTERS: Array<{
+  value: TaskStatus | ''
+  label: string
+  countKey: TaskStatus | 'all'
+  group?: 'done'
+  tone?: 'urgent' | 'danger'
+}> = [
+  { value: '', label: '全部', countKey: 'all' },
   { value: 'running', label: '执行中', countKey: 'running' },
-  { value: 'waiting_approval', label: '等待审批', countKey: 'approval' },
-  { value: 'pending', label: '待执行' },
-  { value: 'completed', label: '已完成' },
-  { value: 'failed', label: '失败' },
-  { value: 'cancelled', label: '已取消' },
+  { value: 'waiting_approval', label: '等待审批', countKey: 'waiting_approval', tone: 'urgent' },
+  { value: 'pending', label: '待执行', countKey: 'pending' },
+  { value: 'completed', label: '已完成', countKey: 'completed', group: 'done' },
+  { value: 'failed', label: '失败', countKey: 'failed', group: 'done', tone: 'danger' },
+  { value: 'cancelled', label: '已取消', countKey: 'cancelled', group: 'done' },
 ]
 
 /** 空状态里可直接点选的示例目标，降低空白页的上手门槛。 */
@@ -105,7 +123,7 @@ export function TasksView() {
   const setDraft = useChatStore((s) => s.setDraft)
 
   const [tasks, setTasks] = useState<TaskSummary[]>([])
-  const [counts, setCounts] = useState({ running: 0, approval: 0 })
+  const [counts, setCounts] = useState<TaskCounts>(EMPTY_COUNTS)
   const [query, setQuery] = useState('')
   const [statusFilter, setStatusFilter] = useState<TaskStatus | ''>('')
   const [loading, setLoading] = useState(false)
@@ -130,12 +148,18 @@ export function TasksView() {
         ipc.taskList(undefined, undefined, 500, 0),
       ])
       setTasks(list)
-      const next = {
+      const next: TaskCounts = {
+        ...EMPTY_COUNTS,
+        all: all.length,
+        pending: all.filter((item) => item.status === 'pending').length,
         running: all.filter((item) => item.status === 'running').length,
-        approval: all.filter((item) => item.status === 'waiting_approval').length,
+        waiting_approval: all.filter((item) => item.status === 'waiting_approval').length,
+        completed: all.filter((item) => item.status === 'completed').length,
+        failed: all.filter((item) => item.status === 'failed').length,
+        cancelled: all.filter((item) => item.status === 'cancelled').length,
       }
       setCounts(next)
-      setDockTaskCounts(next)
+      setDockTaskCounts({ running: next.running, approval: next.waiting_approval })
     } catch (error) {
       toast('error', `加载任务失败：${errorMessage(error)}`)
     } finally {
@@ -389,7 +413,7 @@ export function TasksView() {
             ref={searchRef}
             className="tasks-search__input"
             value={query}
-            placeholder="搜索任务目标（⌘F）"
+            placeholder="搜索任务目标"
             aria-label="搜索任务目标"
             onChange={(e) => setQuery(e.target.value)}
           />
@@ -397,31 +421,37 @@ export function TasksView() {
             <button type="button" className="tasks-search__clear" aria-label="清空搜索" onClick={() => { setQuery(''); searchRef.current?.focus() }}>
               <XIcon size={12} />
             </button>
-          ) : null}
+          ) : <kbd className="tasks-search__kbd">⌘F</kbd>}
         </div>
-        <div className="tasks-filters" role="tablist" aria-label="任务状态筛选">
-          {STATUS_FILTERS.map((f) => {
-            const count = f.countKey ? counts[f.countKey] : 0
-            return (
-              <button
-                type="button"
-                role="tab"
-                aria-selected={statusFilter === f.value}
-                key={f.value}
-                className={`tasks-filter${statusFilter === f.value ? ' tasks-filter--active' : ''}`}
-                onClick={() => setStatusFilter(f.value)}
-              >
-                {f.label}
-                {f.countKey && count > 0 ? <span className={`tasks-filter__count${f.countKey === 'approval' ? ' is-urgent' : ''}`}>{count > 99 ? '99+' : count}</span> : null}
-              </button>
-            )
-          })}
+        <div className="tasks-toolbar__controls">
+          <div className="tasks-filters" role="tablist" aria-label="任务状态筛选">
+            {STATUS_FILTERS.map((f, index) => {
+              const count = counts[f.countKey]
+              const showDivider = f.group === 'done' && STATUS_FILTERS[index - 1]?.group !== 'done'
+              const toneClass = f.tone ? ` is-${f.tone}` : ''
+              return (
+                <Fragment key={f.value}>
+                  {showDivider ? <span className="tasks-filters__divider" role="separator" aria-orientation="vertical" /> : null}
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={statusFilter === f.value}
+                    className={`tasks-filter${statusFilter === f.value ? ' tasks-filter--active' : ''}`}
+                    onClick={() => setStatusFilter(f.value)}
+                  >
+                    {f.label}
+                    {count > 0 ? <span className={`tasks-filter__count${toneClass}`}>{count > 99 ? '99+' : count}</span> : null}
+                  </button>
+                </Fragment>
+              )
+            })}
+          </div>
+          <Tooltip label="刷新任务状态（执行中每 4 秒自动刷新）">
+            <IconButton label="刷新任务状态" onClick={() => void load()} disabled={loading}>
+              <RefreshIcon size={14} />
+            </IconButton>
+          </Tooltip>
         </div>
-        <Tooltip label="刷新任务状态（执行中每 4 秒自动刷新）">
-          <IconButton label="刷新任务状态" onClick={() => void load()} disabled={loading}>
-            <RefreshIcon size={14} />
-          </IconButton>
-        </Tooltip>
       </div>
 
       {!loading && tasks.length === 0 ? (

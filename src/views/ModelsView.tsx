@@ -1451,6 +1451,14 @@ export function ModelsView() {
                   const profile = profiles[model.id]
                   const open = !!localOpen[model.id]
                   const active = model.id === activeId
+                  const fitTone =
+                    profile?.fitLevel === 'easy' || profile?.fitLevel === 'comfortable'
+                      ? ' tag--success'
+                      : profile?.fitLevel === 'tight'
+                        ? ' tag--warn'
+                        : profile?.fitLevel === 'impossible'
+                          ? ' tag--danger'
+                          : ''
                   return (
                     <Pressable key={model.id} className={`model-card${active ? ' model-card--active' : ''}`}>
                       {/* 头部：格式徽记 + 名称 + 使用中状态 */}
@@ -1466,9 +1474,9 @@ export function ModelsView() {
                       {/* 规格：参数 / 量化 / 格式 / 大小，四格平铺 */}
                       <div className="model-card__specs">
                         <div><strong>{model.paramsB ? `${model.paramsB}B` : '—'}</strong><small>参数</small></div>
-                        <div><strong>{model.quant ?? '—'}</strong><small>量化</small></div>
+                        <div><strong title={model.quant ?? undefined}>{model.quant ?? '—'}</strong><small>量化</small></div>
                         <div><strong>{model.format.toUpperCase()}</strong><small>格式</small></div>
-                        <div><strong>{formatBytes(model.sizeBytes)}</strong><small>大小</small></div>
+                        <div><strong title={formatBytes(model.sizeBytes)}>{formatBytes(model.sizeBytes)}</strong><small>大小</small></div>
                       </div>
 
                       {/* 能力标签：一眼可见，不再藏进详情 */}
@@ -1481,7 +1489,7 @@ export function ModelsView() {
                             {profile.tools === true ? <span className="tag tag--success">工具调用</span> : null}
                             {profile.tools === false ? <span className="tag tag--warn">无工具调用</span> : null}
                             {profile.fitScore > 0 ? (
-                              <span className="tag" title={profile.fitDetail}>适配 {profile.fitLabel}</span>
+                              <span className={`tag${fitTone}`} title={profile.fitDetail}>适配 {profile.fitLabel}</span>
                             ) : null}
                             {profile.recommendedQuant ? <span className="tag tag--warn">建议 {profile.recommendedQuant}</span> : null}
                           </>
@@ -1541,7 +1549,7 @@ export function ModelsView() {
           <div className="download-center">
             <div className="online-search">
               <div className="discover-filters">
-                <div className="discover-filters__group">
+                <div className="discover-filters__group" role="group" aria-label="按用途筛选">
                   <span className="discover-filters__label">用途</span>
                   <SegmentedTabs<DiscoverCategory>
                     items={[
@@ -1558,7 +1566,7 @@ export function ModelsView() {
                     ariaLabel="按用途筛选"
                   />
                 </div>
-                <div className="discover-filters__group">
+                <div className="discover-filters__group" role="group" aria-label="按规模筛选">
                   <span className="discover-filters__label">规模</span>
                   <SegmentedTabs<DiscoverScale>
                     items={[

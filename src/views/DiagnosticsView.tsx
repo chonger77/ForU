@@ -21,6 +21,7 @@ import {
 import { Badge, Button, EmptyState, Spinner } from '../components/ui/primitives'
 import { PageFrame } from '../components/layout/PageFrame'
 import { Dialog } from '../components/ui/Dialog'
+import { SegmentedTabs } from '../components/ui/SegmentedTabs'
 
 type CheckFilter = 'attention' | 'all'
 
@@ -268,14 +269,16 @@ export function DiagnosticsView() {
             <section className="diag-panel dg-panel dg-panel--checks">
               <div className="dg-panel__head">
                 <h3>检查结果</h3>
-                <div className="diag-filter" role="tablist" aria-label="筛选检查结果">
-                  <button type="button" role="tab" aria-selected={effectiveFilter === 'attention'} onClick={() => setCheckFilter('attention')}>
-                    需关注 {report.checks.filter((check) => !check.ok).length}
-                  </button>
-                  <button type="button" role="tab" aria-selected={effectiveFilter === 'all'} onClick={() => setCheckFilter('all')}>
-                    全部 {report.checks.length}
-                  </button>
-                </div>
+                <SegmentedTabs<CheckFilter>
+                  items={[
+                    { key: 'attention', label: '需关注', count: report.checks.filter((check) => !check.ok).length },
+                    { key: 'all', label: '全部', count: report.checks.length },
+                  ]}
+                  value={effectiveFilter}
+                  onChange={setCheckFilter}
+                  ariaLabel="筛选检查结果"
+                  size="sm"
+                />
               </div>
               <div className="diag-results" role="tabpanel">
                 {visibleChecks.length > 0 ? visibleChecks.map((check) => (

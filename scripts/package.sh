@@ -132,6 +132,18 @@ if [[ -x "$PROJECT_ROOT/src-tauri/resources/engine/llama/llama-server" ]]; then
     exit 1
   fi
 fi
+if [[ -f "$PROJECT_ROOT/src-tauri/resources/engine/mlx/version.txt" ]]; then
+  for required in \
+    "$BUILT_APP/Contents/Resources/resources/engine/mlx/version.txt" \
+    "$BUILT_APP/Contents/Resources/resources/engine/mlx/python/bin/python" \
+    "$BUILT_APP/Contents/Resources/resources/engine/mlx/python/bin/mlx_lm.server" \
+    "$BUILT_APP/Contents/Resources/resources/engine/mlx/python/bin/mlx_vlm.server"; do
+    if [[ ! -e "$required" ]]; then
+      echo "错误：.app 内未包含内置 MLX 运行时：$required" >&2
+      exit 1
+    fi
+  done
+fi
 plutil -lint "$BUILT_APP/Contents/Info.plist" >/dev/null
 echo "    主程序 / CLI / Info.plist / 引擎资源 校验通过"
 
@@ -184,8 +196,9 @@ echo "    校验和：$OUT_DIR/SHA256SUMS-${VERSION}-${ARCH}.txt"
 # 依赖它，删掉会导致并行开发全量重编（P2.1 审计问题 #5）。
 echo "==> 清理遗留目录"
 if [[ -d "$PROJECT_ROOT/src-tauri/target" ]]; then
-  rm -rf "$PROJECT_ROOT/src-tauri/target"
-  echo "    已删除 $PROJECT_ROOT/src-tauri/target（外置 target-dir 之前的遗留）"
+  # 该目录可能包含上万文件；批量删除需要显式人工确认，打包脚本不再自动清理。
+  echo "    警告：$PROJECT_ROOT/src-tauri/target 是旧构建遗留目录，已跳过自动清理。"
+  echo "           确认无用后请手动删除，避免误删占用空间的其他产物。"
 fi
 
 # 产物签名状态：如实打印，避免把状态 A 误当可分发。

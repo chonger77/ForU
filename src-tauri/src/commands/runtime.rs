@@ -79,7 +79,7 @@ async fn build_info(
     };
     let note = match id {
         "llamacpp" if !installed => "未找到 llama-server。点「安装」可从 GitHub 一键下载官方预编译包；也可把自编译二进制放到 ~/.foru/runtime/llama/ 覆盖。".into(),
-        "llamacpp" => "版本徽标显示的是实际二进制版本（读取失败会写「版本未知」，不再用默认值冒充）；Qwen4 需要 b12973+，点「升级」或展开「查看版本」安装 b13358。".into(),
+        "llamacpp" => "版本徽标优先显示实际二进制版本；读取失败会回退到安装/内置版本标记，二者都没有才写「版本未知」。Qwen4 需要 b12973+，点「升级」或展开「查看版本」安装 b13358。".into(),
         "ollama" if !installed => "未在 PATH 或常见安装位置找到 Ollama。安装后可用它运行 GGUF 模型。".into(),
         "ollama" => "外部服务：保持 ollama serve 运行；升级可用 ollama update 或从 ollama.com 重装。".into(),
         "mistralrs" if !installed => "首次选择 safetensors 模型时会自动下载预编译包。".into(),
@@ -135,8 +135,12 @@ async fn build_info(
     let version = if id == "llamacpp" {
         let formatted = format_llamacpp_version(&probe.version);
         if formatted.contains("版本未知") {
-            // 二进制探测失败时读安装标记，避免「装好了却说未知」。
-            let tag = registry::llamacpp_installed_tag(data_dir);
+            // 二进制探测失败时先读用户安装标记，再读随包内置标记，
+            // 避免「明明有 llama-server 却说版本未知」。
+            let mut tag = registry::llamacpp_installed_tag(data_dir);
+            if tag.is_empty() {
+                tag = registry::bundled_llamacpp_tag();
+            }
             if tag.is_empty() {
                 formatted
             } else {

@@ -57,46 +57,48 @@ export function Dialog({
                 exit="exit"
               />
             </RadixDialog.Overlay>
-            <RadixDialog.Content asChild>
-              <motion.div
-                className={`dialog dialog--${tone}`}
-                style={{ maxWidth: width, transformOrigin: 'center center' }}
-                variants={popVariants}
-                initial="hidden"
-                animate="visible"
-                exit="exit"
-                transition={springPop}
-              >
-                <div className="dialog__header">
-                  {hasIcon ? (
-                    <div className="dialog__icon" aria-hidden="true">
-                      {resolvedIcon}
+            <div className="dialog-layer">
+              <RadixDialog.Content asChild>
+                <motion.div
+                  className={`dialog dialog--${tone}`}
+                  style={{ maxWidth: width, transformOrigin: 'center center' }}
+                  variants={popVariants}
+                  initial="hidden"
+                  animate="visible"
+                  exit="exit"
+                  transition={springPop}
+                >
+                  <div className="dialog__header">
+                    {hasIcon ? (
+                      <div className="dialog__icon" aria-hidden="true">
+                        {resolvedIcon}
+                      </div>
+                    ) : null}
+                    <div className="dialog__heading">
+                      <RadixDialog.Title className="dialog__title">{title}</RadixDialog.Title>
+                      {description ? (
+                        <RadixDialog.Description className="dialog__desc">
+                          {description}
+                        </RadixDialog.Description>
+                      ) : null}
                     </div>
-                  ) : null}
-                  <div className="dialog__heading">
-                    <RadixDialog.Title className="dialog__title">{title}</RadixDialog.Title>
-                    {description ? (
-                      <RadixDialog.Description className="dialog__desc">
-                        {description}
-                      </RadixDialog.Description>
+                    {showCloseButton ? (
+                      <RadixDialog.Close asChild>
+                        <IconButton
+                          label="关闭对话框"
+                          className="dialog__close"
+                          disabled={closeDisabled}
+                        >
+                          <XIcon size={16} />
+                        </IconButton>
+                      </RadixDialog.Close>
                     ) : null}
                   </div>
-                  {showCloseButton ? (
-                    <RadixDialog.Close asChild>
-                      <IconButton
-                        label="关闭对话框"
-                        className="dialog__close"
-                        disabled={closeDisabled}
-                      >
-                        <XIcon size={16} />
-                      </IconButton>
-                    </RadixDialog.Close>
-                  ) : null}
-                </div>
-                {children ? <div className="dialog__body">{children}</div> : null}
-                {footer ? <div className="dialog__footer">{footer}</div> : null}
-              </motion.div>
-            </RadixDialog.Content>
+                  {children ? <div className="dialog__body">{children}</div> : null}
+                  {footer ? <div className="dialog__footer">{footer}</div> : null}
+                </motion.div>
+              </RadixDialog.Content>
+            </div>
           </RadixDialog.Portal>
         ) : null}
       </AnimatePresence>

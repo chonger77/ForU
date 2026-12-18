@@ -67,8 +67,8 @@ fi
 
 echo "==> [1/4] 签名 $APP_PATH"
 # 签名顺序：内到外逐层。
-# 1) 资源目录中的嵌套 Mach-O：llama-server 可执行文件与全部 dylib
-#    （Contents/Resources/resources/engine/llama/ 下）。
+# 1) 资源目录中的嵌套 Mach-O：llama-server、MLX 自带 Python 与全部 dylib/.so
+#    （Contents/Resources/resources/engine/ 下，按 file 类型筛选，跳过 shell wrapper）。
 # 2) Contents/MacOS/ 下除主程序外的可执行文件（foru CLI）。
 # 3) Contents/MacOS/ 主程序。
 # 4) .app 本体（不再用 --deep：嵌套已逐层签完，--deep 会重复签名且被 Apple 不推荐）。
@@ -83,14 +83,16 @@ if [[ -d "$ENGINE_DIR" ]]; then
     while IFS= read -r -d '' lib; do
       sign_file "$lib"
     done
-  # llama-server 等可执行文件（非 .dylib 后缀，旧版脚本遗漏的就是这里）。
-  if [[ -d "$ENGINE_DIR/llama" ]]; then
-    find "$ENGINE_DIR/llama" -maxdepth 1 -type f -perm -111 -print0 |
-      while IFS= read -r -d '' bin; do
+  # llama-server、mlx/python/bin/python3.x 等可执行文件；
+  # 用 file 过滤掉 mlx server wrapper 这类 shell 脚本，避免 codesign 误签。
+  find "$ENGINE_DIR" -type f -perm -111 -print0 |
+    while IFS= read -r -d '' bin; do
+      [[ "$bin" == *.dylib || "$bin" == *.so ]] && continue
+      if file -b "$bin" | grep -q 'Mach-O'; then
         sign_file "$bin"
-      done
-  fi
-  echo "    已签名引擎资源（dylib + llama-server）"
+      fi
+    done
+  echo "    已签名引擎资源（dylib / .so / Mach-O 可执行文件）"
 fi
 
 find "$APP_PATH/Contents/MacOS" -maxdepth 1 -type f -perm -111 -print0 |

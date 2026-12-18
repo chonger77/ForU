@@ -62,7 +62,7 @@ export const useRuntimeStore = create<RuntimeStore>((set, get) => ({
   useDomesticPreset: async () => {
     const saved = await get().save({
       pipIndex: 'tsinghua',
-      githubProxy: 'https://ghproxy.net',
+      githubProxy: 'https://gh-proxy.com',
       hfPreferMirror: true,
     })
     if (saved) useUiStore.getState().toast('success', '已切换为国内网络配置')

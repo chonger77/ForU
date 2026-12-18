@@ -1652,12 +1652,14 @@
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(248px, 1fr));
   gap: 14px;
-  align-items: start;
+  /* 同一行等高，避免标签数量不同导致卡片高度和底部按钮参差。 */
+  align-items: stretch;
 }
 .model-card {
   display: flex;
   flex-direction: column;
   gap: 14px;
+  height: 100%;
   min-width: 0;
   padding: 16px;
   border: 1px solid var(--color-border-subtle);
@@ -1746,8 +1748,14 @@
 }
 .model-card__specs small { font-size: 10px; color: var(--color-text-muted); }
 
-/* 能力标签：常显，弱化样式 */
-.model-card__tags { display: flex; flex-wrap: wrap; gap: 5px; min-height: 19px; }
+/* 能力标签：预留两行高度，标签数量不同也不影响底部操作的位置 */
+.model-card__tags {
+  display: flex;
+  flex-wrap: wrap;
+  align-content: flex-start;
+  gap: 5px;
+  min-height: 44px;
+}
 .tag {
   display: inline-flex;
   align-items: center;
@@ -1757,9 +1765,11 @@
   color: var(--color-text-secondary);
   font-size: 10.5px;
   line-height: 1.5;
+  white-space: nowrap;
 }
 .tag--success { color: var(--color-success); background: var(--color-success-soft); }
 .tag--warn { color: var(--color-warning); background: var(--color-warning-soft); }
+.tag--danger { color: var(--color-danger); background: var(--color-danger-soft); }
 .tag--muted { color: var(--color-text-muted); background: transparent; }
 
 /* 底部：主操作 + 详情开关 */
@@ -2226,6 +2236,8 @@
   min-height: 34px;
   margin-bottom: 20px;
 }
+/* 筛选与刷新属于同一操作组，避免刷新按钮孤悬在行尾。 */
+.tasks-toolbar__controls { display: flex; align-items: center; gap: 8px; flex: 1 1 auto; min-width: 0; }
 .page--tasks .tasks-search { position: relative; flex: 0 1 260px; height: 34px; }
 .tasks-search__icon {
   position: absolute;
@@ -2266,10 +2278,26 @@
   cursor: pointer;
 }
 .tasks-search__clear:hover { background: var(--color-surface-3); color: var(--color-text-primary); }
+.tasks-search__kbd {
+  position: absolute;
+  top: 50%;
+  right: 8px;
+  transform: translateY(-50%);
+  padding: 2px 5px;
+  border: 1px solid var(--task-line);
+  border-radius: 4px;
+  background: var(--color-surface-2);
+  color: var(--color-text-muted);
+  font-family: inherit;
+  font-size: 10px;
+  line-height: 1;
+  pointer-events: none;
+}
 .page--tasks .tasks-filters {
   display: flex;
   align-items: center;
   gap: 3px;
+  flex: 1 1 auto;
   height: 34px;
   min-width: 0;
   padding: 3px;
@@ -2278,6 +2306,13 @@
   border: 1px solid var(--task-line);
   border-radius: 8px;
   background: var(--color-surface-1);
+}
+.tasks-filters__divider {
+  flex: 0 0 auto;
+  width: 1px;
+  height: 16px;
+  margin: 0 3px;
+  background: var(--task-line);
 }
 .page--tasks .tasks-filters::-webkit-scrollbar { display: none; }
 .page--tasks .tasks-filter {
@@ -2295,7 +2330,7 @@
   cursor: pointer;
 }
 .page--tasks .tasks-filter:hover { color: var(--color-text-primary); }
-.page--tasks .tasks-filter--active { background: var(--color-surface-3); color: var(--color-text-primary); }
+.page--tasks .tasks-filter--active { background: var(--color-accent-soft); color: var(--color-accent-strong); font-weight: 600; }
 .tasks-filter__count {
   display: inline-grid;
   place-items: center;
@@ -2304,18 +2339,19 @@
   margin-left: 5px;
   padding: 0 4px;
   border-radius: var(--radius-pill);
-  background: var(--color-accent-soft);
-  color: var(--color-accent-strong);
+  background: var(--color-surface-3);
+  color: var(--color-text-secondary);
   font-size: 10px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
+.tasks-filter--active .tasks-filter__count { background: var(--color-accent-soft); color: var(--color-accent-strong); }
 .tasks-filter__count.is-urgent { background: var(--color-warning-soft); color: var(--color-warning); }
-.page--tasks .tasks-toolbar > .btn--icon {
+.tasks-filter__count.is-danger { background: var(--color-danger-soft); color: var(--color-danger); }
+.page--tasks .tasks-toolbar__controls .btn--icon {
   flex: 0 0 auto;
   width: 34px;
   height: 34px;
-  margin-left: auto;
   border: 1px solid var(--task-line);
   border-radius: 8px;
   background: var(--color-surface-1);
@@ -2496,7 +2532,7 @@
 }
 .page--tasks .task-detail-panel { gap: 18px; }
 
-/* ---- 侧栏 Dock：前四 / 后二分组，激活态左侧指示条 ---- */
+/* ---- 侧栏 Dock：前四 / 后二分组；激活态只用底色，不再画左侧指示条 ---- */
 .rail__dock { gap: 3px; padding: 8px 7px 10px; }
 .rail-dock__divider {
   flex: 0 0 auto;
@@ -2508,17 +2544,8 @@
 }
 .rail-dock__btn { height: 34px; border-radius: 8px; }
 .rail-dock__btn svg { display: block; }
-.rail-dock__btn--active::before {
-  content: '';
-  position: absolute;
-  left: -3px;
-  top: 50%;
-  width: 2px;
-  height: 16px;
-  border-radius: 2px;
-  background: var(--color-accent);
-  transform: translateY(-50%);
-}
+/* 选中态左侧竖线已移除：激活含义由底色 + 强调色图标承担。 */
+.rail-dock__btn--active::before { display: none; }
 .rail-dock__badge {
   top: 2px;
   right: 3px;
@@ -2781,19 +2808,37 @@
 }
 .models-local-summary b { color: var(--color-text-primary); font-weight: 600; font-variant-numeric: tabular-nums; }
 
-/* 发现页：用途 / 规模筛选行与搜索同行 */
+/* 发现页：用途 / 规模是两个独立筛选维度，不能看起来像同一组选项。
+   维度名做小号说明标题放在选项上方，容器本身只承载分组，不参与点选。 */
 .discover-filters {
   display: flex;
-  align-items: center;
-  gap: 10px;
+  align-items: flex-start;
+  gap: 8px;
   flex-wrap: wrap;
-  padding: 11px 0 13px;
+  padding: 10px 0 12px;
   margin-bottom: 6px;
   border-bottom: 1px solid var(--color-border-subtle);
 }
-.discover-filters__group { display: flex; align-items: center; gap: 8px; }
-.discover-filters__label { font-size: 11px; color: var(--color-text-muted); }
-.discover-filters__count { margin-left: auto; font-size: 11px; color: var(--color-text-muted); font-variant-numeric: tabular-nums; }
+.discover-filters__group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding: 8px 10px 9px;
+  border: 1px solid var(--color-border-subtle);
+  border-radius: 10px;
+  background: var(--color-surface-1);
+}
+.discover-filters__label {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  color: var(--color-text-muted);
+  pointer-events: none;
+  user-select: none;
+}
+.discover-filters__group .seg-tabs { --seg-thumb: var(--color-bg-elevated); }
+.discover-filters__count { margin-left: auto; align-self: center; font-size: 11px; color: var(--color-text-muted); font-variant-numeric: tabular-nums; }
 
 /* 发现卡片：多列网格 + 硬件适配提示 */
 .discover-grid {
@@ -3090,4 +3135,50 @@
   .rt-arch__listhead, .rt-arch__row { grid-template-columns: minmax(90px, 1fr) minmax(120px, 1fr); }
   .rt-arch__listhead > :nth-child(3), .rt-arch__note { display: none; }
   .rt-vpanel, .rt-vsummary { padding-left: 16px; }
+}
+
+/* ============================================================
+   rebuild v10 — UI 细节收尾
+   1) 侧栏 Dock 选中态不再画左侧竖线（选中态由底色 + 图标强调承担）。
+   2) 诊断中心筛选切换改用全站统一的 SegmentedTabs，与模型库一致。
+   3) 设置左导航去掉整列边框/阴影，改成清爽的浅底胶囊列表。
+   4) 高级页硬件信息取消展开/合起，固定四宫格平铺并扩充字段。
+   ============================================================ */
+
+/* ---- 3) 设置左导航：无边框、无阴影的浅底胶囊 ---- */
+.settings-nav {
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.settings-nav__item {
+  min-height: 42px;
+  padding: 7px 12px;
+  border: none;
+  border-radius: 9px;
+}
+.settings-nav__item--active,
+.settings-nav__item--active:hover {
+  background: var(--color-accent-soft);
+  box-shadow: inset 0 0 0 1px var(--color-accent-border);
+}
+.settings-nav__item--active .settings-nav__label { color: var(--color-accent-strong); }
+
+/* ---- 4) 硬件信息：固定四宫格平铺，两组网格口径一致 ---- */
+.settings-hardware-grid,
+.settings-hardware-grid--full {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+.settings-hardware-item {
+  min-height: 66px;
+  padding: 11px 12px;
+}
+.settings-hardware-item strong { font-variant-numeric: tabular-nums; }
+.settings-hardware-item small { display: block; margin-top: 2px; font-size: 10px; color: var(--color-text-muted); }
+@media (max-width: 1180px) {
+  .settings-hardware-grid,
+  .settings-hardware-grid--full { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }

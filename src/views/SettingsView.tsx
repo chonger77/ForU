@@ -320,7 +320,6 @@ export function SettingsView() {
             )
           })}
           {/* 系统三页（运行时 / 换源 / 诊断）已回到侧栏 Dock 一级直达，这里不再重复入口。 */}
-          <div className="settings-nav__privacy"><CheckIcon size={13} />偏好与数据仅保存在本机</div>
         </nav>
 
         <div className="settings-view__content" data-category={category}>
@@ -988,20 +987,21 @@ export function SettingsView() {
                       <div className="settings-hardware-item"><span>芯片 / 架构</span><strong title={`${hw.cpuBrand || hw.arch} · ${hw.arch}`}>{hw.cpuBrand || hw.arch}</strong><small>{hw.arch}</small></div>
                       <div className="settings-hardware-item"><span>物理内存</span><strong>{formatGb(hw.totalMemoryBytes)}</strong><small>设备总内存</small></div>
                       <div className="settings-hardware-item"><span>可用预算</span><strong>{formatGb(hw.usableMemoryBytes)}</strong><small>扣除系统预留</small></div>
-                      <div className="settings-hardware-item"><span>推荐档位</span><strong>{hw.recommendedTierGb} GB</strong><small>按当前硬件估算</small></div>
+                      <div className="settings-hardware-item"><span>推荐档位</span><strong>{hw.recommendedTierGb} GB</strong><small>推理性能系数 {hw.throughputRatio.toFixed(2)}×</small></div>
+                    </div>
+                    <div className="settings-hardware-grid settings-hardware-grid--full">
+                      <div className="settings-hardware-item"><span>CPU 核心</span><strong>{hw.cpuCores} 核</strong><small>逻辑核心数</small></div>
+                      <div className="settings-hardware-item"><span>计算平台</span><strong>{hw.appleSilicon ? 'Apple Silicon' : 'Intel Mac'}</strong><small>{hw.appleSilicon ? 'Metal 加速' : '通用计算'}</small></div>
+                      <div className="settings-hardware-item"><span>操作系统</span><strong title={`${hw.osName} ${hw.osVersion}`}>{hw.osVersion}</strong><small>{hw.osName} {hw.arch}</small></div>
+                      <div className="settings-hardware-item"><span>系统可用内存</span><strong>{formatGb(hw.availableMemoryBytes)}</strong><small>当前空闲</small></div>
+                      {/* 内存类一律用二进制口径（与上面的「物理内存」一致），
+                          文件体积才用十进制（与 Finder 一致）。 */}
+                      <div className="settings-hardware-item"><span>其他应用占用</span><strong>{formatGb(hw.otherAppsBytes)}</strong><small>已分配给其他进程</small></div>
+                      <div className="settings-hardware-item"><span>界面内存预算</span><strong>{hw.memBudgetMib} MiB</strong><small>本应用常驻预留</small></div>
+                      <div className="settings-hardware-item"><span>KV 缓存预算</span><strong>{formatGb(hw.estimatedKvBytes)}</strong><small>按默认上下文估算</small></div>
+                      <div className="settings-hardware-item"><span>默认上下文</span><strong>{hw.defaultCtx.toLocaleString('en-US')}</strong><small>tokens</small></div>
                     </div>
                     <div className="capability-row"><Badge tone={hw.appleSilicon ? 'success' : 'warning'}>{hw.appleSilicon ? 'Apple Silicon' : 'Intel Mac'}</Badge><Badge>{hw.osName} {hw.osVersion}</Badge></div>
-                    <details className="settings-disclosure">
-                      <summary><ChevronRightIcon size={14} />详细硬件信息</summary>
-                      <div className="settings-disclosure__body">
-                        <div className="kv-row"><span className="kv-row__k">系统预留</span><span className="kv-row__v">4.0 GB</span></div>
-                        <div className="kv-row"><span className="kv-row__k">界面内存预算</span><span className="kv-row__v">{hw.memBudgetMib} MiB</span></div>
-                        {/* 内存类一律用二进制口径（与上面的「物理内存」一致），
-                            文件体积才用十进制（与 Finder 一致）。 */}
-                        <div className="kv-row"><span className="kv-row__k">其他应用占用</span><span className="kv-row__v">{formatGb(hw.otherAppsBytes)}</span></div>
-                        <div className="kv-row"><span className="kv-row__k">KV 缓存占用估算</span><span className="kv-row__v">{formatGb(hw.estimatedKvBytes)}</span></div>
-                      </div>
-                    </details>
                   </>
                 ) : <div className="panel-empty">正在读取硬件信息…</div>}
               </SettingsSection>

@@ -73,6 +73,27 @@ else
   echo "  ⚠️  未内置 llama-server（构建时引擎资源缺失；app 仍可用但无法本地推理）"
 fi
 
+MLX_DIR="$APP_PATH/Contents/Resources/resources/engine/mlx"
+if [[ -f "$MLX_DIR/version.txt" && -x "$MLX_DIR/python/bin/python" ]]; then
+  echo "  ✅ 内置 MLX 运行时存在"
+  check "MLX server 入口"  test -f "$MLX_DIR/python/bin/mlx_lm.server"
+  check "MLX-VLM server 入口" test -f "$MLX_DIR/python/bin/mlx_vlm.server"
+  mlx_versions="$(cat "$MLX_DIR/version.txt" | tr '\n' ' ')"
+  echo "  版本标记：$mlx_versions"
+  if "$MLX_DIR/python/bin/python" -c \
+      'import importlib.metadata as m; m.version("mlx-lm"); m.version("mlx-vlm")' >/dev/null 2>&1; then
+    echo "  ✅ 内置独立 Python 可导入 mlx-lm / mlx-vlm"
+  else
+    echo "  ❌ 内置独立 Python 无法导入 MLX 包"
+    FAIL=1
+  fi
+elif [[ "$(uname -m)" == "arm64" ]]; then
+  echo "  ❌ Apple Silicon 产物缺少内置 MLX 运行时"
+  FAIL=1
+else
+  echo "  ⚠️  非 Apple Silicon，跳过 MLX 运行时校验"
+fi
+
 echo "==> [4] 二进制架构"
 arch_main="$(lipo -archs "$APP_PATH/Contents/MacOS/app" 2>/dev/null || echo unknown)"
 arch_host="$(uname -m)"

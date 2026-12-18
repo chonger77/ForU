@@ -125,16 +125,59 @@ fn is_pip_direct_reference(value: &str) -> bool {
         || lower.contains(" @ https://")
 }
 
-/// GitHub 直链 + 可选代理兜底（ghproxy / gh-proxy 等前缀）。
-fn github_download_urls(url: &str, proxy: &str) -> Vec<String> {
-    let mut urls = vec![url.to_string()];
+/// 内置 GitHub 兜底代理：只用于 github.com 链接，不代理其它站点。
+/// gh-proxy.com 官方文档使用完整 `https://github.com/...`；ghproxy.net 使用
+/// 去掉 scheme 的旧格式。两者都保留，国内网络不必手动试错。
+const FALLBACK_GITHUB_PROXIES: &[&str] = &["https://gh-proxy.com", "https://ghproxy.net"];
+
+/// 按某个代理前缀生成候选 URL。不同公共网关的重写规则并不一致：
+/// - gh-proxy.com / gh-proxy.org：文档要求 `{prefix}/https://github.com/...`
+/// - ghproxy.net：只认 `{prefix}/github.com/...`
+/// - 自定义代理：两种都试，按「完整 URL → 去掉 scheme」顺序。
+fn proxied_github_urls(url: &str, proxy: &str) -> Vec<String> {
     let prefix = proxy.trim().trim_end_matches('/');
-    if !prefix.is_empty() && url.starts_with("https://github.com/") {
-        let proxied = format!("{}/{}", prefix, url.trim_start_matches("https://"));
-        // 用户显式配置了代理说明直连不通：代理优先，避免每次先在直连上耗满
-        // 超时才轮到代理（「检查更新一直转圈」）。无代理时保持直连。
-        urls.insert(0, proxied);
+    if prefix.is_empty()
+        || (!url.starts_with("https://github.com/") && !url.starts_with("http://github.com/"))
+    {
+        return Vec::new();
     }
+    let full = format!("{prefix}/{url}");
+    let without_scheme = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url);
+    let legacy = format!("{prefix}/{without_scheme}");
+    let lower = prefix.to_ascii_lowercase();
+    if lower.contains("ghproxy.net") {
+        vec![legacy]
+    } else {
+        vec![full, legacy]
+    }
+}
+
+/// GitHub 直链 + 代理候选（去重）。
+///
+/// - 配置了代理：代理候选优先（显式配置意味着直连不通），内置兜底代理次之，直连最后；
+/// - 未配置代理：直连优先，失败后自动回退内置代理。
+/// 这样国内环境不会因为某一家网关改了 URL 规则就永久 404。
+fn github_download_urls(url: &str, proxy: &str) -> Vec<String> {
+    let configured = proxy.trim().trim_end_matches('/');
+    let mut urls = Vec::new();
+    if configured.is_empty() {
+        urls.push(url.to_string());
+    } else {
+        urls.extend(proxied_github_urls(url, configured));
+    }
+    for fallback in FALLBACK_GITHUB_PROXIES {
+        if !configured.eq_ignore_ascii_case(fallback) {
+            urls.extend(proxied_github_urls(url, fallback));
+        }
+    }
+    if !configured.is_empty() {
+        urls.push(url.to_string());
+    }
+    let mut seen = std::collections::HashSet::new();
+    urls.retain(|candidate| seen.insert(candidate.clone()));
     urls
 }
 
@@ -441,6 +484,115 @@ fn bundled_candidates(root: Option<&Path>, exe_dir: Option<&Path>, subdir: &str,
     candidates
 }
 
+/// 应用内置资源中的任意路径（相对 `engine/`），兼容 dev / release 两种布局。
+fn bundled_runtime_candidates(relative: &str) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(root) = resource_dir() {
+        candidates.push(root.join("resources/engine").join(relative));
+        candidates.push(root.join("engine").join(relative));
+    }
+    for exe_dir in current_exe_dirs() {
+        candidates.push(exe_dir.join("resources/engine").join(relative));
+        candidates.push(exe_dir.join("engine").join(relative));
+        candidates.push(exe_dir.join("../Resources/engine").join(relative));
+        candidates.push(exe_dir.join("../Resources/resources/engine").join(relative));
+    }
+    candidates
+}
+
+fn bundled_runtime_file(relative: &str) -> Option<PathBuf> {
+    bundled_runtime_candidates(relative)
+        .into_iter()
+        .find(|path| path.is_file())
+}
+
+fn bundled_runtime_dir(relative: &str) -> Option<PathBuf> {
+    bundled_runtime_candidates(relative)
+        .into_iter()
+        .find(|path| path.is_dir())
+}
+
+/// 内置 MLX 独立 Python（不是 venv）；用户更新过的本地副本优先在调用处处理。
+fn bundled_mlx_python() -> Option<PathBuf> {
+    bundled_runtime_file("mlx/python/bin/python")
+}
+
+/// 内置运行时版本标记：llama 直接读构建号，MLX 读 key=value 清单。
+fn bundled_runtime_version(id: &str) -> String {
+    let relative = match id {
+        "llamacpp" => "llama/version.txt",
+        "mlx" => "mlx/version.txt",
+        "mlx-vlm" => "mlx/version.txt",
+        _ => return String::new(),
+    };
+    let Some(path) = bundled_runtime_file(relative) else {
+        return String::new();
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return String::new();
+    };
+    if id == "llamacpp" {
+        return text.trim().to_string();
+    }
+    let key = if id == "mlx" { "mlx-lm" } else { "mlx-vlm" };
+    text.lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once('=')?;
+            (name.trim() == key).then(|| value.trim().to_string())
+        })
+        .unwrap_or_default()
+}
+
+/// 递归复制内置 MLX runtime 到用户目录，供「更新」使用。
+/// 内置的是可重定位的独立 Python，整目录复制到 runtime/mlx-venv 后即可
+/// 直接 pip 升级；沿用旧目录名，避免已有软链和版本标记失效。
+fn seed_mlx_runtime_from_bundle(data_dir: &Path) -> AppResult<()> {
+    let local_venv = data_dir.join("runtime/mlx-venv");
+    if venv_python(&local_venv).is_file() {
+        return Ok(());
+    }
+    let Some(bundle) = bundled_runtime_dir("mlx") else {
+        return Ok(());
+    };
+    copy_dir_recursive(&bundle.join("python"), &local_venv)?;
+    Ok(())
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> AppResult<()> {
+    std::fs::create_dir_all(dst)
+        .map_err(|e| AppError::Engine(format!("创建运行时目录失败: {e}")))?;
+    for entry in std::fs::read_dir(src)
+        .map_err(|e| AppError::Engine(format!("读取内置运行时失败: {e}")))?
+    {
+        let entry = entry.map_err(|e| AppError::Engine(format!("读取内置运行时失败: {e}")))?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        let ty = entry
+            .file_type()
+            .map_err(|e| AppError::Engine(format!("读取运行时文件类型失败: {e}")))?;
+        if ty.is_dir() {
+            copy_dir_recursive(&from, &to)?;
+        } else if ty.is_symlink() {
+            #[cfg(unix)]
+            {
+                let target = std::fs::read_link(&from)
+                    .map_err(|e| AppError::Engine(format!("读取运行时软链失败: {e}")))?;
+                let _ = std::fs::remove_file(&to);
+                std::os::unix::fs::symlink(target, &to)
+                    .map_err(|e| AppError::Engine(format!("复制运行时软链失败: {e}")))?;
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = std::fs::copy(&from, &to);
+            }
+        } else if ty.is_file() {
+            std::fs::copy(&from, &to)
+                .map_err(|e| AppError::Engine(format!("复制运行时文件失败: {e}")))?;
+        }
+    }
+    Ok(())
+}
+
 /// 解析可执行文件：环境变量 → 应用内置资源 → 应用数据目录 → Homebrew → PATH。
 ///
 /// 内置资源目录（打包后由 bundle.resources 放入）：
@@ -549,12 +701,15 @@ pub fn llama_server_binary(data_dir: &Path) -> Option<PathBuf> {
 }
 
 pub fn mlx_server_binary(data_dir: &Path) -> Option<PathBuf> {
+    // 用户在运行时中心更新过的版本必须优先，否则会一直跑内置旧版。
+    let local = data_dir.join("runtime/mlx-venv/bin/mlx_lm.server");
+    if local.is_file() {
+        return Some(local);
+    }
+    if let Some(bundled) = bundled_runtime_file("mlx/python/bin/mlx_lm.server") {
+        return Some(bundled);
+    }
     resolve_binary(&["mlx_lm.server"], data_dir).or_else(|| {
-        // 自动安装后的 venv 内路径（symlink 可能未建或失效时的兜底）。
-        let venv = data_dir.join("runtime/mlx-venv/bin/mlx_lm.server");
-        if venv.is_file() {
-            return Some(venv);
-        }
         // 开发环境的本地 venv 兜底（uv / pip 安装的 mlx-lm）。
         let cwd = std::env::current_dir().ok()?;
         for candidate in [
@@ -567,6 +722,27 @@ pub fn mlx_server_binary(data_dir: &Path) -> Option<PathBuf> {
         }
         None
     })
+}
+
+/// mlx-vlm 与 mlx-lm 共用 venv：本地更新优先，其次内置，最后 PATH。
+pub fn mlx_vlm_server_binary(data_dir: &Path) -> Option<PathBuf> {
+    let local = venv_mlx_vlm_server(data_dir);
+    if local.is_file() {
+        return Some(local);
+    }
+    if let Some(bundled) = bundled_runtime_file("mlx/python/bin/mlx_vlm.server") {
+        return Some(bundled);
+    }
+    resolve_binary(&["mlx_vlm.server"], data_dir)
+}
+
+/// 当前实际使用的 MLX venv Python：本地更新版优先，否则内置版。
+fn active_mlx_python(data_dir: &Path) -> PathBuf {
+    let local = venv_python(&data_dir.join("runtime/mlx-venv"));
+    if local.is_file() {
+        return local;
+    }
+    bundled_mlx_python().unwrap_or(local)
 }
 
 /// 读取解释器的 (major, minor)。用于判断既有 venv 是否满足新包要求。
@@ -688,6 +864,19 @@ fn ensure_pip(python: &Path, label: &str) -> AppResult<()> {
     Ok(())
 }
 
+/// 内置运行时是独立 Python，带 EXTERNALLY-MANAGED 标记；pip 升级时必须显式放行。
+/// 真正的 venv 没有这个标记，不加参数，兼容旧版 pip。
+fn pip_break_system_packages_needed(data_dir: &Path) -> bool {
+    let root = data_dir.join("runtime/mlx-venv");
+    let Ok(entries) = std::fs::read_dir(root.join("lib")) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        entry.file_type().map(|ty| ty.is_dir()).unwrap_or(false)
+            && entry.path().join("EXTERNALLY-MANAGED").is_file()
+    })
+}
+
 /// 确保 venv 存在且 Python 版本满足要求；不满足时重建（保留同一路径，
 /// 所以 runtime 根目录下的 mlx_lm.server symlink 无需改动）。
 fn ensure_venv(
@@ -766,6 +955,9 @@ pub async fn install_mlx(
         move || -> AppResult<Option<PathBuf>> {
             std::fs::create_dir_all(&runtime_dir)
                 .map_err(|e| AppError::Engine(format!("创建运行时目录失败: {e}")))?;
+            // 用户点击更新时，若本地还没有 venv，先从内置 runtime 复制一份，
+            // 之后 pip 只升级变化的包，不再重新下载整个 Python 环境。
+            seed_mlx_runtime_from_bundle(&data_dir)?;
             if !force {
                 if let Some(path) = mlx_server_binary(&data_dir) {
                     return Ok(Some(path));
@@ -799,6 +991,9 @@ pub async fn install_mlx(
     // uv 创建的 venv 没有 bin/pip，统一用 `python -m pip`（ensure_venv 已引导 pip）。
     let python = venv_python(&venv_dir);
     let mut args: Vec<&str> = vec!["-m", "pip", "install", "--disable-pip-version-check"];
+    if pip_break_system_packages_needed(data_dir) {
+        args.push("--break-system-packages");
+    }
     if force {
         args.push("--upgrade");
     }
@@ -865,7 +1060,7 @@ pub fn venv_mlx_vlm_server(data_dir: &Path) -> PathBuf {
 /// 必须用实时值：用户在应用外手动 pip 升级过、或应用启动前缓存了旧版本，
 /// 都会让「只判断二进制是否存在」的旧逻辑跳过升级，导致新架构加载失败。
 async fn mlx_vlm_installed_version(data_dir: &Path) -> String {
-    let python = venv_python(&data_dir.join("runtime/mlx-venv"));
+    let python = active_mlx_python(data_dir);
     if !python.is_file() {
         return String::new();
     }
@@ -925,6 +1120,7 @@ pub async fn install_mlx_vlm(
     let data_dir_owned = data_dir.to_path_buf();
     let venv_dir_owned = venv_dir.clone();
     let python = tokio::task::spawn_blocking(move || {
+        seed_mlx_runtime_from_bundle(&data_dir_owned)?;
         ensure_venv(&data_dir_owned, &venv_dir_owned, (3, 11), "MLX")
     })
     .await
@@ -937,6 +1133,9 @@ pub async fn install_mlx_vlm(
         v => format!("mlx-vlm=={v}"),
     };
     let mut args: Vec<&str> = vec!["-m", "pip", "install", "--disable-pip-version-check"];
+    if pip_break_system_packages_needed(data_dir) {
+        args.push("--break-system-packages");
+    }
     if force {
         args.push("--upgrade");
     }
@@ -983,11 +1182,13 @@ pub async fn ensure_mlx_vlm_runtime(data_dir: &Path) -> AppResult<PathBuf> {
         .unwrap_or_default();
     let required = resolve_required_mlx_vlm_version(&pinned);
     let installed = mlx_vlm_installed_version(data_dir).await;
-    let venv_server = venv_mlx_vlm_server(data_dir);
-    if !installed.is_empty() && version_at_least(&installed, &required) && venv_server.is_file() {
-        return Ok(venv_server);
+    let server = mlx_vlm_server_binary(data_dir);
+    if !installed.is_empty() && version_at_least(&installed, &required) {
+        if let Some(server) = server {
+            return Ok(server);
+        }
     }
-    if !installed.is_empty() {
+    if !installed.is_empty() && !version_at_least(&installed, &required) {
         log::info!("mlx-vlm 已安装 {installed}，低于所需 {required}，开始升级");
     }
     install_mlx_vlm(data_dir, &required, !installed.is_empty(), None).await
@@ -1191,8 +1392,8 @@ pub async fn install_mistralrs(
     }
     let bytes = bytes.ok_or_else(|| {
         AppError::Engine(format!(
-            "下载 mistral.rs 失败（直连{}代理均不可用）: {last_error}。可在运行时中心配置 GitHub 代理后重试",
-            if urls.len() > 1 { "与" } else { "" }
+            "下载 mistral.rs 失败（已尝试 {} 个直连/代理端点，最后错误: {last_error}）。可在运行时中心配置 GitHub 代理后重试",
+            urls.len()
         ))
     })?;
     std::fs::write(&archive, &bytes)
@@ -1442,8 +1643,8 @@ pub async fn install_llamacpp_with_progress(
     }
     let bytes = bytes.ok_or_else(|| {
         AppError::Engine(format!(
-            "下载 llama.cpp 失败（直连{}代理均不可用）: {last_error}。可在运行时中心配置 GitHub 代理后重试",
-            if urls.len() > 1 { "与" } else { "" }
+            "下载 llama.cpp 失败（已尝试 {} 个直连/代理端点，最后错误: {last_error}）。可在运行时中心配置 GitHub 代理后重试",
+            urls.len()
         ))
     })?;
 
@@ -1528,6 +1729,13 @@ pub fn llamacpp_installed_tag(data_dir: &Path) -> String {
     std::fs::read_to_string(data_dir.join("runtime/llama/version.txt"))
         .map(|s| s.trim().to_string())
         .unwrap_or_default()
+}
+
+/// 应用内置 llama-server 随包附带的构建号（`resources/engine/llama/version.txt`）。
+/// 用户尚未安装、且 `--version` 在沙箱/动态库环境下探测失败时用它兜底，
+/// 避免安装包明明内置了引擎却显示「版本未知」。
+pub fn bundled_llamacpp_tag() -> String {
+    bundled_runtime_version("llamacpp")
 }
 
 /// 确保 mistral.rs 可用：缺失时按运行时中心配置自动安装。
@@ -1660,7 +1868,7 @@ pub async fn ensure_onnx_runtime(data_dir: &Path) -> AppResult<(PathBuf, PathBuf
 /// Python 运行时的 venv 解释器版本，供运行时中心展示。
 pub fn runtime_python_version(id: &str, data_dir: &Path) -> String {
     let python = match id {
-        "mlx" | "mlx-vlm" => venv_python(&data_dir.join("runtime/mlx-venv")),
+        "mlx" | "mlx-vlm" => active_mlx_python(data_dir),
         "onnx" if cfg!(windows) => data_dir.join("runtime/onnx-venv/Scripts/python.exe"),
         "onnx" => data_dir.join("runtime/onnx-venv/bin/python"),
         _ => return String::new(),
@@ -1675,10 +1883,7 @@ pub fn runtime_path(id: &str, data_dir: &Path) -> Option<PathBuf> {
     match id {
         "llamacpp" => llama_server_binary(data_dir),
         "mlx" => mlx_server_binary(data_dir),
-        "mlx-vlm" => {
-            let server = venv_mlx_vlm_server(data_dir);
-            server.is_file().then_some(server)
-        }
+        "mlx-vlm" => mlx_vlm_server_binary(data_dir),
         "mistralrs" => mistralrs_binary(data_dir),
         "onnx" => {
             let python = if cfg!(windows) {
@@ -1695,16 +1900,29 @@ pub fn runtime_path(id: &str, data_dir: &Path) -> Option<PathBuf> {
 
 /// venv 里某个包的安装目录（site-packages/<package>）。
 fn venv_package_dir(data_dir: &Path, package: &str) -> Option<PathBuf> {
-    let lib = data_dir.join("runtime/mlx-venv/lib");
-    let entries = std::fs::read_dir(lib).ok()?;
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.starts_with("python") {
-            continue;
+    let local = data_dir.join("runtime/mlx-venv");
+    let bundled = bundled_mlx_python()
+        .and_then(|python| python.parent().map(Path::to_path_buf))
+        .and_then(|bin| bin.parent().map(Path::to_path_buf));
+    let mut roots = vec![local];
+    if let Some(root) = bundled {
+        if !roots.contains(&root) {
+            roots.push(root);
         }
-        let candidate = entry.path().join(format!("site-packages/{package}"));
-        if candidate.is_dir() {
-            return Some(candidate);
+    }
+    for root in roots {
+        let Ok(entries) = std::fs::read_dir(root.join("lib")) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with("python") {
+                continue;
+            }
+            let candidate = entry.path().join(format!("site-packages/{package}"));
+            if candidate.is_dir() {
+                return Some(candidate);
+            }
         }
     }
     None
@@ -1803,6 +2021,16 @@ fn run_version(program: &Path, args: &[&str]) -> String {
 
 /// 运行时版本。Python 包用 importlib.metadata 读取，避免解析 pip freeze。
 pub fn runtime_version(id: &str, data_dir: &Path) -> String {
+    // 若用户曾更新过 MLX 但本地 venv 被清理，安装标记比内置版本更能代表
+    // 用户实际选择；本地 venv 存在时仍以实时探测为准。
+    if matches!(id, "mlx" | "mlx-vlm")
+        && !venv_python(&data_dir.join("runtime/mlx-venv")).is_file()
+    {
+        let marker = runtime_installed_version_marker(id, data_dir);
+        if !marker.is_empty() {
+            return marker;
+        }
+    }
     let python_version = |venv_python: PathBuf, package: &str| -> String {
         if !venv_python.is_file() {
             return String::new();
@@ -1821,8 +2049,8 @@ pub fn runtime_version(id: &str, data_dir: &Path) -> String {
         "llamacpp" | "mistralrs" | "ollama" => runtime_path(id, data_dir)
             .map(|p| run_version(&p, &["--version"]))
             .unwrap_or_default(),
-        "mlx" => python_version(venv_python(&data_dir.join("runtime/mlx-venv")), "mlx-lm"),
-        "mlx-vlm" => python_version(venv_python(&data_dir.join("runtime/mlx-venv")), "mlx-vlm"),
+        "mlx" => python_version(active_mlx_python(data_dir), "mlx-lm"),
+        "mlx-vlm" => python_version(active_mlx_python(data_dir), "mlx-vlm"),
         "onnx" => python_version(
             if cfg!(windows) {
                 data_dir.join("runtime/onnx-venv/Scripts/python.exe")
@@ -1835,10 +2063,14 @@ pub fn runtime_version(id: &str, data_dir: &Path) -> String {
     };
     // 与 llama.cpp 同一策略：子进程探测失败时读安装时写入的标记，
     // 避免「明明装好了却显示版本未知」（pip venv 异常、动态库被拦截等）。
-    if live.is_empty() {
-        runtime_installed_version_marker(id, data_dir)
+    if !live.is_empty() {
+        return live;
+    }
+    let marker = runtime_installed_version_marker(id, data_dir);
+    if marker.is_empty() {
+        bundled_runtime_version(id)
     } else {
-        live
+        marker
     }
 }
 
@@ -1857,7 +2089,16 @@ pub fn runtime_size(id: &str, data_dir: &Path) -> u64 {
         return std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
     }
     match id {
-        "mlx" => crate::infra::scanner::dir_size(&data_dir.join("runtime/mlx-venv")),
+        "mlx" => {
+            let local = data_dir.join("runtime/mlx-venv");
+            if local.is_dir() {
+                crate::infra::scanner::dir_size(&local)
+            } else {
+                bundled_runtime_dir("mlx/python")
+                    .map(|dir| crate::infra::scanner::dir_size(&dir))
+                    .unwrap_or(0)
+            }
+        }
         "onnx" => crate::infra::scanner::dir_size(&data_dir.join("runtime/onnx-venv")),
         _ => 0,
     }
@@ -2923,12 +3164,23 @@ mod tests {
     #[test]
     fn github_proxy_is_preferred_when_configured() {
         let url = "https://github.com/owner/repo/releases/download/v1/a.tar.gz";
+        // ghproxy.net 旧格式优先；其余内置网关兜底；直连最后。
         let urls = github_download_urls(url, "https://ghproxy.net");
-        assert_eq!(urls.len(), 2);
-        // 用户显式配置了代理说明直连不通：代理优先，避免先在直连上耗满超时。
         assert_eq!(urls[0], "https://ghproxy.net/github.com/owner/repo/releases/download/v1/a.tar.gz");
-        assert_eq!(urls[1], url);
-        assert_eq!(github_download_urls(url, "  ").len(), 1);
+        assert_eq!(urls[1], "https://gh-proxy.com/https://github.com/owner/repo/releases/download/v1/a.tar.gz");
+        assert_eq!(urls.last().map(String::as_str), Some(url));
+        assert_eq!(urls.len(), 4);
+
+        // gh-proxy.com 官方文档使用完整 https:// 格式，旧格式也应兼容。
+        let urls = github_download_urls(url, "https://gh-proxy.com/");
+        assert_eq!(urls[0], "https://gh-proxy.com/https://github.com/owner/repo/releases/download/v1/a.tar.gz");
+        assert_eq!(urls[1], "https://gh-proxy.com/github.com/owner/repo/releases/download/v1/a.tar.gz");
+        assert!(urls.iter().any(|candidate| candidate.starts_with("https://ghproxy.net/")));
+
+        // 未配置代理时直连优先，但失败后仍有内置代理兜底。
+        let urls = github_download_urls(url, "  ");
+        assert_eq!(urls[0], url);
+        assert_eq!(urls.len(), 4);
     }
 
     #[test]

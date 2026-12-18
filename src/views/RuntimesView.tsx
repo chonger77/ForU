@@ -455,16 +455,16 @@ export function RuntimesView() {
               <div className="settings-section__head">
                 <div>
                   <h2>GitHub 与 Hugging Face</h2>
-                  <p>GitHub 仅用于下载 mistral.rs 预编译包；直连失败才会使用代理。HF 镜像作为下载端点自动兜底。</p>
+                  <p>GitHub 用于 llama.cpp / mistral.rs 预编译包与版本列表；未配置代理时直连失败会自动回退内置代理，配置后优先走代理。HF 镜像作为下载端点自动兜底。</p>
                 </div>
               </div>
               <div className="settings-card">
-                <Field label="GitHub 下载代理" hint="留空直连；国内可填 https://ghproxy.net 或 https://gh-proxy.com">
+                <Field label="GitHub 下载代理" hint="留空先直连再自动回退内置代理；国内推荐 https://gh-proxy.com（也兼容 https://ghproxy.net）">
                   <input
                     key={config.githubProxy}
                     className="input"
                     defaultValue={config.githubProxy}
-                    placeholder="留空表示直连"
+                    placeholder="留空自动直连并回退内置代理"
                     onBlur={(event) => {
                       const value = event.target.value.trim().replace(/\/+$/, '')
                       if (value !== config.githubProxy) void save({ githubProxy: value })

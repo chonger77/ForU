@@ -1,8 +1,10 @@
-# 构建目录统一放到应用数据目录 ~/.foru/build-target，与其他 ForU 数据集中管理。
+# 构建目录约定：~/.foru/build-target（与其他 ForU 数据集中管理）。
 #
 # 历史：曾因 "can't find crate for phf_macros / serde ..." 报错把 target 外置到 /tmp。
 # 根因是 release 默认 `-C strip=debuginfo` 损坏 proc-macro .dylib 的 Mach-O LINKEDIT 段，
 # 已在 Cargo.toml 用 `[profile.release] strip = false` 根治，故无需再依赖 /tmp。
-[build]
-# Cargo 的 target-dir 不做 ~ 展开，需写绝对路径（与原 /tmp 配置同风格）。
-target-dir = "/Users/xiaochonger/.foru/build-target"
+#
+# 注意：Cargo 的 target-dir 不展开 ~ 或 ${HOME}，写绝对路径会把本机用户名泄漏进
+# 开源仓库。打包由 scripts/package.sh 通过 `export CARGO_TARGET_DIR="$HOME/.foru/build-target"`
+# 指定同一目录；直接 cargo build / tauri dev 使用默认 target 目录即可。
+# 因此这里不再设置 target-dir。
