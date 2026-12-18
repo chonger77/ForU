@@ -505,19 +505,11 @@ export const MessageBubble = memo(function MessageBubble({
   }
 
   return (
-    <article data-message-id={message.id} className={`msg msg--${message.role}${streaming ? ' msg--streaming' : ''}`}>
-      {!isUser ? (
-        <div className="msg__rail" aria-hidden>
-          <span className="msg__rail-mark"><img src="/foru-avatar.png" alt="" /></span>
-          <span className="msg__rail-line" />
-        </div>
-      ) : (
-        <div className="msg__rail" aria-hidden />
-      )}
+    <article data-message-id={message.id} className={`msg msg--${message.role}${streaming ? ' msg--streaming' : ''}${thinkingText && !message.content ? ' msg--thinking' : ''}`}>
       <div className="msg__main">
         <div className="msg__meta">
           <span className="msg__author">
-            {isUser ? <UserIcon size={13} /> : null}
+            {isUser ? <UserIcon size={12} /> : <span className="msg__author-mark" aria-hidden>F</span>}
             <span>{isUser ? '你' : 'ForU'}</span>
           </span>
           {/* 助手所用模型与作者、时间同一行紧凑展示；流式期间用引擎当前模型兜底 */}

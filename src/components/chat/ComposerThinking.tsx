@@ -44,6 +44,9 @@ export function ComposerThinking() {
   // 本地运行时只认开 / 关：低 / 中 / 高都会让模型思考，但不会改变思考深度。
   const binaryLevels = thinkingLevelsAreBinary(backend)
 
+  // 图四：模型不支持思考时整块隐藏，不再显示灰色「不支持」占位置。
+  if (unsupported) return null
+
   const pick = (level: ReasoningEffort | null) => {
     setOverride(level)
     setOpen(false)

@@ -1,21 +1,62 @@
-import type { ReactNode } from 'react'
+import { useState, type ReactNode } from 'react'
+import * as RadixTooltip from '@radix-ui/react-tooltip'
 
 /**
- * V12：全局关闭悬浮提示气泡。
- * 之前「收起侧栏」等提示框会在鼠标停留时突然盖住按钮，属于用户反馈的
- * 固定位置瞬色/色块问题。保留同名 API 让调用方无需改动，只渲染 children。
- * aria-label 仍由各按钮自身提供，屏幕阅读器不受影响。
+ * Tooltip —— 基于已安装的 @radix-ui/react-tooltip 重新启用。
+ *
+ * 设计约束（UI/UX 重设计）：
+ * - delayDuration=350 / skipDelayDuration=120：悬停 350ms 才出现，避免快速划过时闪烁；
+ *   在多个按钮间移动时 120ms 内免延迟，连续操作不打断。
+ * - 点击后立即关闭并在指针离开前保持关闭：防止 tooltip 悬停在按钮上挡住下一次点击。
+ * - 保留原有 <Tooltip label side>{children}</Tooltip> API，13 处调用方无需改动。
+ * - aria-label 仍由各按钮自身提供，屏幕阅读器不受影响。
+ * - Portal 渲染到 body，配合 --z-tooltip(700) 处于最上层但永不遮挡交互。
  */
 export function TooltipProvider({ children }: { children: ReactNode }) {
-  return <>{children}</>
+  return (
+    <RadixTooltip.Provider delayDuration={350} skipDelayDuration={120}>
+      {children}
+    </RadixTooltip.Provider>
+  )
 }
 
 export function Tooltip({
+  label,
   children,
+  side = 'top',
 }: {
   label: ReactNode
   children: ReactNode
   side?: 'top' | 'bottom' | 'left' | 'right'
 }) {
-  return <>{children}</>
+  // 受控 open：点击 / 指针按下时关闭，且本次悬停不再自动弹出（防止挡按钮）。
+  const [open, setOpen] = useState(false)
+
+  return (
+    <RadixTooltip.Root
+      open={open}
+      onOpenChange={setOpen}
+    >
+      <RadixTooltip.Trigger asChild>
+        <span
+          className="tooltip-trigger"
+          onClick={() => setOpen(false)}
+          onPointerDown={() => setOpen(false)}
+        >
+          {children}
+        </span>
+      </RadixTooltip.Trigger>
+      <RadixTooltip.Portal>
+        <RadixTooltip.Content
+          className="tooltip-content"
+          side={side}
+          sideOffset={6}
+          onPointerDownOutside={() => setOpen(false)}
+        >
+          {label}
+          <RadixTooltip.Arrow className="tooltip-arrow" />
+        </RadixTooltip.Content>
+      </RadixTooltip.Portal>
+    </RadixTooltip.Root>
+  )
 }

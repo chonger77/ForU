@@ -15,10 +15,12 @@ import { useModelsStore } from '../../stores/models'
 import { useSettingsStore } from '../../stores/settings'
 import { useUiStore, CODE_THEMES } from '../../stores/ui'
 import {
+  ChevronLeftIcon,
   CopyIcon,
   FileTextIcon,
   FolderIcon,
   PanelRightIcon,
+  SparklesIcon,
   StopIcon,
   TrashIcon,
 } from '../ui/icons'
@@ -39,6 +41,13 @@ const STATE_DOT: Record<string, 'ready' | 'loading' | 'error' | 'idle'> = {
 }
 
 type Tab = 'agent' | 'gen' | 'files'
+
+/** 三个检查器分区：图标 + 短名 + 一句话说明，标签页自己承担「这是什么」的表达。 */
+const TAB_META: Record<Tab, { label: string; hint: string; Icon: typeof FolderIcon }> = {
+  agent: { label: '工作区', hint: '目录、权限与检查点', Icon: FolderIcon },
+  gen: { label: '生成', hint: '本次对话的采样设置', Icon: SparklesIcon },
+  files: { label: '文件与状态', hint: '附件、检索与运行环境', Icon: FileTextIcon },
+}
 
 /** 最近挂载过的工作区目录（本机记忆，最多 4 条）：空工作区时一键重新挂载。 */
 const RECENT_WS_KEY = 'foru.recentWorkspaces.v1'
@@ -112,10 +121,14 @@ export function RightPanel() {
   const [ragBusy, setRagBusy] = useState(false)
   const [workspaceScan, setWorkspaceScan] = useState<{ path: string; summary: WorkspaceSummary } | null>(null)
   const [workspaceBusy, setWorkspaceBusy] = useState(false)
+  // 「最近使用」→ 工作区详情是二级视图：返回只切回列表，不卸载当前工作区。
+  const [workspacePickerOpen, setWorkspacePickerOpen] = useState(false)
   const [rulesBusy, setRulesBusy] = useState(false)
   const [planSteps, setPlanSteps] = useState<PlanStep[]>([])
   const [planOpen, setPlanOpen] = useState(false)
   const [advancedOpen, setAdvancedOpen] = useState(false)
+  // 图五：跟随全局态的系统提示词默认只显示 2 行，可按需展开。
+  const [globalPromptOpen, setGlobalPromptOpen] = useState(false)
 
   const [diskSpace, setDiskSpace] = useState<{
     modelsDir: string
@@ -132,6 +145,8 @@ export function RightPanel() {
   const agentAutoApprove = sessionConfig?.agentAutoApprove ?? false
   // 路径变化时旧扫描结果立即失效；只渲染与当前路径匹配的摘要。
   const workspace = workspaceScan?.path === workspacePath ? workspaceScan.summary : null
+  // 未挂载目录，或用户从详情页点「返回」时，展示选择 / 最近使用列表。
+  const showWorkspacePicker = workspacePickerOpen || !workspacePath
 
   // Agent 开关联动默认 Tab：进 Agent 看工作区，回对话看生成参数。
   // 用「渲染期比对前值」模式重置，避免在 effect 里同步 setState。
@@ -179,6 +194,7 @@ export function RightPanel() {
       const selected = await open({ multiple: false, directory: true })
       if (typeof selected !== 'string') return null
       await setWorkspacePath(selected)
+      setWorkspacePickerOpen(false)
       return selected
     } catch (error) {
       toast('error', `选择工作区失败：${errorMessage(error)}`)
@@ -283,7 +299,8 @@ export function RightPanel() {
   // 反向匹配：若当前系统提示词恰好等于某个内置角色预设，则高亮该角色。
   const currentRoleId = ROLE_PRESETS.find((r) => r.prompt === systemPrompt)?.id ?? null
   const behaviorMode = useGlobal ? globalSettings.behaviorMode : (sessionConfig?.behaviorMode || globalSettings.behaviorMode)
-  const parametersEnabled = !useGlobal && behaviorMode === 'custom'
+  // 图五：作用域收敛为「跟随全局 / 本会话自定义」两态，本会话态即展示可编辑参数。
+  const parametersEnabled = !useGlobal
   const supportsReasoning = modelSupports(engine.capabilities, 'reasoning')
   const resolvedThinking = resolveThinking(globalSettings, sessionConfig, null, engine.capabilities)
 
@@ -438,129 +455,150 @@ export function RightPanel() {
     </div>
   )
 
-  const tabs: Array<{ id: Tab; label: string }> = [
-    { id: 'agent', label: '工作区' },
-    { id: 'gen', label: '生成' },
-    { id: 'files', label: '文件与状态' },
-  ]
-
   return (
     <aside className="right-panel">
-      <div className="right-panel__head">
-        <div className="right-panel__heading">
-          <strong>检查器</strong>
+      {/* 头部只有「分区标签 + 收起」一行：分区名自带图标，不再重复一个面板大标题。 */}
+      <div className="rp-head">
+        <div className="rp-tabs" role="tablist" aria-label="检查器分区">
+          {(Object.keys(TAB_META) as Tab[]).map((id) => {
+            const { label, hint, Icon } = TAB_META[id]
+            return (
+              <button
+                key={id}
+                type="button"
+                role="tab"
+                aria-selected={tab === id}
+                title={hint}
+                className={`rp-tab${tab === id ? ' rp-tab--active' : ''}`}
+                onClick={() => setTab(id)}
+              >
+                <Icon size={14} />
+                <span>{label}</span>
+              </button>
+            )
+          })}
         </div>
-        <IconButton label="收起检查器" showTitle active onClick={toggleRight}>
-          <PanelRightIcon size={20} />
-        </IconButton>
-      </div>
-
-      <div className="rp-tabs" role="tablist" aria-label="检查器分区">
-        {tabs.map((item) => (
-          <button
-            key={item.id}
-            type="button"
-            role="tab"
-            aria-selected={tab === item.id}
-            className={`rp-tab${tab === item.id ? ' rp-tab--active' : ''}`}
-            onClick={() => setTab(item.id)}
-          >
-            {item.label}
-          </button>
-        ))}
+        <div className="rp-head__end">
+          <IconButton label="收起检查器" showTitle active onClick={toggleRight}>
+            <PanelRightIcon size={16} />
+          </IconButton>
+        </div>
       </div>
 
       <div className="right-panel__scroll" role="region" aria-label="检查器内容" tabIndex={0}>
       {tab === 'agent' ? (
         <section className="panel-section panel-section--agent">
           <div className="panel-field">
-            <span className="panel-field__label">
-              工作区
-              {workspace ? (
-                <em>{workspace.name} · {workspace.fileCount} 文件 · {formatBytes(workspace.totalBytes)}</em>
-              ) : workspacePath ? <em>正在扫描…</em> : null}
-            </span>
-            {workspacePath ? (
-              <div className="session-model-readonly__row">
-                <span className="session-model-readonly__name truncate" title={workspacePath}>
-                  {workspacePath}
+            {showWorkspacePicker ? (
+              <>
+                <span className="panel-field__label">
+                  工作区
+                  <em>{workspacePath ? '选择或切换目录' : '未挂载'}</em>
                 </span>
-                <button type="button" className="panel-link" disabled={workspaceBusy} onClick={() => void pickWorkspace()}>
-                  更换
-                </button>
-                <button type="button" className="panel-link" onClick={() => void setWorkspacePath(null)}>
-                  移除
-                </button>
-              </div>
-            ) : (
-              <Button size="sm" variant="outline" loading={workspaceBusy} onClick={() => void pickWorkspace()}>
-                <FolderIcon size={13} />
-                选择文件夹
-              </Button>
-            )}
-            {/* 扫描出的实时概览：文件量、体积、识别到的入口/配置文件。 */}
-            {workspace ? (
-              <div className="rp-ws-facts">
-                <span>{workspace.fileCount} 个文件</span>
-                <span>{formatBytes(workspace.totalBytes)}</span>
-                {workspace.truncated ? <span>已截断统计</span> : null}
-              </div>
-            ) : null}
-            {workspace && workspace.keyFiles.length > 0 ? (
-              <div className="rp-ws-keys">
-                {workspace.keyFiles.slice(0, 6).map((file) => (
-                  <code key={file} className="rp-ws-keys__chip" title={file}>{file}</code>
-                ))}
-              </div>
-            ) : null}
-            {workspacePath ? (
-              <div className="rp-ws-actions">
-                <button
-                  type="button"
-                  className="panel-link"
-                  onClick={() => void ipc.openLocalFile(workspacePath).catch((error) => toast('error', `打开失败：${errorMessage(error)}`))}
-                >
-                  <FolderIcon size={12} />在 Finder 打开
-                </button>
-                <button
-                  type="button"
-                  className="panel-link"
-                  onClick={() => void navigator.clipboard.writeText(workspacePath)
-                    .then(() => toast('success', '已复制目录路径'))
-                    .catch(() => toast('error', '复制失败'))}
-                >
-                  <CopyIcon size={12} />复制路径
-                </button>
-              </div>
-            ) : recentWs.length > 0 ? (
-              /* 未挂载目录时给出最近用过的目录，一键重新挂载。 */
-              <div className="rp-ws-recent">
-                <span className="rp-ws-recent__title">最近使用</span>
-                {recentWs.map((path) => (
-                  <button
-                    key={path}
-                    type="button"
-                    className="rp-ws-recent__item truncate"
-                    title={path}
-                    onClick={() => void setWorkspacePath(path)}
-                  >
-                    <FolderIcon size={12} />
-                    {path.split(/[\\/]/).filter(Boolean).pop() ?? path}
+                <Button size="sm" variant="outline" loading={workspaceBusy} onClick={() => void pickWorkspace()}>
+                  <FolderIcon size={13} />
+                  选择文件夹
+                </Button>
+                {workspacePath ? (
+                  <button type="button" className="rp-ws-return" onClick={() => setWorkspacePickerOpen(false)}>
+                    <ChevronLeftIcon size={13} />
+                    返回当前工作区
                   </button>
-                ))}
-              </div>
-            ) : null}
-            {workspace && workspace.ruleFiles.length > 0 ? (
-              <div className="field-hint" title={workspace.ruleFiles.join('\n')}>
-                已注入规则：{workspace.ruleFiles.join('、')}
-              </div>
-            ) : null}
-            {workspacePath && !(workspace?.ruleFiles ?? []).some((file) => file === 'AGENTS.md') ? (
-              <Button size="sm" variant="outline" loading={rulesBusy} onClick={() => void createRules()}>
-                <FileTextIcon size={13} />
-                生成 AGENTS.md
-              </Button>
-            ) : null}
+                ) : null}
+                {recentWs.length > 0 ? (
+                  <div className="rp-ws-recent">
+                    <span className="rp-ws-recent__title">最近使用</span>
+                    {recentWs.map((path) => (
+                      <button
+                        key={path}
+                        type="button"
+                        className={`rp-ws-recent__item truncate${path === workspacePath ? ' is-current' : ''}`}
+                        title={path}
+                        onClick={() => { void setWorkspacePath(path); setWorkspacePickerOpen(false) }}
+                      >
+                        <FolderIcon size={12} />
+                        <span className="truncate">{path.split(/[\\/]/).filter(Boolean).pop() ?? path}</span>
+                        {path === workspacePath ? <span className="rp-ws-recent__current">当前</span> : null}
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
+              </>
+            ) : (
+              <>
+                <div className="rp-ws-nav">
+                  <button
+                    type="button"
+                    className="rp-ws-back"
+                    onClick={() => setWorkspacePickerOpen(true)}
+                  >
+                    <ChevronLeftIcon size={13} />
+                    返回工作区列表
+                  </button>
+                </div>
+                <span className="panel-field__label">
+                  工作区
+                  {workspace ? (
+                    <em>{workspace.name} · {workspace.fileCount} 文件 · {formatBytes(workspace.totalBytes)}</em>
+                  ) : workspacePath ? <em>正在扫描…</em> : null}
+                </span>
+                <div className="session-model-readonly__row">
+                  <span className="session-model-readonly__name truncate" title={workspacePath}>
+                    {workspacePath}
+                  </span>
+                  <button type="button" className="panel-link" disabled={workspaceBusy} onClick={() => void pickWorkspace()}>
+                    更换
+                  </button>
+                  <button type="button" className="panel-link" onClick={() => void setWorkspacePath(null)}>
+                    移除
+                  </button>
+                </div>
+                {/* 扫描出的实时概览：文件量、体积、识别到的入口/配置文件。 */}
+                {workspace ? (
+                  <div className="rp-ws-facts">
+                    <span>{workspace.fileCount} 个文件</span>
+                    <span>{formatBytes(workspace.totalBytes)}</span>
+                    {workspace.truncated ? <span>已截断统计</span> : null}
+                  </div>
+                ) : null}
+                {workspace && workspace.keyFiles.length > 0 ? (
+                  <div className="rp-ws-keys">
+                    {workspace.keyFiles.slice(0, 6).map((file) => (
+                      <code key={file} className="rp-ws-keys__chip" title={file}>{file}</code>
+                    ))}
+                  </div>
+                ) : null}
+                <div className="rp-ws-actions">
+                  <button
+                    type="button"
+                    className="panel-link"
+                    onClick={() => void ipc.openLocalFile(workspacePath).catch((error) => toast('error', `打开失败：${errorMessage(error)}`))}
+                  >
+                    <FolderIcon size={12} />在 Finder 打开
+                  </button>
+                  <button
+                    type="button"
+                    className="panel-link"
+                    onClick={() => void navigator.clipboard.writeText(workspacePath)
+                      .then(() => toast('success', '已复制目录路径'))
+                      .catch(() => toast('error', '复制失败'))}
+                  >
+                    <CopyIcon size={12} />复制路径
+                  </button>
+                </div>
+                {workspace && workspace.ruleFiles.length > 0 ? (
+                  <div className="field-hint" title={workspace.ruleFiles.join('\n')}>
+                    已注入规则：{workspace.ruleFiles.join('、')}
+                  </div>
+                ) : null}
+                {!(workspace?.ruleFiles ?? []).some((file) => file === 'AGENTS.md') ? (
+                  <Button size="sm" variant="outline" loading={rulesBusy} onClick={() => void createRules()}>
+                    <FileTextIcon size={13} />
+                    生成 AGENTS.md
+                  </Button>
+                ) : null}
+              </>
+            )}
           </div>
 
           <div className="panel-field">
@@ -658,8 +696,9 @@ export function RightPanel() {
 
       {tab === 'gen' ? (
         <section className="panel-section panel-section--config">
-          <div className="panel-title">
-            <span>本会话生成</span>
+          {/* 作用域单独成行：左标签说明「这套设置管谁」，右分段控件切换。 */}
+          <div className="rp-scope">
+            <span className="rp-scope__label">配置来源</span>
             <div className="scope-switch" role="tablist" aria-label="配置作用范围">
               <button
                 type="button"
@@ -675,74 +714,51 @@ export function RightPanel() {
                 role="tab"
                 aria-selected={!useGlobal}
                 className={`scope-switch__item${!useGlobal ? ' scope-switch__item--active' : ''}`}
-                onClick={() => void updateSessionConfig({ useGlobal: false })}
+                onClick={() => void updateSessionConfig({ useGlobal: false, behaviorMode: 'custom' })}
               >
-                本会话
+                本会话自定义
               </button>
             </div>
           </div>
+          <p className="rp-section-note">
+            {useGlobal ? '使用设置页里的全局默认值，改动请到「编辑全局参数」。' : '只作用于当前会话，不影响其他对话。'}
+          </p>
 
-          <div className="panel-field">
-            <span className="panel-field__label">行为模式</span>
-            <div className="behavior-choices behavior-choices--compact" role="radiogroup" aria-label="行为模式">
-              <button
-                type="button"
-                role="radio"
-                aria-checked={behaviorMode === 'native'}
-                className={`behavior-choice${behaviorMode === 'native' ? ' behavior-choice--active' : ''}`}
-                onClick={() => setSessionValue({ behaviorMode: 'native' })}
-              >
-                <span className="behavior-choice__radio" />
-                <span><strong>原生默认</strong><small>贴近终端运行</small></span>
-              </button>
-              <button
-                type="button"
-                role="radio"
-                aria-checked={behaviorMode === 'custom'}
-                className={`behavior-choice${behaviorMode === 'custom' ? ' behavior-choice--active' : ''}`}
-                onClick={() => setSessionValue({ behaviorMode: 'custom' })}
-              >
-                <span className="behavior-choice__radio" />
-                <span><strong>自定义参数</strong><small>覆盖采样与提示词</small></span>
-              </button>
-            </div>
-          </div>
-
-          <div className="panel-field">
-            <span className="panel-field__label">
-              思考等级
-              <em title={resolvedThinking.source}>
-                {supportsReasoning
-                  ? `${THINKING_LABELS[resolvedThinking.level]} · ${THINKING_SOURCE_LABELS[resolvedThinking.source]}`
-                  : '模型不支持'}
-              </em>
-            </span>
-            <div className="thinking-seg" role="group" aria-label="思考等级">
-              {THINKING_LEVELS.map((level) => (
-                <button
-                  key={level}
-                  type="button"
-                  disabled={!supportsReasoning}
-                  aria-pressed={level === resolvedThinking.level}
-                  className={`thinking-seg__item${level === resolvedThinking.level ? ' thinking-seg__item--active' : ''}`}
-                  onClick={() => setSessionValue({ reasoningEffort: level })}
-                >
-                  {THINKING_LABELS[level]}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          {/* 跟随全局时把实际生效值摊开：此前该状态下只剩两个选择器，页面大片留白。 */}
-          {useGlobal ? (
+          {/* 图五：模型不支持思考时整行隐藏，不再灰着占一整行。 */}
+          {supportsReasoning ? (
             <div className="panel-field">
-              <span className="panel-field__label">当前生效参数<em>来自全局设置</em></span>
-              <div className="rp-eff-params">
-                <span><em>温度</em>{globalSettings.temperature.toFixed(2)}</span>
-                <span><em>Top P</em>{globalSettings.topP.toFixed(2)}</span>
-                <span><em>最大输出</em>{globalSettings.maxTokens} tokens</span>
-                <span><em>上下文窗口</em>{globalSettings.numCtx > 0 ? `${Math.round(globalSettings.numCtx / 1024)}K` : '模型默认'}</span>
+              <span className="panel-field__label">
+                思考等级
+                <em title={resolvedThinking.source}>
+                  {THINKING_LABELS[resolvedThinking.level]} · {THINKING_SOURCE_LABELS[resolvedThinking.source]}
+                </em>
+              </span>
+              <div className="thinking-seg" role="group" aria-label="思考等级">
+                {THINKING_LEVELS.map((level) => (
+                  <button
+                    key={level}
+                    type="button"
+                    aria-pressed={level === resolvedThinking.level}
+                    className={`thinking-seg__item${level === resolvedThinking.level ? ' thinking-seg__item--active' : ''}`}
+                    onClick={() => setSessionValue({ reasoningEffort: level })}
+                  >
+                    {THINKING_LABELS[level]}
+                  </button>
+                ))}
               </div>
+            </div>
+          ) : null}
+
+          {/* 跟随全局时把实际生效值摊开成逐行键值，标签与数值各自对齐。 */}
+          {useGlobal ? (
+            <div className="panel-field rp-eff">
+              <span className="panel-field__label">当前生效参数<em>来自全局设置</em></span>
+              <dl className="rp-eff-list">
+                <div><dt>温度</dt><dd>{globalSettings.temperature.toFixed(2)}</dd></div>
+                <div><dt>Top P</dt><dd>{globalSettings.topP.toFixed(2)}</dd></div>
+                <div><dt>最大输出</dt><dd>{globalSettings.maxTokens} <small>tokens</small></dd></div>
+                <div><dt>上下文窗口</dt><dd>{globalSettings.numCtx > 0 ? `${Math.round(globalSettings.numCtx / 1024)}K` : '模型默认'}</dd></div>
+              </dl>
               <button type="button" className="panel-link" onClick={() => void updateSessionConfig({ useGlobal: false })}>
                 在本会话单独调整 →
               </button>
@@ -752,7 +768,10 @@ export function RightPanel() {
           {useGlobal && globalSettings.systemPrompt.trim() ? (
             <div className="panel-field">
               <span className="panel-field__label">系统提示词<em>全局</em></span>
-              <div className="rp-prompt-preview">{globalSettings.systemPrompt}</div>
+              <div className={`rp-prompt-preview${globalPromptOpen ? ' rp-prompt-preview--open' : ''}`}>{globalSettings.systemPrompt}</div>
+              <button type="button" className="panel-link" onClick={() => setGlobalPromptOpen((v) => !v)}>
+                {globalPromptOpen ? '收起' : '展开全部'}
+              </button>
             </div>
           ) : null}
 

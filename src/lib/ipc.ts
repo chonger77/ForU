@@ -62,7 +62,20 @@ import type {
   SessionRecord,
   SessionSummary,
   SwitchTarget,
+  ApprovalPage,
+  ApprovalStatus,
+  FileChangePage,
+  FileChangeRecord,
+  FileCurrentState,
+  FileDiffDetail,
+  FileDiffSummary,
+  FileOperation,
+  RestoreExecuteItem,
+  RestoreExecution,
+  RestorePreview,
+  RestoreRecord,
   TaskContinueView,
+  TaskActivityPage,
   TaskDetail,
   TaskRun,
   TaskStatus,
@@ -247,6 +260,102 @@ export const ipc = {
   taskStatus: (taskId: string) => invoke<TaskStatusView>('task_status', { taskId }),
   taskContinue: (taskId: string) => invoke<TaskContinueView>('task_continue', { taskId }),
   taskCancel: (taskId: string) => invoke<string | null>('task_cancel', { taskId }),
+  // ---- P3.2 B2：任务活动记录 ----
+  /**
+   * 读取任务活动（时间正序）。`before` 为游标：传入当前最早一条的 id 即可继续
+   * 加载更早的记录；不传则取最新一页。
+   */
+  taskActivityList: (taskId: string, limit?: number, before?: string | null) =>
+    invoke<TaskActivityPage>('task_activity_list', {
+      taskId,
+      limit: limit ?? 120,
+      before: before ?? null,
+    }),
+  // ---- P3.2 B3：任务审批持久化记录 ----
+  /** 读取任务审批记录（时间正序）。status/turnId 可选过滤；before 为更早记录游标。 */
+  taskApprovalList: (
+    taskId: string,
+    status?: ApprovalStatus | null,
+    turnId?: string | null,
+    limit?: number,
+    before?: string | null,
+  ) =>
+    invoke<ApprovalPage>('task_approval_list', {
+      taskId,
+      status: status ?? null,
+      turnId: turnId ?? null,
+      limit: limit ?? 120,
+      before: before ?? null,
+    }),
+  /** 任务是否存在待处理审批（仅任务会话可见）。 */
+  taskApprovalHasPending: (taskId: string) =>
+    invoke<boolean>('task_approval_has_pending', { taskId }),
+  // ---- P3.2 B4：任务文件变更记录 ----
+  /** 读取任务文件变更（时间正序）。filePath/operation 可选过滤；before 为更早记录游标。 */
+  taskFileChangeList: (
+    taskId: string,
+    filePath?: string | null,
+    operation?: FileOperation | null,
+    limit?: number,
+    before?: string | null,
+  ) =>
+    invoke<FileChangePage>('task_file_change_list', {
+      taskId,
+      filePath: filePath ?? null,
+      operation: operation ?? null,
+      limit: limit ?? 120,
+      before: before ?? null,
+    }),
+  /** 任务是否已有文件变更记录（仅任务会话可见）。 */
+  taskFileChangeHasChanges: (taskId: string) =>
+    invoke<boolean>('task_file_change_has_changes', { taskId }),
+  /** B6 预留：某文件最近一次 Agent 精确写入后的 after_hash。 */
+  taskFileChangeLatestHash: (taskId: string, filePath: string) =>
+    invoke<string | null>('task_file_change_latest_hash', { taskId, filePath }),
+  /** B6 预留：某文件 before/after hash 历史（最近在前）。 */
+  taskFileChangeHistory: (taskId: string, filePath: string, limit?: number) =>
+    invoke<FileChangeRecord[]>('task_file_change_history', {
+      taskId,
+      filePath,
+      limit: limit ?? 50,
+    }),
+  // ---- P3.2 B5：只读文件差异（无恢复） ----
+  /** 任务差异摘要列表（可选按文件路径过滤；before 为更早记录游标）。 */
+  taskFileDiffList: (
+    taskId: string,
+    filePath?: string | null,
+    limit?: number,
+    before?: string | null,
+  ) =>
+    invoke<FileDiffSummary[]>('task_file_diff_list', {
+      taskId,
+      filePath: filePath ?? null,
+      limit: limit ?? 120,
+      before: before ?? null,
+    }),
+  /** 单条变更的完整差异（hunks + 当前文件一致性提示）。 */
+  taskFileDiffDetail: (taskId: string, changeId: string) =>
+    invoke<FileDiffDetail>('task_file_diff_detail', { taskId, changeId }),
+  /** 某文件当前工作区与 Agent 最后一次写入 Hash 的一致性。 */
+  taskFileDiffCurrent: (taskId: string, filePath: string) =>
+    invoke<FileCurrentState>('task_file_diff_current', { taskId, filePath }),
+  // ---- P3.2 B6：Safe Restore（服务端安全判定，前端只展示 / 确认） ----
+  /** 恢复预览：读取 Checkpoint + 三方 Hash 比较，只读不修改文件。 */
+  taskRestorePreview: (taskId: string, checkpointId: string) =>
+    invoke<RestorePreview>('task_restore_preview', { taskId, checkpointId }),
+  /** 执行恢复：后端重新校验后只恢复明确允许的文件。 */
+  taskRestoreExecute: (
+    taskId: string,
+    checkpointId: string,
+    items: RestoreExecuteItem[],
+  ) => invoke<RestoreExecution>('task_restore_execute', { taskId, checkpointId, items }),
+  /** 恢复历史记录（最新在前，before 为更早游标）。 */
+  taskRestoreHistory: (taskId: string, limit?: number, before?: string | null) =>
+    invoke<RestoreRecord[]>('task_restore_history', {
+      taskId,
+      limit: limit ?? 120,
+      before: before ?? null,
+    }),
   sessionCreate: (title?: string) => invoke<SessionRecord>('session_create', { title: title || null }),
   /** 从已有会话派生新会话；uptoMessageId 为可选分叉点（含该条）。 */
   sessionFork: (sourceId: string, uptoMessageId?: string, title?: string) =>
@@ -563,7 +672,7 @@ export const ipc = {
   runtimeCheckUpdates: () => invoke<RuntimeInfo[]>('runtime_check_updates'),
   runtimeLlamacppVersions: () => invoke<RuntimeVersionOption[]>('runtime_llamacpp_versions'),
   /** 所有运行时的实时可安装版本（与 llama.cpp 同一入口） */
-  runtimeVersions: (id: string) => invoke<RuntimeVersionOption[]>('runtime_versions', { id }),
+  runtimeVersions: (id: string, force = false) => invoke<RuntimeVersionOption[]>('runtime_versions', { id, force }),
   runtimeInstall: (
     id: string,
     version: string | undefined,

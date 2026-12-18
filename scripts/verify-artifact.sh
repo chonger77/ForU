@@ -123,7 +123,33 @@ if [[ ${#dmgs[@]} -gt 0 ]]; then
     else
       echo "  ❌ $(basename "$dmg") 损坏或为空"
       FAIL=1
+      continue
     fi
+    # 安装体验检查：Applications 快捷方式 + 背景图 + Finder 布局。
+    DMG_MOUNT="$(mktemp -d "${TMPDIR:-/tmp}/foru-verify.XXXXXX")"
+    if /usr/bin/hdiutil attach "$dmg" -mountpoint "$DMG_MOUNT" -nobrowse -noautoopen >/dev/null 2>&1; then
+      if [[ -L "$DMG_MOUNT/Applications" ]] && [[ "$(readlink "$DMG_MOUNT/Applications")" == "/Applications" ]]; then
+        echo "  ✅ Applications 拖入入口存在（指向 /Applications）"
+      else
+        echo "  ❌ 缺少 Applications 快捷方式（请用 scripts/build-dmg.sh 重新生成）"
+        FAIL=1
+      fi
+      if [[ -f "$DMG_MOUNT/.background/background.png" ]]; then
+        echo "  ✅ DMG 背景图存在"
+      else
+        echo "  ❌ DMG 背景图缺失"
+        FAIL=1
+      fi
+      if [[ -f "$DMG_MOUNT/.DS_Store" ]]; then
+        echo "  ✅ Finder 布局已写入（.DS_Store）"
+      else
+        echo "  ⚠️  无 Finder 布局（构建环境没有 GUI 会话；拖入安装仍可用）"
+      fi
+      /usr/bin/hdiutil detach "$DMG_MOUNT" -force >/dev/null 2>&1 || true
+    else
+      echo "  ⚠️  无法挂载 DMG 检查内部结构（仅完成可读性校验）"
+    fi
+    rm -rf "$DMG_MOUNT"
   done
   sums=("$DMG_DIR"/SHA256SUMS-*.txt)
   if [[ -f "${sums[0]:-}" ]]; then

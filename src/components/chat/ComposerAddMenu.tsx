@@ -2,18 +2,24 @@ import { useEffect, useRef, useState } from 'react'
 import { open } from '@tauri-apps/plugin-dialog'
 import {
   BookIcon,
+  CheckIcon,
   FileTextIcon,
   FolderIcon,
+  GlobeIcon,
   ImageIcon,
   PaperclipIcon,
   SparklesIcon,
   TrashIcon,
   UserIcon,
+  WrenchIcon,
   ZapIcon,
 } from '../ui/icons'
 import { MenuItem, MenuLabel, MenuSeparator, Popover } from '../ui/Popover'
+import { errorMessage, ipc } from '../../lib/ipc'
+import { modelSupports } from '../../lib/capabilities'
 import { useChatStore } from '../../stores/chat'
 import { useLibraryStore } from '../../stores/library'
+import { useModelsStore } from '../../stores/models'
 import { DEFAULT_QUICK_PROMPTS, useSettingsStore } from '../../stores/settings'
 import { useUiStore } from '../../stores/ui'
 import { ROLE_PRESETS } from '../../lib/roles'
@@ -73,6 +79,39 @@ export function ComposerAddMenu({
 
   const toast = useUiStore((s) => s.toast)
   const quickPrompts = useSettingsStore((s) => s.settings.quickPrompts)
+
+  // 图四：联网搜索 / 工具调用两个本轮开关从顶栏收进「+」菜单。
+  const engine = useModelsStore((s) => s.engine)
+  const setEngine = useModelsStore((s) => s.setEngine)
+  const searchEnabled = useSettingsStore((s) => s.settings.searchEnabled)
+  const supportsTools = modelSupports(engine.capabilities, 'tools')
+  const toolsOn = engine.capabilities.tools
+  const toolsUnavailable = engine.state === 'ready' && !supportsTools
+
+  const toggleSearch = () => {
+    const next = !searchEnabled
+    void useSettingsStore.getState().save({ searchEnabled: next }).then(() => toast(
+      next && toolsUnavailable ? 'info' : 'success',
+      next && toolsUnavailable
+        ? '已开启联网搜索，但当前模型不可调用工具，将降级为提示词注入'
+        : next ? '已开启联网搜索' : '已关闭联网搜索',
+    )).catch(() => toast('error', '切换联网搜索失败'))
+  }
+
+  const toggleTools = async () => {
+    if (engine.state !== 'ready') {
+      toast('info', '请先加载模型再设置工具调用')
+      return
+    }
+    const next = { ...engine.capabilities, tools: !engine.capabilities.tools }
+    try {
+      const status = await ipc.engineSetCapabilities(next)
+      setEngine(status)
+      toast('success', next.tools ? '已开启工具调用' : '已关闭工具调用')
+    } catch (error) {
+      toast('error', `切换工具调用失败：${errorMessage(error)}`)
+    }
+  }
 
   const close = () => {
     setOpen(false)
@@ -160,6 +199,25 @@ export function ComposerAddMenu({
       <Popover open={open_} anchorRef={anchorRef} onClose={close} width={272} className="popover--menu">
         {view === 'root' ? (
           <>
+            <MenuLabel>本轮能力</MenuLabel>
+            <MenuItem
+              icon={<GlobeIcon size={14} />}
+              label="联网搜索"
+              hint={searchEnabled ? '已开启' : '关闭'}
+              active={searchEnabled}
+              trailing={searchEnabled ? <CheckIcon size={13} /> : undefined}
+              onClick={toggleSearch}
+            />
+            <MenuItem
+              icon={<WrenchIcon size={14} />}
+              label="工具调用"
+              hint={toolsUnavailable ? '模型不支持' : toolsOn ? '已开启' : '关闭'}
+              active={toolsOn && !toolsUnavailable}
+              trailing={toolsOn && !toolsUnavailable ? <CheckIcon size={13} /> : undefined}
+              onClick={() => void toggleTools()}
+            />
+            <MenuSeparator />
+            <MenuLabel>添加到对话</MenuLabel>
             <MenuItem
               icon={<PaperclipIcon size={14} />}
               label="添加文件…"

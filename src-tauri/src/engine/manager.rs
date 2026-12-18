@@ -609,6 +609,34 @@ impl EngineManager {
         self.inner.lock().await.as_ref().map(|a| a.adapter.clone())
     }
 
+    /// 仅在测试中注入一个真实适配器（P5.3 上下文验收用）。
+    /// 让端到端测试能用真实本地模型跑 production 压缩/预算路径，而不启动 sidecar。
+    #[cfg(test)]
+    pub(crate) async fn inject_adapter_for_test(
+        &self,
+        adapter: Arc<dyn EngineAdapter>,
+        backend: &str,
+        model_id: &str,
+        ctx: u64,
+    ) {
+        *self.inner.lock().await = Some(ActiveEngine {
+            adapter,
+            sidecar: None,
+            backend: backend.to_string(),
+            model_id: model_id.to_string(),
+            model_name: model_id.to_string(),
+            capabilities: Capabilities::default(),
+            spec: None,
+        });
+        self.current_ctx.store(ctx, Ordering::Relaxed);
+        {
+            let mut s = self.status.lock().unwrap();
+            s.state = "ready".into();
+            s.backend = Some(backend.to_string());
+            s.model_id = Some(model_id.to_string());
+        }
+    }
+
     /// 按「服务商 + 模型名」单独构造一个适配器，供子智能体访问另一个模型。
     ///
     /// 不切换、不影响主引擎：主对话可以继续用本地模型，子智能体走 Ollama
@@ -647,7 +675,15 @@ impl EngineManager {
         )))
     }
 
-    /// 若引擎空闲卸载后无适配器，尝试用上次的目标自动重新加载。
+    /// 用持久化的 active_target 拉起引擎（headless 服务专用）。
+    ///
+    /// P5.2 边界澄清：**GUI 发消息链路（chat_send）不得调用本方法**。
+    /// 持久化的模型选择 ≠ 实际运行状态；GUI 里用户没有主动加载时，
+    /// 发消息必须提示先加载，不能借此把上一次的模型悄悄恢复回来。
+    /// 本方法仅保留给「用户显式启动的 headless 服务」：
+    /// - `foru serve` CLI：启动服务即视为授权按需加载选中模型；
+    /// - 应用内 API 服务（用户显式打开开关）：外部 agent 首个请求按需加载。
+    /// 这两条路径的调用方必须自行保证「用户已显式选择服务模式」。
     pub async fn ensure_ready(self: &Arc<Self>) -> AppResult<()> {
         if self.adapter().await.is_some() {
             return Ok(());

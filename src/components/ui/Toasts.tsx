@@ -19,6 +19,9 @@ export function Toasts() {
             )}
           </span>
           <span className="toast__text">{toast.message}</span>
+          {toast.count && toast.count > 1 ? (
+            <span className="toast__count" title={`相同提示已合并 ${toast.count} 次`}>×{toast.count}</span>
+          ) : null}
           <button
             className="toast__close"
             aria-label="关闭提示"

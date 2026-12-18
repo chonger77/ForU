@@ -4,10 +4,8 @@ import type { Capabilities, EngineStatus } from './lib/types'
 import { errorMessage, ipc } from './lib/ipc'
 import { ChatView } from './components/chat/ChatView'
 import { Sidebar } from './components/layout/Sidebar'
-import { CompactBar } from './components/layout/CompactBar'
 import { RightPanel } from './components/layout/RightPanel'
 import { ChatHeader } from './components/chat/ChatHeader'
-import { ViewHeader } from './components/layout/ViewHeader'
 import { ConversationTimeline } from './components/chat/ConversationTimeline'
 import { Toasts } from './components/ui/Toasts'
 import { TooltipProvider } from './components/ui/Tooltip'
@@ -34,7 +32,7 @@ const MirrorsView = lazy(() => import('./views/MirrorsView').then((m) => ({ defa
 const POLL_ACTIVE_MS = 5000
 const POLL_IDLE_MS = 30000
 
-/** 懒加载视图的加载文案（与 ViewHeader 的标题一致）。 */
+/** 懒加载视图的加载文案（与各页 PageFrame 的标题一致）。 */
 const VIEW_LABELS: Record<string, string> = {
   tasks: 'Agent 任务',
   models: '模型库',
@@ -296,7 +294,7 @@ export default function App() {
   const onDockWheel = (event: React.WheelEvent<HTMLDivElement>) => {
     if (sidebarOpen || view !== 'chat') return
     // 悬浮展开的侧栏有自己的滚动容器，滚轮应交由它处理，避免双重滚动。
-    if (event.target instanceof Element && event.target.closest('.sidebar')) return
+    if (event.target instanceof Element && event.target.closest('.rail')) return
     const list = shellRef.current?.querySelector<HTMLElement>('.message-list')
     if (!list) return
     list.scrollTop += event.deltaY
@@ -367,29 +365,20 @@ export default function App() {
         >
           {sidebarOpen ? (
             <Sidebar />
-          ) : (
-            <>
-              <CompactBar />
-              {flyout ? (
-                <Sidebar
-                  flyout
-                  closing={sidebarClosing}
-                  onExitEnd={finishSidebarClose}
-                />
-              ) : null}
-            </>
-          )}
+          ) : flyout ? (
+            <Sidebar
+              flyout
+              closing={sidebarClosing}
+              onExitEnd={finishSidebarClose}
+            />
+          ) : null}
+          {/* 折叠态窄轨已删除：边缘滑出改由 .sb-dock 上的透明热区承担（见 CSS），
+              不占布局宽度，主对话区贴左全宽。 */}
         </div>
 
         <main className="fu-main">
-          {/* 柔和玻璃：氛围光斑层（三团低饱和光斑，极慢漂移），
-              压在对话内容之下；不接收指针事件、不参与布局。 */}
-          <div className="ambient-orbs" aria-hidden="true">
-            <i />
-            <i />
-            <i />
-          </div>
-          {view === 'chat' ? <ChatHeader /> : <ViewHeader view={view} />}
+          {/* 非对话页自带 PageFrame（单层标题栏），这里不再叠一层 ViewHeader。 */}
+          {view === 'chat' ? <ChatHeader /> : null}
           <div className="fu-content" ref={contentRef}>
             {view === 'chat' ? <ChatView /> : null}
             <Suspense fallback={<ViewLoading label={VIEW_LABELS[view] ?? '页面'} />}>

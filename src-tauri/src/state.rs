@@ -565,6 +565,9 @@ pub struct AppState {
     pub task_latches: Arc<crate::infra::task::TaskLatches>,
     /// 最近一次结构化诊断的指纹：用于新增/已修复对比与去重。
     pub diagnostics: Arc<DiagnosticsCache>,
+    /// 上下文预算的 token 校准系数：key=model_id，value=实测/估算比。
+    /// 用引擎回报的 prompt_tokens 不断修正本地保守估算，让长会话预算更贴近真实 tokenizer。
+    pub token_calibration: crate::engine::context_budget::CalibrationStore,
 }
 
 impl AppState {
@@ -616,7 +619,40 @@ impl AppState {
             approvals: Arc::new(ApprovalBroker::new()),
             task_latches: Arc::new(crate::infra::task::TaskLatches::default()),
             diagnostics: Arc::new(DiagnosticsCache::default()),
+            token_calibration: std::sync::Mutex::new(HashMap::new()),
         })
+    }
+
+    /// 测试专用：构造一个无 GUI、无 sidecar 的真实 AppState。
+    /// 仅供 P5.3 上下文验收用真实本地模型跑 production 压缩/预算路径。
+    #[cfg(test)]
+    pub(crate) fn new_for_test(db_conn: rusqlite::Connection, paths: AppPaths) -> Self {
+        let db: Db = Arc::new(Mutex::new(db_conn));
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(120))
+            .build()
+            .expect("test http client");
+        let hw = platform::probe();
+        let engine = EngineManager::new(None, db.clone(), http.clone(), paths.clone(), hw.clone());
+        Self {
+            db,
+            engine,
+            downloads: Arc::new(DownloadPool::new()),
+            hw,
+            paths,
+            http,
+            chat_cancel: Mutex::new(CancelToken::new()),
+            chat_cancel_by_turn: Mutex::new(HashMap::new()),
+            cancelled_chat_turns: Mutex::new(HashSet::new()),
+            global_cancel_epoch: AtomicU64::new(0),
+            services: Arc::new(ServicePool::new()),
+            api: Arc::new(crate::api_server::ApiServer::new()),
+            traces: Arc::new(RequestTraceLog::default()),
+            approvals: Arc::new(ApprovalBroker::new()),
+            task_latches: Arc::new(crate::infra::task::TaskLatches::default()),
+            diagnostics: Arc::new(DiagnosticsCache::default()),
+            token_calibration: std::sync::Mutex::new(HashMap::new()),
+        }
     }
 
     /// 当前生效的模型目录：设置页自定义路径优先，否则用默认 ~/.foru/models。

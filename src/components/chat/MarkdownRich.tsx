@@ -9,6 +9,7 @@ import { useChatStore } from '../../stores/chat'
 import { useUiStore } from '../../stores/ui'
 import { getHighlightRehypePlugins, needsHighlight, prefetchMarkdownHighlight, useHighlightPlugin } from '../../lib/markdownHighlight'
 import { splitMarkdownBlocks } from '../../lib/markdownBlocks'
+import { tableToTsv } from '../../lib/tableToTsv'
 import { useGithubAccelStore } from '../../stores/githubAccel'
 
 function languageOf(children: ReactNode): string {
@@ -58,6 +59,19 @@ function Pre({ children }: { children?: ReactNode }) {
 
   const language = languageOf(children)
   const codeText = () => textOf(children)
+  /**
+   * 行号：并排 gutter，与 <pre> 同 line-height 对齐，不进入复制内容。
+   * 超过阈值直接关闭行号——超长生成的日志/数据块动辄几千行，逐行渲染
+   * DOM 反而拖慢滚动，得不偿失（复制按钮已能取到完整原文）。
+   */
+  const lineNumbers = useMemo(() => {
+    // 去掉结尾单个换行：<pre> 不会为尾部换行渲染可见空行，若计入会让
+    // 最后一个行号悬空、与代码行错位。
+    const text = textOf(children).replace(/\n$/, '')
+    const count = text.split('\n').length
+    if (count > 300) return []
+    return Array.from({ length: count }, (_, index) => index + 1)
+  }, [children])
   const flashCopied = () => {
     setCopied(true)
     window.setTimeout(() => setCopied(false), 1500)
@@ -201,7 +215,18 @@ function Pre({ children }: { children?: ReactNode }) {
           </button>
         </div>
       ) : null}
-      {!collapsed && <pre>{children}</pre>}
+      {!collapsed && (
+        lineNumbers.length > 0 ? (
+          <div className="code-block__scroll">
+            <div className="code-block__gutter" aria-hidden="true">
+              {lineNumbers.map((n) => <span key={n}>{n}</span>)}
+            </div>
+            <pre>{children}</pre>
+          </div>
+        ) : (
+          <pre>{children}</pre>
+        )
+      )}
 
       {preview ? (
         <div className="code-preview" role="dialog" aria-modal="true" aria-label="代码展示" onClick={() => setPreview(false)}>
@@ -289,13 +314,40 @@ type TableProps = ComponentProps<'table'> & { node?: unknown }
 /**
  * 表格套一层横向滚动容器：列多时让表格按内容自然宽度排布，
  * 避免短文本列被父级的 overflow-wrap: anywhere 压成「一字一行」。
+ *
+ * 右上角的复制按钮把表格还原成 TSV：表格文字虽可手动选中，但多列选中
+ * 极易漏列或带进多余空白，一键复制成制表符分隔更可靠。
  */
 function MarkdownTable({ children, ...rest }: TableProps) {
+  const [copied, setCopied] = useState(false)
   const domProps = { ...rest }
   delete (domProps as Record<string, unknown>).node
+  const copyTable = async () => {
+    const tsv = tableToTsv(children)
+    if (!tsv) return
+    try {
+      await navigator.clipboard.writeText(tsv)
+      setCopied(true)
+      window.setTimeout(() => setCopied(false), 1500)
+    } catch {
+      setCopied(false)
+    }
+  }
   return (
-    <div className="markdown-table-scroll">
-      <table {...domProps}>{children}</table>
+    <div className="markdown-table-wrap">
+      <button
+        type="button"
+        className={`markdown-table__copy${copied ? ' is-copied' : ''}`}
+        onClick={() => void copyTable()}
+        aria-label={copied ? '已复制表格' : '复制表格为制表符文本'}
+        title={copied ? '已复制' : '复制表格（可直接粘贴到表格软件）'}
+      >
+        {copied ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
+        <span>{copied ? '已复制' : '复制表格'}</span>
+      </button>
+      <div className="markdown-table-scroll">
+        <table {...domProps}>{children}</table>
+      </div>
     </div>
   )
 }

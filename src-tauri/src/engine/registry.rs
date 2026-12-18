@@ -2084,6 +2084,28 @@ pub async fn llamacpp_versions(client: &reqwest::Client) -> Vec<RuntimeVersionOp
         .unwrap_or_default()
 }
 
+/// PyPI simple 索引地址（PEP 503）：跟随 pip 安装源配置。simple 索引是 pip
+/// 真正读取并安装文件的入口，镜像站对它同步及时；而部分镜像的 JSON API 会长期
+/// 停更（实测清华 mlx-lm 的 `/pypi/mlx-lm/json` 停在 2024-07 的 0.16.1，
+/// 但 simple 索引已是 0.32.2）。版本列表必须同时参考两者，不能被停更的 JSON 拖住。
+fn pypi_simple_urls(config: &RuntimeConfig, package: &str) -> Vec<String> {
+    let official = format!("https://pypi.org/simple/{package}/");
+    let tsinghua = format!("https://pypi.tuna.tsinghua.edu.cn/simple/{package}/");
+    let aliyun = format!("https://mirrors.aliyun.com/pypi/simple/{package}/");
+    let prefer_domestic = !config.github_proxy.trim().is_empty();
+    match config.pip_index.as_str() {
+        "official" => vec![official],
+        "tsinghua" => vec![tsinghua, official],
+        "aliyun" => vec![aliyun, official],
+        "custom" if !config.pip_custom.trim().is_empty() => {
+            let base = config.pip_custom.trim().trim_end_matches('/');
+            vec![format!("{base}/{package}/"), official]
+        }
+        _ if prefer_domestic => vec![tsinghua, official, aliyun],
+        _ => vec![official, tsinghua, aliyun],
+    }
+}
+
 /// 通用版本排序键：把 `b13358` / `v0.9.5` / `0.32.2` 归一成可比较的整数，
 /// 供非 llama.cpp 运行时按版本倒序展示、判定「当前/最新」。
 /// llama.cpp 的 bNNNN 保持原有语义（build 号），与既有测试/UI 兼容。
@@ -2225,6 +2247,92 @@ fn parse_pypi_versions(json: &serde_json::Value, limit: usize) -> Vec<RuntimeVer
     items
 }
 
+/// 从 PEP 503 simple 索引页解析可安装版本。索引里每行是一个 `<a href="...">`，
+/// 文件名形如 `mlx_lm-0.32.2-py3-none-any.whl` / `mlx_lm-0.32.2.tar.gz`。
+/// simple 索引是 pip 真实安装时查询的入口，镜像同步通常比 JSON API 及时，
+/// 用它兜住「JSON API 冻结在旧版本」的情况。发布日期索引里没有，留空由 JSON 补。
+fn parse_pypi_simple_versions(html: &str, package: &str, limit: usize) -> Vec<RuntimeVersionOption> {
+    // 包名归一化：PEP 503 把 `[-_.]+` 折叠成 `-`，simple 路径里通常是原名，
+    // 但 wheel 文件名用 `_`。两种都接受。
+    let dashed = package.to_ascii_lowercase().replace(['_', '.'], "-");
+    let underscored = dashed.replace('-', "_");
+    let mut items: Vec<RuntimeVersionOption> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // 逐个 <a ...> 块处理，避免把 href 里的哈希串误当版本。
+    for chunk in html.split("<a ").skip(1) {
+        let link = chunk.split("</a>").next().unwrap_or("");
+        // 链接文字即文件名；去掉 #sha256=... 片段。
+        let filename = link
+            .rsplit('>')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .split('#')
+            .next()
+            .unwrap_or("")
+            .trim();
+        if filename.is_empty() {
+            continue;
+        }
+        // 去掉扩展名，得到 `mlx_lm-0.32.2-py3-none-any` 之类的 stem。
+        let stem = filename
+            .strip_suffix(".whl")
+            .or_else(|| filename.strip_suffix(".tar.gz"))
+            .or_else(|| filename.strip_suffix(".zip"))
+            .unwrap_or(filename);
+        let stem_lower = stem.to_ascii_lowercase();
+        let prefix = if stem_lower.starts_with(&format!("{underscored}-")) {
+            format!("{underscored}-")
+        } else if stem_lower.starts_with(&format!("{dashed}-")) {
+            format!("{dashed}-")
+        } else {
+            continue;
+        };
+        let rest = &stem[prefix.len()..];
+        // 版本是 prefix 后的第一段（以 '-' 分隔），如 0.32.2。
+        let version = rest.split('-').next().unwrap_or("");
+        if version.is_empty() {
+            continue;
+        }
+        let build = version_sort_key(version);
+        if build == 0 || !seen.insert(version.to_string()) {
+            continue;
+        }
+        items.push(RuntimeVersionOption {
+            version: version.to_string(),
+            build,
+            released_at: String::new(),
+        });
+    }
+    items.sort_by(|a, b| b.build.cmp(&a.build));
+    items.truncate(limit);
+    items
+}
+
+/// 合并多个来源（JSON API / simple 索引）的版本列表：按版本号去重，
+/// 发布日期取任一来源里非空的那个；按 build 倒序后截断。
+fn merge_version_options(groups: Vec<Vec<RuntimeVersionOption>>, limit: usize) -> Vec<RuntimeVersionOption> {
+    let mut by_version: std::collections::HashMap<String, RuntimeVersionOption> =
+        std::collections::HashMap::new();
+    for group in groups {
+        for item in group {
+            by_version
+                .entry(item.version.clone())
+                .and_modify(|existing| {
+                    if existing.released_at.is_empty() {
+                        existing.released_at = item.released_at.clone();
+                    }
+                    existing.build = existing.build.max(item.build);
+                })
+                .or_insert(item);
+        }
+    }
+    let mut items: Vec<RuntimeVersionOption> = by_version.into_values().collect();
+    items.sort_by(|a, b| b.build.cmp(&a.build));
+    items.truncate(limit);
+    items
+}
+
 /// 所有运行时的版本列表缓存（llama.cpp 单独用 atom 专用缓存）。
 static RUNTIME_VERSIONS_CACHE: OnceLock<Mutex<HashMap<String, (Instant, Vec<RuntimeVersionOption>)>>> =
     OnceLock::new();
@@ -2232,13 +2340,15 @@ static RUNTIME_VERSIONS_CACHE: OnceLock<Mutex<HashMap<String, (Instant, Vec<Runt
 /// 统一的可安装版本入口：llama.cpp / mistral.rs 走 GitHub atom（带代理优先与
 /// 资产存在性探测），Python 运行时走配置的 PyPI 镜像 JSON。失败返回空列表，
 /// 前端给出「刷新版本 / 手动输入」提示，不再写死版本号。
-pub async fn runtime_versions(client: &reqwest::Client, id: &str) -> Vec<RuntimeVersionOption> {
+pub async fn runtime_versions(client: &reqwest::Client, id: &str, force: bool) -> Vec<RuntimeVersionOption> {
     if id == "llamacpp" {
         return llamacpp_versions(client).await;
     }
     let cache = RUNTIME_VERSIONS_CACHE
         .get_or_init(|| Mutex::new(HashMap::new()));
-    {
+    // 手动点「刷新版本」时跳过 10 分钟缓存，重新拉取全部来源；
+    // 否则直接用缓存，避免每次开页都打网络。
+    if !force {
         if let Ok(guard) = cache.lock() {
             if let Some((fetched_at, items)) = guard.get(id) {
                 if !items.is_empty() && fetched_at.elapsed().as_secs() < LLAMACPP_VERSIONS_TTL_SECS {
@@ -2284,26 +2394,46 @@ pub async fn runtime_versions(client: &reqwest::Client, id: &str) -> Vec<Runtime
                 .read()
                 .map(|c| c.clone())
                 .unwrap_or_default();
-            let mut found = Vec::new();
+
+            // JSON API 与 PEP 503 simple 索引同时探测：部分镜像的 JSON 长期停更
+            // （清华 /pypi/mlx-lm/json 实测停在 2024-07 的 0.16.1），而 simple 索引
+            // 与 pip 实际安装源同步（已是 0.32.2）。并发拉取所有候选源、合并去重，
+            // 再按版本号倒序取最新，避免单个停更源把「最新」压成旧版本。
+            let mut sources: Vec<(String, bool)> = Vec::new(); // (url, is_json)
             for url in pypi_json_urls(&config, package) {
-                let resp = match tokio::time::timeout(
-                    std::time::Duration::from_secs(RUNTIME_VERSION_CHECK_TIMEOUT_SECS),
-                    client.get(&url).send(),
-                )
-                .await
-                {
-                    Ok(Ok(resp)) if resp.status().is_success() => resp,
-                    _ => continue,
-                };
-                let Ok(json) = resp.json::<serde_json::Value>().await else {
-                    continue;
-                };
-                found = parse_pypi_versions(&json, 10);
-                if !found.is_empty() {
-                    break;
-                }
+                sources.push((url, true));
             }
-            found
+            for url in pypi_simple_urls(&config, package) {
+                sources.push((url, false));
+            }
+            let fetches = sources.into_iter().map(|(url, is_json)| {
+                let client = client.clone();
+                let package = package.to_string();
+                async move {
+                    let resp = match tokio::time::timeout(
+                        std::time::Duration::from_secs(RUNTIME_VERSION_CHECK_TIMEOUT_SECS),
+                        client.get(&url).send(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(resp)) if resp.status().is_success() => resp,
+                        _ => return Vec::new(),
+                    };
+                    let Ok(body) = resp.text().await else {
+                        return Vec::new();
+                    };
+                    if is_json {
+                        match serde_json::from_str::<serde_json::Value>(&body) {
+                            Ok(json) => parse_pypi_versions(&json, 12),
+                            Err(_) => Vec::new(),
+                        }
+                    } else {
+                        parse_pypi_simple_versions(&body, &package, 12)
+                    }
+                }
+            });
+            let groups = futures_util::future::join_all(fetches).await;
+            merge_version_options(groups, 10)
         }
         _ => Vec::new(),
     };
@@ -2336,7 +2466,7 @@ pub async fn check_latest(client: &reqwest::Client, id: &str) -> String {
     // 其余运行时复用同一个版本列表入口：mistral.rs 避开 GitHub API 限流，
     // Python 运行时跟随用户配置的 pip 镜像，不再固定打官方 JSON。
     if matches!(id, "mistralrs" | "mlx" | "mlx-vlm" | "onnx") {
-        let latest = runtime_versions(client, id)
+        let latest = runtime_versions(client, id, false)
             .await
             .into_iter()
             .next()
@@ -2625,6 +2755,75 @@ mod tests {
         assert_eq!(items.len(), 2, "全 yank 的版本不能被当作可安装版本");
         assert_eq!(items[0].version, "0.30.1");
         assert_eq!(items[0].released_at, "2026-12-10");
+    }
+
+    #[test]
+    fn parse_pypi_simple_versions_reads_wheel_and_sdist_names() {
+        // 真实 PEP 503 simple 索引：每行一个 <a>，链接文字是 wheel / sdist 文件名。
+        let html = r#"<html><body>
+<a href="../../packages/ab/mlx_lm-0.32.2-py3-none-any.whl#sha256=deadbeef" data-requires-python="&gt;=3.11">mlx_lm-0.32.2-py3-none-any.whl</a><br/>
+<a href="../../packages/cd/mlx_lm-0.32.2.tar.gz#sha256=cafe">mlx_lm-0.32.2.tar.gz</a><br/>
+<a href="../../packages/ef/mlx_lm-0.16.1-py3-none-any.whl#sha256=1234">mlx_lm-0.16.1-py3-none-any.whl</a><br/>
+</body></html>"#;
+        let items = parse_pypi_simple_versions(html, "mlx-lm", 12);
+        // 0.32.2 的 wheel + sdist 去重，只剩两个版本，且按 build 倒序。
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].version, "0.32.2");
+        assert!(items[0].build > items[1].build);
+        assert_eq!(items[1].version, "0.16.1");
+    }
+
+    #[test]
+    fn merge_version_options_prefers_freshest_and_keeps_release_date() {
+        // 场景：官方 JSON 拿到最新版本+日期，停更的镜像 JSON / simple 只有旧版本。
+        // 合并后必须保留最新版及其日期，不能被旧源覆盖。
+        let official = vec![
+            RuntimeVersionOption { version: "0.32.2".into(), build: version_sort_key("0.32.2"), released_at: "2026-12-10".into() },
+            RuntimeVersionOption { version: "0.31.0".into(), build: version_sort_key("0.31.0"), released_at: "2026-11-01".into() },
+        ];
+        let stale_mirror = vec![
+            RuntimeVersionOption { version: "0.16.1".into(), build: version_sort_key("0.16.1"), released_at: "2024-07-23".into() },
+        ];
+        let simple_no_date = vec![
+            RuntimeVersionOption { version: "0.32.2".into(), build: version_sort_key("0.32.2"), released_at: String::new() },
+        ];
+        let merged = merge_version_options(vec![stale_mirror, simple_no_date, official], 10);
+        assert_eq!(merged[0].version, "0.32.2");
+        assert_eq!(merged[0].released_at, "2026-12-10", "发布日期取非空来源，不被无日期的 simple 索引抹掉");
+        assert_eq!(merged.last().unwrap().version, "0.16.1", "旧版本仍在列表里，但不影响最新判定");
+    }
+
+    #[test]
+    fn merge_version_options_stale_json_cannot_hide_new_simple_versions() {
+        // 复现截图故障：清华 JSON 冻结在 0.16.1，但 simple 索引已有 0.32.2。
+        // 合并后「最新」必须是 0.32.2，而不是陈旧的 0.16.1。
+        let stale_json = vec![RuntimeVersionOption {
+            version: "0.16.1".into(),
+            build: version_sort_key("0.16.1"),
+            released_at: "2024-07-23".into(),
+        }];
+        let fresh_simple = vec![RuntimeVersionOption {
+            version: "0.32.2".into(),
+            build: version_sort_key("0.32.2"),
+            released_at: String::new(),
+        }];
+        let merged = merge_version_options(vec![stale_json, fresh_simple], 10);
+        assert_eq!(merged[0].version, "0.32.2", "simple 索引的新鲜版本必须盖过停更 JSON 的旧版本");
+    }
+
+    #[test]
+    fn pypi_simple_urls_follow_pip_source_config() {
+        let auto = RuntimeConfig::default();
+        let urls = pypi_simple_urls(&auto, "mlx-lm");
+        assert!(urls.iter().any(|u| u == "https://pypi.org/simple/mlx-lm/"));
+        assert!(urls.iter().any(|u| u.contains("tsinghua")));
+        let custom = RuntimeConfig {
+            pip_index: "custom".into(),
+            pip_custom: "https://mirror.local/simple".into(),
+            ..RuntimeConfig::default()
+        };
+        let urls = pypi_simple_urls(&custom, "mlx-lm");
+        assert!(urls.iter().any(|u| u == "https://mirror.local/simple/mlx-lm/"));
     }
 
     #[test]

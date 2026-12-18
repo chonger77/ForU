@@ -285,6 +285,17 @@ fn group_hunks(lines: &[DiffLine], context: usize) -> Vec<DiffHunk> {
         .collect()
 }
 
+/// P3.2 B5：对单份前后文本做行级 diff，返回带行号的 hunk 列表。
+///
+/// 供 file_diff 在采集时复用同一套 LCS 算法与体积/行数保护，避免另起炉灶。
+pub fn hunks_for_text(old_text: &str, new_text: &str) -> (Vec<DiffHunk>, bool) {
+    let (lines, over_limit) = line_diff(old_text, new_text);
+    if !lines.iter().any(|line| line.kind != "ctx") {
+        return (Vec::new(), over_limit);
+    }
+    (group_hunks(&lines, CONTEXT_LINES), over_limit)
+}
+
 /// 对比两个快照。`from` 是旧状态，`to` 是新状态。
 pub fn compare(
     from: &[CheckpointFile],

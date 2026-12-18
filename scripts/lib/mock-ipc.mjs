@@ -26,17 +26,53 @@ const PHASES = {
 const SETTINGS = {
   behaviorMode: 'native', numCtx: 0, temperature: 0.7, topP: 0.95, maxTokens: 4096,
   reasoningEffort: 'high', thinkingEnabled: true, systemPrompt: '', quickPrompts: [], language: 'zh', theme: 'dark',
-  autoStart: false, offlineTimeoutMin: 30,
+  autoStart: false, offlineTimeoutMin: 30, autoRecommend: true,
 }
 const SESSIONS = [
   { id: 's1', title: '帮我梳理本地模型的选型思路', createdAt: 1764000000000, updatedAt: 1764100000000, modelId: 'qwen3.5:4b-mlx' },
   { id: 's2', title: 'Rust 里 Arc 与 Rc 的区别', createdAt: 1763900000000, updatedAt: 1763950000000, modelId: 'qwen3.5:4b-mlx' },
   { id: 's3', title: '把这段错误处理重构一下', createdAt: 1763800000000, updatedAt: 1763850000000, modelId: 'qwen3.5:4b-mlx' },
 ]
+/** Agent 任务列表：用于任务页列表态与侧栏 Dock 角标的视觉回归。 */
+const TASKS = [
+  { id: 't1', title: '为登录模块补充单元测试', createdAt: 1764100000000, updatedAt: 1764190000000,
+    modelId: 'qwen3.5:4b-mlx', goal: '为登录模块补充单元测试并全部通过', status: 'waiting_approval',
+    statusReason: 'approval_pending', statusUpdatedAt: 1764190000000, activeTurnId: 'turn-1',
+    messageCount: 12, lastMessage: '准备写入 tests/login.test.ts，请确认授权' },
+  { id: 't2', title: '审查 src/ 并发问题', createdAt: 1764080000000, updatedAt: 1764180000000,
+    modelId: 'qwen3.5:4b-mlx', goal: '审查 src/ 下的并发问题并给出修复建议', status: 'running',
+    statusReason: null, statusUpdatedAt: 1764180000000, activeTurnId: 'turn-2',
+    messageCount: 8, lastMessage: '正在检查 shared state 的读写路径' },
+  { id: 't3', title: '整理发布说明', createdAt: 1764000000000, updatedAt: 1764100000000,
+    modelId: null, goal: '把最近 20 条提交整理成发布说明', status: 'completed',
+    statusReason: null, statusUpdatedAt: 1764100000000, activeTurnId: null,
+    messageCount: 5, lastMessage: 'CHANGELOG.md 已更新' },
+  { id: 't4', title: '升级依赖', createdAt: 1763900000000, updatedAt: 1764000000000,
+    modelId: 'qwen3.5:4b-mlx', goal: '升级前端依赖并修复 breaking changes', status: 'failed',
+    statusReason: 'process_interrupted', statusUpdatedAt: 1764000000000, activeTurnId: null,
+    messageCount: 21, lastMessage: '构建失败：类型不兼容' },
+]
 const MODELS = [
-  { id: 'local:qwen3.5-4b-mlx', name: 'Qwen3.5-4B-MLX', path: '/Users/x/.foru/models/qwen3.5-4b-mlx', sizeBytes: 2_400_000_000, format: 'mlx', family: 'qwen3', params: '4B', quant: '4bit', source: 'local', installed: true },
-  { id: 'local:qwen3-8b-gguf', name: 'Qwen3-8B-GGUF', path: '/Users/x/.foru/models/qwen3-8b-q4.gguf', sizeBytes: 5_100_000_000, format: 'gguf', family: 'qwen3', params: '8B', quant: 'Q4_K_M', source: 'local', installed: true },
-  { id: 'local:llama3.1-8b', name: 'Llama-3.1-8B-Instruct', path: '/Users/x/.foru/models/llama31-8b.gguf', sizeBytes: 4_900_000_000, format: 'gguf', family: 'llama', params: '8B', quant: 'Q4_K_M', source: 'local', installed: true },
+  { id: 'local:qwen3.5-4b-mlx', name: 'Qwen3.5-4B-MLX', path: '/Users/x/.foru/models/qwen3.5-4b-mlx', sizeBytes: 2_400_000_000, format: 'mlx', paramsB: 4, quant: '4bit', source: 'local', installed: true, addedAt: 1764100000000, hasProjector: true },
+  { id: 'local:qwen3-8b-gguf', name: 'Qwen3-8B-GGUF', path: '/Users/x/.foru/models/qwen3-8b-q4.gguf', sizeBytes: 5_100_000_000, format: 'gguf', paramsB: 8, quant: 'Q4_K_M', source: 'local', installed: true, addedAt: 1764000000000, repo: 'Qwen/Qwen3-8B' },
+  { id: 'local:llama3.1-8b', name: 'Llama-3.1-8B-Instruct', path: '/Users/x/.foru/models/llama31-8b.gguf', sizeBytes: 4_900_000_000, format: 'gguf', paramsB: 8, quant: 'Q4_K_M', source: 'local', installed: true, addedAt: 1763900000000 },
+  { id: 'local:qwen2.5-7b-st', name: 'Qwen2.5-7B-Instruct', path: '/Users/x/.foru/models/qwen2.5-7b', sizeBytes: 15_200_000_000, format: 'safetensors', paramsB: 7, quant: 'BF16', source: 'local', installed: true, addedAt: 1763800000000 },
+  { id: 'local:phi3-mini-onnx', name: 'Phi-3-mini-ONNX', path: '/Users/x/.foru/models/phi3-mini-onnx', sizeBytes: 2_300_000_000, format: 'onnx', paramsB: 3.8, quant: 'INT4', source: 'local', installed: true, addedAt: 1763700000000 },
+]
+const CATALOG = [
+  { id: 'cat-qwen3-8b', name: 'Qwen3-8B', repo: 'Qwen/Qwen3-8B-GGUF', file: 'qwen3-8b-q4_k_m.gguf', sizeGb: 5.1, quant: 'Q4_K_M', paramsB: 8, description: '通用对话与推理均衡，中文表现优秀', tierGb: 8, expectedSha256: null },
+  { id: 'cat-qwen3coder', name: 'Qwen3-Coder-30B', repo: 'Qwen/Qwen3-Coder-GGUF', file: 'qwen3-coder-30b-q4.gguf', sizeGb: 18.4, quant: 'Q4_K_M', paramsB: 30, description: '代码生成与仓库级补全，适合编程任务', tierGb: 24, expectedSha256: null },
+  { id: 'cat-gemma3-4b', name: 'Gemma-3-4B', repo: 'google/gemma-3-4b-it', file: 'gemma-3-4b-it-q4.gguf', sizeGb: 2.6, quant: 'Q4_K_M', paramsB: 4, description: '轻量多模态，支持图文输入', tierGb: 8, expectedSha256: null },
+  { id: 'cat-deepseek-r1', name: 'DeepSeek-R1-Distill-7B', repo: 'deepseek-ai/DeepSeek-R1-Distill-Qwen-7B', file: 'deepseek-r1-7b-q4.gguf', sizeGb: 4.7, quant: 'Q4_K_M', paramsB: 7, description: '强推理蒸馏模型，数学与逻辑见长', tierGb: 8, expectedSha256: null },
+  { id: 'cat-qwen3-0.6b', name: 'Qwen3-0.6B', repo: 'Qwen/Qwen3-0.6B-GGUF', file: 'qwen3-0.6b-q8.gguf', sizeGb: 0.6, quant: 'Q8_0', paramsB: 0.6, description: '极小体积，低配机器与快速草稿', tierGb: 4, expectedSha256: null },
+]
+const ONLINE = [
+  { id: 'on-1', name: 'Qwen2.5-Coder-7B-Instruct', repo: 'Qwen/Qwen2.5-Coder-7B-Instruct-GGUF', source: 'hf', paramsB: 7, file: 'qwen2.5-coder-7b-q4_k_m.gguf', downloads: 128000, likes: 920, updatedAt: '2026-10-12', tags: ['code', 'conversational', 'gguf'] },
+  { id: 'on-2', name: 'Llama-3.2-3B-Instruct', repo: 'meta-llama/Llama-3.2-3B-Instruct', source: 'modelscope', paramsB: 3, file: 'llama-3.2-3b-q4.gguf', downloads: 86000, likes: 640, updatedAt: '2026-09-28', tags: ['conversational', 'light', 'gguf'] },
+  { id: 'on-3', name: 'Qwen2.5-VL-7B-Instruct', repo: 'Qwen/Qwen2.5-VL-7B-Instruct-GGUF', source: 'hf', paramsB: 7, file: 'qwen2.5-vl-7b-q4.gguf', downloads: 45000, likes: 510, updatedAt: '2026-10-02', tags: ['vision', 'multimodal', 'gguf'] },
+  { id: 'on-4', name: 'DeepSeek-R1-Distill-Qwen-14B', repo: 'deepseek-ai/DeepSeek-R1-Distill-Qwen-14B', source: 'modelscope', paramsB: 14, file: 'deepseek-r1-14b-q4.gguf', downloads: 72000, likes: 880, updatedAt: '2026-08-19', tags: ['conversational', 'gguf'] },
+  { id: 'on-5', name: 'Gemma-3-27B-it', repo: 'google/gemma-3-27b-it', source: 'hf', paramsB: 27, file: 'gemma-3-27b-q4.gguf', downloads: 33000, likes: 470, updatedAt: '2026-09-05', tags: ['vision', 'conversational', 'gguf'] },
+  { id: 'on-6', name: 'Phi-3.5-mini-instruct', repo: 'microsoft/Phi-3.5-mini-instruct', source: 'hf', paramsB: 3.8, file: 'phi-3.5-mini-q4.gguf', downloads: 29000, likes: 320, updatedAt: '2026-07-22', tags: ['light', 'conversational', 'gguf'] },
 ]
 const TRACES = [
   { id: 'req-001', sessionId: 's1', modelId: 'qwen3.5:4b-mlx', backend: 'ollama', behaviorMode: 'native',
@@ -61,6 +97,8 @@ const RUNTIMES = [
     path: '~/.foru/runtime/mlx-venv/bin/mlx_vlm.server', sizeBytes: 186000000, note: '视觉与新架构后端', canInstall: true },
   { id: 'onnx', name: 'ONNX Runtime', kind: 'python', installed: false, version: '', latest: '0.20.0',
     path: '', sizeBytes: 0, note: '通用 CPU 推理', canInstall: true },
+  { id: 'ollama', name: 'Ollama 外部服务', kind: 'external', installed: false, version: '', latest: '',
+    path: '', sizeBytes: 0, note: 'Connection refused: tcp connect 127.0.0.1:11434: connection refused (os error 61)', canInstall: false },
 ]
 /** 架构支持清单（mock）：覆盖「两者都有」「仅 mlx-vlm 有」两种形态。 */
 const ARCHS = [
@@ -70,6 +108,10 @@ const ARCHS = [
   { modelType: 'llama', mlxLm: true, mlxVlm: false, backend: 'mlx-lm', vlmOnly: false },
   { modelType: 'gemma4', mlxLm: true, mlxVlm: true, backend: 'mlx-lm', vlmOnly: false },
 ]
+const RUNTIME_VERSIONS = Array.from({ length: 10 }, (_, i) => {
+  const build = 13418 - i
+  return { version: `b${build}`, build, releasedAt: '2026-12-17' }
+})
 const RUNTIME_CONFIG = {
   pipIndex: 'auto', pipCustom: '', githubProxy: '', hfPreferMirror: false,
   mistralrsVersion: 'v0.9.5', mlxVersion: '', mlxVlmVersion: '0.8.4', onnxVersion: '0.20.0', autoCheck: false, lastCheckAt: '',
@@ -79,6 +121,50 @@ const SERVICES = {
   lmstudio: { running: false, url: 'http://127.0.0.1:1234/v1', version: '', models: [] },
 }
 const BOOT = { onboardingDone: true, crashRecovered: false, openSessionId: 's1', recoveredDraft: null, activeModelId: 'qwen3.5:4b-mlx' }
+
+const MIRROR_CATEGORIES = [
+  { id: 'homebrew', label: 'Homebrew', desc: 'brew 安装包与更新源', recommended: 'ustc', official: 'official' },
+  { id: 'github', label: 'GitHub', desc: '仓库 / Release / Raw 加速网关', recommended: 'gh-proxy-com', official: 'official' },
+  { id: 'python', label: 'Python / uv', desc: 'pip 与 uv 包索引', recommended: 'tsinghua', official: 'official' },
+  { id: 'node', label: 'Node.js', desc: 'npm / pnpm 注册表', recommended: 'npmmirror', official: 'official' },
+  { id: 'rust', label: 'Rust', desc: 'crates.io 索引与下载', recommended: 'rsproxy', official: 'official' },
+  { id: 'go', label: 'Go', desc: 'GOPROXY 模块代理', recommended: 'goproxy-cn', official: 'official' },
+  { id: 'huggingface', label: 'Hugging Face', desc: '模型与数据集下载', recommended: 'hf-mirror', official: 'official' },
+]
+const MIRROR_PRESETS = [
+  { id: 'official', category: 'homebrew', label: '官方源', note: '官方', home: 'https://formulae.brew.sh', probe: 'https://formulae.brew.sh', values: {} },
+  { id: 'ustc', category: 'homebrew', label: '中科大 USTC', note: '教育网', home: 'https://mirrors.ustc.edu.cn', probe: 'https://mirrors.ustc.edu.cn/brew.git', values: {} },
+  { id: 'official', category: 'github', label: '官方源', note: '直连', home: 'https://github.com', probe: 'https://github.com', values: {} },
+  { id: 'gh-proxy-com', category: 'github', label: 'gh-proxy.com', note: '公益加速', home: 'https://gh-proxy.com', probe: 'https://gh-proxy.com', values: { GIT_GITHUB_PROXY: 'https://gh-proxy.com' } },
+  { id: 'official', category: 'python', label: '官方源', note: 'PyPI', home: 'https://pypi.org', probe: 'https://pypi.org', values: {} },
+  { id: 'tsinghua', category: 'python', label: '清华大学', note: '教育网', home: 'https://pypi.tuna.tsinghua.edu.cn', probe: 'https://pypi.tuna.tsinghua.edu.cn/simple', values: {} },
+  { id: 'official', category: 'node', label: '官方源', note: 'npmjs', home: 'https://registry.npmjs.org', probe: 'https://registry.npmjs.org', values: {} },
+  { id: 'npmmirror', category: 'node', label: 'npmmirror', note: '国内', home: 'https://registry.npmmirror.com', probe: 'https://registry.npmmirror.com', values: {} },
+  { id: 'official', category: 'rust', label: '官方源', note: 'crates.io', home: 'https://crates.io', probe: 'https://crates.io', values: {} },
+  { id: 'rsproxy', category: 'rust', label: 'rsproxy.cn', note: '国内', home: 'https://rsproxy.cn', probe: 'https://rsproxy.cn', values: {} },
+  { id: 'official', category: 'go', label: '官方源', note: 'proxy.golang.org', home: 'https://proxy.golang.org', probe: 'https://proxy.golang.org', values: {} },
+  { id: 'goproxy-cn', category: 'go', label: 'goproxy.cn', note: '国内', home: 'https://goproxy.cn', probe: 'https://goproxy.cn', values: {} },
+  { id: 'official', category: 'huggingface', label: '官方源', note: 'huggingface.co', home: 'https://huggingface.co', probe: 'https://huggingface.co', values: {} },
+  { id: 'hf-mirror', category: 'huggingface', label: 'hf-mirror.com', note: '国内', home: 'https://hf-mirror.com', probe: 'https://hf-mirror.com', values: {} },
+]
+const MIRROR_CONFIG = {
+  homebrew: 'ustc', github: 'gh-proxy-com', python: 'tsinghua', node: 'npmmirror',
+  rust: 'rsproxy', go: 'goproxy-cn', huggingface: 'hf-mirror', custom: {}, shellPath: '',
+  manageShell: true, manageGit: true, manageBrewRemote: true, syncRuntime: true,
+  noAutoUpdate: true, noEnvHints: true, gitSshRewrite: false, autoAccelerateLinks: true,
+}
+const MIRROR_STATUS = {
+  shellPath: '/Users/developer/.zshrc', shellExists: true, managedBlock: true, gitManaged: true,
+  brewInstalled: true, brewPrefix: '/opt/homebrew', brewRemotes: {}, effectiveEnv: {},
+  config: MIRROR_CONFIG, appliedAt: '', backupCount: 0, restoredAt: '',
+}
+const MIRROR_PREVIEW = '# 托管区块（示例）\nexport HTTPS_PROXY=https://gh-proxy.com'
+const MIRROR_BOOTSTRAP = {
+  catalog: { categories: MIRROR_CATEGORIES, presets: MIRROR_PRESETS, links: [] },
+  status: MIRROR_STATUS,
+  cache: { path: '/Users/developer/Library/Caches/Homebrew', exists: true, bytes: 2147483648, fileCount: 128, note: '' },
+  cacheError: '',
+}
 
 /** 预览用的示例缩略图（内联 SVG，避免依赖外部资源）。 */
 const THUMB_SVG = `data:image/svg+xml;utf8,${encodeURIComponent(
@@ -101,7 +187,10 @@ const ATTACHMENT_TEXTS = {
 
 const buildMock = (engine, extra = {}) => `
 (() => {
-  const MOCK = ${JSON.stringify({ ENGINE: engine, PHASES, SETTINGS, SESSIONS, MODELS, TRACES, RUNTIMES, ARCHS, RUNTIME_CONFIG, SERVICES, BOOT })};  const defs = {
+  const MOCK = ${JSON.stringify({ ENGINE: engine, PHASES, SETTINGS, SESSIONS, TASKS, MODELS, CATALOG, ONLINE, TRACES, RUNTIMES, RUNTIME_VERSIONS, ARCHS, RUNTIME_CONFIG, SERVICES, BOOT, MIRROR_BOOTSTRAP, MIRROR_STATUS, MIRROR_PREVIEW })};
+  if (${JSON.stringify(extra.tasksWorkspace ?? '')}) localStorage.setItem('foru-tasks-workspace', ${JSON.stringify(extra.tasksWorkspace ?? '')});
+  const TASK_ROWS = ${JSON.stringify(extra.tasks ?? [])};
+  const defs = {
     boot_state: MOCK.BOOT, engine_status: MOCK.ENGINE,
     engine_diagnose_phase: MOCK.PHASES.ready,
     settings_get: MOCK.SETTINGS, settings_set: MOCK.SETTINGS,
@@ -111,6 +200,29 @@ const buildMock = (engine, extra = {}) => `
       sessions: 3, messages: 24, models: 3, engine: MOCK.ENGINE, ollamaAvailable: true, lmstudioAvailable: false,
       logs: ['[mock] 应用启动完成'], checks: [{ ok: true, name: 'Ollama 服务', detail: '0.40.17 运行中' }] },
     diagnostics_export: { generatedAt: '2026-12-08T08:00:00Z', settings: MOCK.SETTINGS },
+    task_list: (query, args) => {
+      const q = String(args?.query ?? '').trim().toLowerCase();
+      const status = args?.status ?? null;
+      const rows = TASK_ROWS.filter((t) => (!status || t.status === status)
+        && (!q || (t.goal + ' ' + t.title + ' ' + (t.lastMessage || '')).toLowerCase().includes(q)));
+      return rows.slice(args?.offset ?? 0, (args?.offset ?? 0) + (args?.limit ?? 100));
+    },
+    task_detail: (id) => {
+      const summary = TASK_ROWS.find((t) => t.id === id) || TASK_ROWS[0];
+      return { summary, messages: [],
+        config: { workspacePath: '/Users/developer/Desktop/flower-shop', agentMode: true,
+          agentPermission: 'edit', agentAutoApprove: false, temperature: 0.7 } };
+    },
+    task_status: (id) => {
+      const t = TASK_ROWS.find((row) => row.id === id) || TASK_ROWS[0];
+      return { taskId: t.id, status: t.status, statusReason: t.statusReason,
+        statusUpdatedAt: t.statusUpdatedAt, activeTurnId: t.activeTurnId };
+    },
+    task_approval_list: { items: [], hasMore: false, nextCursor: null },
+    task_approval_has_pending: false,
+    task_activity_list: { items: [], hasMore: false, nextCursor: null },
+    task_file_change_list: { items: [], hasMore: false, nextCursor: null },
+    task_restore_history: [],
     session_list: MOCK.SESSIONS, session_create: MOCK.SESSIONS[0],
     session_detail: { session: MOCK.SESSIONS[0], messages: ${JSON.stringify(extra.messages ?? [])} },
     set_open_session: null, session_fork: MOCK.SESSIONS[0], session_rename: MOCK.SESSIONS[0],
@@ -130,12 +242,32 @@ const buildMock = (engine, extra = {}) => `
       mime: 'text/markdown', sizeBytes: 24576, createdAt: 1764100000000, chunkCount: 3 },
     github_accel_get: { enabled: false, gateway: null, gateways: [] },
     github_accel_set: null, github_accel_test: [],
+    mirror_bootstrap: MOCK.MIRROR_BOOTSTRAP, mirror_status: MOCK.MIRROR_STATUS,
+    mirror_plan: { shellPath: MOCK.MIRROR_STATUS.shellPath, shellName: '.zshrc', envLines: [], removals: [], shellSnippet: '', gitSnippet: '', gitFileSnippet: '', brewCommands: [], conflicts: [], preview: MOCK.MIRROR_PREVIEW, needsRestartShell: true },
+    mirror_cache_scan: MOCK.MIRROR_BOOTSTRAP.cache,
+    mirror_probe: (urls) => (Array.isArray(urls) ? urls : []).map((url) => ({ url, ok: true, latencyMs: 1978, status: 200, error: '' })),
     mirror_config_get: { autoAccelerateLinks: true, github: 'fast', custom: {} },
     mirror_catalog: { presets: [{ category: 'github', id: 'fast', values: { GIT_GITHUB_PROXY: 'https://gh-proxy.com' } }] },
     mirrors_get: { pip: 'auto', npm: 'auto', brew: 'auto', git: 'auto' }, mirrors_set: null, mirrors_test: [],
-    model_list: MOCK.MODELS, model_catalog: [], model_external: { ollama: MOCK.SERVICES.ollama.models.map((n) => ({ id: n, name: n, source: 'ollama', sizeBytes: 0 })), lmstudio: [] },
+    model_list: MOCK.MODELS, model_scan: MOCK.MODELS, model_catalog: MOCK.CATALOG,
+    catalog_search: (query) => MOCK.ONLINE.filter((m) => !query || (m.name + ' ' + m.repo + ' ' + m.tags.join(' ')).toLowerCase().includes(String(query).toLowerCase())),
+    model_recommend: { recommended: MOCK.CATALOG[0], recommendedTierGb: 8, usableGb: 10.4 },
+    model_external: { ollama: MOCK.SERVICES.ollama.models.map((n) => ({ id: n, name: n, source: 'ollama', sizeBytes: 0 })), lmstudio: [] },
     session_config_get: { temperature: 0.7, topP: 0.95, maxTokens: 4096, reasoningEffort: 'high',
-      systemPrompt: '', numCtx: 0, behaviorMode: 'native' },
+      systemPrompt: '', numCtx: 0, behaviorMode: 'native',
+      workspacePath: ${JSON.stringify(extra.workspacePath ?? '')},
+      agentMode: ${extra.workspacePath ? 'true' : 'false'} },
+    workspace_scan: (path) => ({
+      path,
+      name: String(path ?? '').split('/').filter(Boolean).pop() || 'workspace',
+      fileCount: 53, totalBytes: 1780000, truncated: false,
+      keyFiles: ['package.json', '.gitignore', 'index.html', 'package-lock.json', 'vite.config.js'],
+      ruleFiles: [],
+    }),
+    workspace_create_rules: { created: true, message: '已生成 AGENTS.md' },
+    workspace_memory_get: { path: '/Users/developer/Desktop/flower-shop/.foru/MEMORY.md', content: '# 项目记忆\\n', entries: [] },
+    workspace_memory_set: { ok: true, path: '/Users/developer/Desktop/flower-shop/.foru/MEMORY.md', bytes: 12 },
+    checkpoint_list: [], worktree_list: [],
     onboarding_state: { done: true },
     service_status: { running: true, url: 'http://127.0.0.1:11434' },
     provider_list: [{ id: 'ollama', name: 'Ollama', kind: 'ollama', url: 'http://127.0.0.1:11434', enabled: true },
@@ -158,7 +290,8 @@ const buildMock = (engine, extra = {}) => `
     hw_probe: { memoryGb: 16, arch: 'arm64', cpuCores: 8, gpu: 'Apple M-series' },
     runtime_config_get: MOCK.RUNTIME_CONFIG, runtime_config_set: MOCK.RUNTIME_CONFIG,
     runtime_list: MOCK.RUNTIMES, runtime_check_updates: MOCK.RUNTIMES,
-    runtime_probe_service: (id) => ({ id, reachable: id === 'ollama', modelCount: 2, message: '连接正常，发现 2 个模型' }),
+    runtime_versions: (id) => MOCK.RUNTIME_VERSIONS,
+    runtime_probe_service: (id) => ({ id, reachable: false, modelCount: 0, message: 'Connection refused: tcp connect 127.0.0.1:11434 (os error 61)' }),
     runtime_arch_support: MOCK.ARCHS,
     chat_get_draft: '',
   };
@@ -229,6 +362,6 @@ const buildMock = (engine, extra = {}) => `
 `
 
 export {
-  ENGINE, ENGINE_LOADING, PHASES, SETTINGS, SESSIONS, MODELS, TRACES,
+  ENGINE, ENGINE_LOADING, PHASES, SETTINGS, SESSIONS, TASKS, MODELS, TRACES,
   RUNTIMES, RUNTIME_CONFIG, SERVICES, BOOT, buildMock,
 }

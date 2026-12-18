@@ -29,11 +29,17 @@ const CONTROL_MARKERS: &[&str] = &[
     "<｜begin▁of▁sentence｜>",
 ];
 
-/// 全部思考标签（开场 + 闭合），常量数组。
+/// Qwen3-Next / Qwen4 等模型在 reasoning 模式下使用的「思考结束」标记：
+/// 与 `<think>` 开场配合，标记之前是思考、之后是正文。本机 Qwen4 词表用的是
+/// `<think>/</think>`，但同类变体（用户实测）会输出该标记。它既是思考分隔符，
+/// 也可能作为孤立控制标记泄漏，因此在分流与清理两处都要正确处理。
+const THINK_END_MARKER: &str = "<｜end▁of▁thinking｜>";
+
+/// 全部思考标签（开场 + 闭合 + 思考结束标记），常量数组。
 ///
 /// tag_prefix_suffix_len 在**每个 delta** 上都会调用一次；此前它每次都新建
-/// 一个 Vec 再收集 8 个标签——纯浪费的堆分配，出现在解码热路径上。
-const ALL_TAGS: [&str; 8] = [
+/// 一个 Vec 再收集标签——纯浪费的堆分配，出现在解码热路径上。
+const ALL_TAGS: [&str; 9] = [
     "<thinking>",
     "</thinking>",
     "<think>",
@@ -42,6 +48,7 @@ const ALL_TAGS: [&str; 8] = [
     "＜/thinking＞",
     "＜think＞",
     "＜/think＞",
+    THINK_END_MARKER,
 ];
 
 /// 尾部有多少字节仍可能是某个标签的开头：只保留这部分继续等下一块，
@@ -93,6 +100,14 @@ fn find_orphan_close(text: &str) -> Option<(usize, usize)> {
             }
         }
     }
+    // Qwen3-Next/4 的思考结束标记同样表示「前面是思考」：即便没有 <think> 开场，
+    // 也要把标记前的内容分流到 thinking，而不是留在正文里。
+    if let Some(pos) = text.find(THINK_END_MARKER) {
+        let better = best.map_or(true, |(p, _)| pos < p);
+        if better {
+            best = Some((pos, THINK_END_MARKER.len()));
+        }
+    }
     best
 }
 
@@ -115,10 +130,22 @@ impl Reasoner {
         let mut content = String::new();
         loop {
             if let Some(close) = self.close {
-                if let Some(pos) = self.pending.find(close) {
+                // 成对闭合标签与 Qwen 思考结束标记谁先出现谁就结束思考：
+                // 有的模型用 <think>…</think>，有的用 <think>…<｜end▁of▁thinking｜>，
+                // 只等前者会让后者整段正文被吞进思考。
+                let paired = self.pending.find(close).map(|p| (p, close.len()));
+                let qwen = self.pending
+                    .find(THINK_END_MARKER)
+                    .map(|p| (p, THINK_END_MARKER.len()));
+                let hit = match (paired, qwen) {
+                    (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+                if let Some((pos, len)) = hit {
                     thinking.push_str(&self.pending[..pos]);
-                    let end = pos + close.len();
-                    self.pending.drain(..end);
+                    self.pending.drain(..pos + len);
                     self.close = None;
                     continue;
                 }
@@ -343,6 +370,39 @@ mod tests {
         let looped = "abcdefghijklmnop".repeat(10);
         assert!(looks_like_loop(&looped));
         assert!(!looks_like_loop("这是一段正常的、长度足够但完全不重复的模型回答内容。"));
+    }
+
+    #[test]
+    fn splits_qwen_end_thinking_marker_as_separator() {
+        // P3.5 修复回归：Qwen3-Next/4 用 <｜end▁of▁thinking｜> 表示思考结束。
+        // 不能只把它当控制标记删掉——否则「思考+答案」会被拼成一段正文。
+        let (content, thinking) = split_reasoning("这是思考过程<｜end▁of▁thinking｜>这是最终答案");
+        assert_eq!(content, "这是最终答案");
+        assert_eq!(thinking.as_deref(), Some("这是思考过程"));
+    }
+
+    #[test]
+    fn splits_qwen_marker_after_think_open() {
+        // <think> 开场 + Qwen 结束标记（而非 </think>）：正文不能被吞进思考。
+        let (content, thinking) = split_reasoning("<think>思考中<｜end▁of▁thinking｜>最终回答");
+        assert_eq!(content, "最终回答");
+        assert_eq!(thinking.as_deref(), Some("思考中"));
+    }
+
+    #[test]
+    fn qwen_marker_stream_across_chunks() {
+        // 流式跨块：Qwen 真实输出先有 <think> 开场，结束标记被 SSE 切开时
+        // 仍要正确分离（依赖 close 分支识别 THINK_END_MARKER + ALL_TAGS 尾部缓冲）。
+        let mut r = Reasoner::default();
+        let a = r.push("<think>思考<｜end▁of▁thin");
+        let b = r.push("king｜>答案");
+        let mut thinking = a.0 + &b.0;
+        let mut content = a.1 + &b.1;
+        let (tt, tc) = r.finish();
+        thinking.push_str(&tt);
+        content.push_str(&tc);
+        assert_eq!(content.trim(), "答案");
+        assert_eq!(thinking.trim(), "思考");
     }
 
     #[test]

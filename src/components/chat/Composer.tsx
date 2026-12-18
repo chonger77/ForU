@@ -20,6 +20,7 @@ import { ComposerThinking } from './ComposerThinking'
 import { ComposerWorkspace } from './ComposerWorkspace'
 import { ContextMeter } from './ContextMeter'
 import { QuickPromptStrip } from './QuickPromptStrip'
+import { CapabilityChips } from './CapabilityChips'
 
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024
 
@@ -550,7 +551,8 @@ export const Composer = memo(function Composer({ onSend }: { onSend: (text: stri
           <div className="composer__tools">
             {!compactGeneration ? (
               <>
-                {/* 会话模式（对话 / Agent 编码）：第一位，切 Agent 自动启用智能体。 */}
+                {/* 图四：左下角只留 [+] 与紧凑「对话 ⌄」下拉；
+                    联网搜索 / 工具调用已收进 + 菜单，思考等级移到右下角发送键旁。 */}
                 <ComposerModeSwitch />
                 <ComposerAddMenu
                   onPickFile={() => void pickFile()}
@@ -565,10 +567,9 @@ export const Composer = memo(function Composer({ onSend }: { onSend: (text: stri
                     textareaRef.current?.focus()
                   }}
                 />
-                {/* 工作区目录胶囊：仅 Agent 模式或已挂载目录时出现，点开换/移除目录。 */}
+                {/* 工作区目录胶囊与批准方式只在 Agent 编码模式出现；
+                    对话模式下左下角就只有 [对话 ⌄] 与 [+]。 */}
                 <ComposerWorkspace />
-                <ComposerThinking />
-                {/* 批准方式只在 Agent 编码模式出现：对话模式没有文件操作可审批。 */}
                 {workspacePath && agentMode ? <ComposerAgentMode /> : null}
               </>
             ) : null}
@@ -582,6 +583,9 @@ export const Composer = memo(function Composer({ onSend }: { onSend: (text: stri
             ) : null}
           </div>
           <div className="composer__actions">
+            {/* 图四：思考等级仅在模型支持时渲染，紧挨发送键；能力开关开启后的可点掉小标签同理。 */}
+            <CapabilityChips />
+            <ComposerThinking />
             {/* 上下文占用移到发送按钮左侧：只留进度条 + 百分比，点开仍是完整记忆面板。 */}
             <ContextMeter />
             {draft.length > 2000 ? <span className="composer__hint">{draft.length} 字</span> : null}

@@ -29,7 +29,7 @@ const outDir = join(root, 'test-reports/visual', tag)
 mkdirSync(outDir, { recursive: true })
 
 import {
-  ENGINE, ENGINE_LOADING, SESSIONS, buildMock,
+  ENGINE, ENGINE_LOADING, SESSIONS, TASKS, buildMock,
 } from './lib/mock-ipc.mjs'
 
 
@@ -38,11 +38,32 @@ const SCENES = [
   { name: '01-chat-welcome', view: null, desc: '对话首屏（欢迎页）' },
   { name: '02-chat-conversation', view: null, desc: '对话进行中（多轮 + 思考 + 代码）', chat: true },
   { name: '03-chat-loading', view: null, desc: '模型加载中（进度卡片）', loading: true },
-  { name: '04-chat-inspector', view: null, desc: '对话 + 检查器展开', inspector: true },
+  { name: '04-chat-inspector', view: null, desc: '检查器 · 生成 Tab', inspector: true },
+  { name: '04a-inspector-workspace', view: null, desc: '检查器 · 工作区 Tab', inspector: true, rpTab: '工作区' },
+  { name: '04e-inspector-workspace-detail', view: null, desc: '检查器 · 工作区详情页（返回入口）', inspector: true, rpTab: '工作区', workspacePath: '/Users/developer/Desktop/flower-shop' },
+  { name: '04f-inspector-workspace-back', view: null, desc: '检查器 · 从工作区详情返回列表', inspector: true, rpTab: '工作区', workspacePath: '/Users/developer/Desktop/flower-shop', wsBack: true },
+  { name: '04c-inspector-files', view: null, desc: '检查器 · 文件与状态 Tab', inspector: true, rpTab: '文件与状态' },
+  { name: '04d-inspector-light', view: null, desc: '检查器 · 浅色主题', inspector: true, light: true },
+  { name: '20-chat-rail-collapsed', view: null, desc: '侧栏收起态 · 顶栏红绿灯对齐与标题重命名', collapseRail: true },
+  { name: '21-chat-title-editing', view: null, desc: '侧栏收起态 · 编辑标题输入框', collapseRail: true, editTitle: true },
+  { name: '22-chat-select-mode', view: null, desc: '侧栏多选态 · 精简批量条（无全选/移入分组）', selectMode: true },
   { name: '04b-chat-streaming', view: null, desc: '生成中（停止按钮 + 流式消息）', chat: true, streaming: true },
   { name: '05-models', view: 'models', desc: '模型库（服务未连接）' },
   { name: '05b-models-connected', view: 'models', desc: '模型库（Ollama 已连接 + 已拉取模型）', connected: true },
-  { name: '06-runtimes', view: 'runtimes', desc: '运行时中心' },
+  { name: '05c-models-local', view: 'models', desc: '模型库 · 本地文件 Tab（格式筛选 + 汇总）', connected: true, modelTab: '本地文件' },
+  { name: '05d-models-local-open', view: 'models', desc: '模型库 · 本地文件详情展开', connected: true, modelTab: '本地文件', modelRowOpen: true },
+  { name: '05e-models-discover', view: 'models', desc: '模型库 · 发现 Tab（多列卡片 + 用途/规模筛选）', connected: true, modelTab: '发现', onlineSearch: 'Qwen' },
+  { name: '05f-models-resolve', view: 'models', desc: '模型库 · 解析下载 Tab（输入 + 下载队列）', connected: true, modelTab: '解析下载' },
+  { name: '06-runtimes', view: 'runtimes', desc: '运行时中心 · 引擎列表 + 架构支持' },
+  { name: '06c-runtimes-split', view: 'runtimes', desc: '运行时 · 版本管理展开态', runtimeExpand: true },
+  { name: '06i-runtimes-versions-all', view: 'runtimes', desc: '运行时 · 展开全部版本', runtimeExpand: true, runtimeShowAll: true },
+  { name: '06j-runtimes-service', view: 'runtimes', desc: '运行时 · 服务连接 Tab', runtimeTab: '服务连接' },
+  { name: '06b-tasks-empty', view: 'tasks', desc: 'Agent 任务 · 空状态 + 工作目录胶囊', tasksWorkspace: '/Users/developer/Desktop/flower-shop' },
+  { name: '06e-tasks-list', view: 'tasks', desc: 'Agent 任务 · 列表态 + 审批角标', tasks: true, tasksWorkspace: '/Users/developer/Desktop/flower-shop' },
+  { name: '06f-tasks-prefill', view: 'tasks', desc: 'Agent 任务 · 点选示例后预填目标', tasksWorkspace: '/Users/developer/Desktop/flower-shop', taskPrefill: true },
+  { name: '06g-tasks-workspace-menu', view: 'tasks', desc: 'Agent 任务 · 工作目录切换菜单', tasksWorkspace: '/Users/developer/Desktop/flower-shop', workspaceMenu: true },
+  { name: '06h-tasks-detail', view: 'tasks', desc: 'Agent 任务 · 列表项详情衔接', tasks: true, tasksWorkspace: '/Users/developer/Desktop/flower-shop', taskDetail: true },
+  { name: '06d-mirrors', view: 'mirrors', desc: '网络与换源 · 重设计前' },
   { name: '07-settings', view: 'settings', desc: '偏好设置' },
   { name: '08-diagnostics', view: 'diagnostics', desc: '诊断中心' },
   { name: '09-chat-light', view: null, desc: '对话（浅色主题）', light: true, chat: true },
@@ -80,7 +101,7 @@ for (const scene of SCENES) {
   pg.on('console', (m) => { if (m.type() === 'error') errors.push(`${scene.name}: ${m.text()}`) })
 
   const engine = scene.loading ? ENGINE_LOADING : ENGINE
-  await pg.addInitScript(buildMock(engine, { messages: scene.chat ? MESSAGES : [], connected: !!scene.connected }))
+  await pg.addInitScript(buildMock(engine, { messages: scene.chat ? MESSAGES : [], connected: !!scene.connected, workspacePath: scene.workspacePath, tasks: scene.tasks ? TASKS : [], tasksWorkspace: scene.tasksWorkspace }))
   // 主题必须显式指定：headless Chrome 的 prefers-color-scheme 是 light，
   // 应用默认「跟随系统」会解析成浅色 —— 曾导致所有场景都是浅色、深色主题从未被验证。
   const theme = scene.light ? 'light' : 'dark'
@@ -89,22 +110,37 @@ for (const scene of SCENES) {
   await sleep(700)
 
   if (scene.view) {
-    // 视图导航藏在侧栏底部头像菜单里（.sb-menu__item），需先展开菜单再点击。
-    await pg.evaluate(() => {
-      const trigger = document.querySelector('.sb-footer button, .sb-avatar, .avatar')
-      if (trigger) trigger.click()
-    })
-    await sleep(350)
-    const clicked = await pg.evaluate((v) => {
-      const btn = document.querySelector(`.sb-menu__item`)
-      const all = [...document.querySelectorAll('.sb-menu__item')]
-      const map = { models: '模型库', runtimes: '运行时中心', mirrors: '网络与换源', diagnostics: '诊断中心', settings: '偏好设置' }
-      const target = all.find((b) => b.textContent?.includes(map[v]))
-      if (target) { target.click(); return true }
-      return false
-    }, scene.view)
-    if (!clicked) console.log(`  ⚠ ${scene.name} 未能切换到 ${scene.view}`)
+    // 重构后：六个一级页面全部在侧栏底部 Dock，一键直达（不再从设置里钻取）。
+    const nav = {
+      models: '模型库',
+      settings: '偏好设置',
+      tasks: 'Agent 任务',
+      runtimes: '运行时中心',
+      mirrors: '网络与换源',
+      diagnostics: '诊断中心',
+    }
+    const clicked = await pg.evaluate(({ v, nav }) => {
+      const items = [...document.querySelectorAll('.rail-dock__btn')]
+      const label = nav[v] ?? v
+      const target = items.find((b) => (b.getAttribute('aria-label') ?? '').includes(label))
+      if (!target) return '未找到'
+      target.click()
+      return 'clicked'
+    }, { v: scene.view, nav })
+    if (clicked !== 'clicked') console.log(`  ⚠ ${scene.name} 未能切换到 ${scene.view}（${clicked}）`)
     await sleep(1000)
+  }
+  if (scene.taskPrefill || scene.workspaceMenu || scene.taskDetail) {
+    const selector = scene.taskPrefill ? '.tasks-empty__example'
+      : scene.workspaceMenu ? '.tasks-ws__switch' : '.task-card'
+    const clicked = await pg.evaluate((sel) => {
+      const btn = document.querySelector(sel)
+      if (!btn) return '未找到'
+      btn.click()
+      return 'clicked'
+    }, selector)
+    if (clicked !== 'clicked') console.log(`  ⚠ ${scene.name} 未找到交互入口 ${selector}（${clicked}）`)
+    await sleep(600)
   }
   if (scene.inspector) {
     await pg.evaluate(() => {
@@ -113,6 +149,103 @@ for (const scene of SCENES) {
       if (btn) btn.click()
     })
     await sleep(600)
+    if (scene.rpTab) {
+      const clicked = await pg.evaluate((label) => {
+        const tab = [...document.querySelectorAll('.rp-tab')].find((b) => b.textContent?.trim() === label)
+        if (!tab) return '未找到'
+        tab.click()
+        return 'clicked'
+      }, scene.rpTab)
+      if (clicked !== 'clicked') console.log(`  ⚠ ${scene.name} 未能切到检查器 Tab「${scene.rpTab}」（${clicked}）`)
+      await sleep(500)
+    }
+    if (scene.wsBack) {
+      const clicked = await pg.evaluate(() => {
+        const btn = document.querySelector('.rp-ws-back')
+        if (!btn) return '未找到'
+        btn.click()
+        return 'clicked'
+      })
+      if (clicked !== 'clicked') console.log(`  ⚠ ${scene.name} 未找到工作区返回按钮（${clicked}）`)
+      await sleep(500)
+    }
+  }
+  if (scene.modelTab) {
+    const clicked = await pg.evaluate((label) => {
+      const tab = [...document.querySelectorAll('.seg-tabs__item')].find((b) => b.textContent?.trim().includes(label))
+      if (!tab) return '未找到'
+      tab.click()
+      return 'clicked'
+    }, scene.modelTab)
+    if (clicked !== 'clicked') console.log(`  ⚠ ${scene.name} 未能切到模型 Tab「${scene.modelTab}」（${clicked}）`)
+    await sleep(700)
+    if (scene.modelRowOpen) {
+      await pg.evaluate(() => {
+        const btn = document.querySelector('.model-card__more')
+        if (btn) btn.click()
+      })
+      await sleep(400)
+    }
+    if (scene.onlineSearch) {
+      // 通过顶部统一搜索框输入并回车，触发真实 searchOnline store 动作。
+      await pg.evaluate((keyword) => {
+        const input = document.querySelector('.models-toolbar .search-field input')
+        if (!input) return
+        const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set
+        setter?.call(input, keyword)
+        input.dispatchEvent(new Event('input', { bubbles: true }))
+        input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+      }, scene.onlineSearch)
+      await sleep(900)
+    }
+  }
+  if (scene.runtimeExpand) {
+    const clicked = await pg.evaluate(() => {
+      const btn = document.querySelector('.rt-engine__toggle')
+      if (!btn) return '未找到'
+      btn.click()
+      return 'clicked'
+    })
+    if (clicked !== 'clicked') console.log(`  ⚠ ${scene.name} 未能展开引擎版本面板（${clicked}）`)
+    await sleep(800)
+    if (scene.runtimeShowAll) {
+      await pg.evaluate(() => {
+        const btn = document.querySelector('.rt-vlist__more')
+        if (btn) btn.click()
+      })
+      await sleep(400)
+    }
+  }
+  if (scene.runtimeTab) {
+    await pg.evaluate((label) => {
+      const tab = [...document.querySelectorAll('.seg-tabs__item')].find((b) => b.textContent?.includes(label))
+      if (tab) tab.click()
+    }, scene.runtimeTab)
+    await sleep(500)
+  }
+  if (scene.collapseRail) {
+    await pg.evaluate(() => {
+      const btn = [...document.querySelectorAll('button')].find((b) =>
+        /收起侧栏/.test(b.getAttribute('aria-label') || ''))
+      if (btn) btn.click()
+    })
+    await sleep(500)
+  }
+  if (scene.editTitle) {
+    await pg.evaluate(() => {
+      const btn = [...document.querySelectorAll('button')].find((b) =>
+        /重命名对话/.test(b.getAttribute('aria-label') || ''))
+      if (btn) btn.click()
+    })
+    await sleep(300)
+  }
+  if (scene.selectMode) {
+    await pg.evaluate(() => {
+      const btn = [...document.querySelectorAll('button')].find((b) =>
+        /多选会话/.test(b.getAttribute('aria-label') || ''))
+      if (btn) btn.click()
+    })
+    await sleep(350)
   }
   if (scene.streaming) {
     // 真实走一遍发送：输入 → 回车 → 推几帧 delta，让界面进入「生成中」状态。
@@ -169,7 +302,7 @@ for (const scene of SCENES) {
   if (scene.sessionMenu) {
     // 右击会话行：动作都在菜单里，行内不再挂四个图标。
     const at = await pg.evaluate(() => {
-      const el = document.querySelectorAll('.side-session')[1]
+      const el = document.querySelectorAll('.rail-item')[1]
       if (!el) return null
       const r = el.getBoundingClientRect()
       return { x: Math.round(r.x + 120), y: Math.round(r.y + r.height / 2) }
@@ -227,7 +360,7 @@ for (const scene of SCENES) {
   if (scene.download) {
     // 切到「发现 / 下载」标签页（下载任务列表在这里）
     await pg.evaluate(() => {
-      const tab = [...document.querySelectorAll('.models-nav__tab')].find((t) => t.textContent?.includes('下载'))
+      const tab = [...document.querySelectorAll('.seg-tabs__item')].find((t) => t.textContent?.includes('下载'))
       if (tab) tab.click()
     })
     await sleep(500)

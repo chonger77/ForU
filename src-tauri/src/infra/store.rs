@@ -1371,6 +1371,7 @@ mod tests {
             cutoff_at: 2_000,
             compressed_count: 2,
             updated_at: 5,
+            ..Default::default()
         };
         set_chat_summary(&conn, &session.id, &record).unwrap();
         let loaded = get_chat_summary(&conn, &session.id).unwrap().expect("摘要应可读回");
@@ -1404,6 +1405,7 @@ mod tests {
                 cutoff_at: 1_000,
                 compressed_count: 1,
                 updated_at: 5,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1411,6 +1413,51 @@ mod tests {
         // 截断只影响摘要之后的消息：摘要仍与现存历史一致，必须保留。
         assert_eq!(truncate_messages_from(&conn, "m3").unwrap(), 1);
         assert!(get_chat_summary(&conn, &session.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn chat_summary_reopen_keeps_original_messages_and_version() {
+        let conn = seeded();
+        let session = create_session(&conn, "重开会话", None).unwrap();
+        for (id, role, content, at) in [
+            ("m1", "user", "目标", 1_000),
+            ("m2", "assistant", "回答", 2_000),
+            ("m3", "user", "继续", 3_000),
+            ("m4", "assistant", "完成", 4_000),
+        ] {
+            let mut message = msg(&session.id, id, role, content, None);
+            message.created_at = at;
+            insert_message(&conn, &message).unwrap();
+        }
+        let record = ChatSummaryRecord {
+            summary: "早期摘要".into(),
+            cutoff_at: 2_000,
+            compressed_count: 2,
+            updated_at: 9,
+            ..Default::default()
+        };
+        set_chat_summary(&conn, &session.id, &record).unwrap();
+
+        // 模拟重新打开会话：摘要与原始消息分别读取，二者都不能丢。
+        let loaded = get_chat_summary(&conn, &session.id).unwrap().unwrap();
+        assert_eq!(loaded.summary, "早期摘要");
+        assert_eq!(loaded.cutoff_at, 2_000);
+        assert_eq!(loaded.version, crate::types::CHAT_SUMMARY_VERSION);
+        let messages = list_messages(&conn, &session.id).unwrap();
+        assert_eq!(messages.len(), 4, "压缩不得删除数据库原始消息");
+        assert_eq!(messages.first().unwrap().content, "目标");
+        assert_eq!(messages.last().unwrap().content, "完成");
+
+        // 旧版本摘要（无 version 字段）仍可读，标记为 1，重开后不会重复拼接。
+        crate::infra::db::kv_set(
+            &conn,
+            &chat_summary_key(&session.id),
+            r#"{"summary":"旧摘要","cutoffAt":1000,"compressedCount":1,"updatedAt":1}"#,
+        )
+        .unwrap();
+        let legacy = get_chat_summary(&conn, &session.id).unwrap().unwrap();
+        assert_eq!(legacy.version, 1);
+        assert_eq!(legacy.summary, "旧摘要");
     }
 
     #[test]

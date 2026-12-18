@@ -1,0 +1,514 @@
+/* ============================================================
+   refine.css —— 设计精修层（2026-12 产品级重设计）
+
+   职责：在不动组件结构、不破坏布局机制的前提下，对视觉做统一精修：
+     · 统一元信息排印（字阶 / tabular-nums / 字距）
+     · 对话阅读流：用户消息与助手回复的形态区分
+     · 输入区：聚焦态用细环而非硬边框
+     · 侧栏 / 检查器 / 顶栏的层级与呼吸感
+   本文件在级联最后，同特异性下覆盖 app.css / workspace.css。
+   只改视觉属性，绝不改 display / position / 尺寸机制类布局值，
+   以免破坏滚动、虚拟化与跟随逻辑。
+   ============================================================ */
+
+/* ---------- 1. 全局排印精修 ---------- */
+.msg__meta,
+.side-session__time,
+.side-recent-head__count,
+.composer__hint,
+.msg__tokens,
+.tool-card__meta,
+.thinking-block__duration,
+.thinking-block__len {
+  font-variant-numeric: tabular-nums;
+}
+
+::selection {
+  background: var(--color-selection);
+}
+
+/* 细滚动条：更安静 */
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-thumb { border-width: 1px; }
+
+/* ---------- 2. 顶栏（对话头 / 内容页头） ---------- */
+.chat-header {
+  background: linear-gradient(180deg, var(--color-bg-base) 0%, var(--color-bg-base) 78%, transparent 100%);
+}
+
+.chat-header__title {
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--color-text-primary);
+}
+
+.chat-header::after { height: 20px; }
+
+/* 模型胶囊 / 分段开关：更安静的容器 */
+.composer__model-name,
+.model-control-bar {
+  background: transparent;
+  border-color: var(--color-border-subtle);
+}
+
+.composer__model-name:hover,
+.model-control-bar:hover { background: var(--color-bg-hover); }
+
+.composer__model-name--open,
+.model-control-bar .mchip--on {
+  background: var(--color-accent-soft);
+  border-color: var(--color-accent-border);
+}
+
+/* ---------- 3. 对话阅读流 ---------- */
+
+/* 消息之间的垂直节奏：用户消息略抬升，助手消息连续成文 */
+.msg--user { padding-top: 22px; }
+.msg--assistant + .msg--assistant { padding-top: 10px; }
+
+/* 用户提问：右对齐的暖色纸片，与助手「无框正文」形成清晰对话感 */
+.msg--user .msg__user-body {
+  padding: 10px 16px 11px;
+  border: 1px solid var(--color-border-subtle);
+  border-radius: 16px 16px 4px 16px;
+  background: var(--color-surface-raised);
+  box-shadow: var(--shadow-ambient);
+}
+
+.msg--user .msg__author {
+  color: var(--color-text-secondary);
+}
+
+/* 助手元信息行更轻：元数据退到背景 */
+.msg__meta {
+  gap: 6px;
+  min-height: 16px;
+  font-size: 11px;
+}
+
+.msg--assistant .msg__author::before {
+  width: 5px;
+  height: 5px;
+  box-shadow: none;
+}
+
+/* 操作行：悬浮才显形，减少常驻噪音 */
+.msg__actions {
+  opacity: 0;
+  transition: opacity var(--duration-fast) var(--ease-out);
+}
+
+.msg:hover .msg__actions,
+.msg:focus-within .msg__actions,
+.msg__actions:focus-within {
+  opacity: 1;
+}
+
+.msg--user .msg__actions { opacity: 0; }
+.msg--user:hover .msg__actions { opacity: 1; }
+
+/* 等待响应：安静的脉冲点而非 spinner 行 */
+.stream-waiting {
+  padding: 8px 0 4px;
+  font-size: var(--text-sm);
+}
+
+/* ---------- 4. 思考块 / 工具卡 ---------- */
+.thinking-block {
+  margin: 2px 0 10px;
+  border-left: 2px solid var(--color-border-strong);
+  background: transparent;
+}
+
+.thinking-block--active {
+  border-left-color: var(--color-accent);
+}
+
+.thinking-block__body {
+  font-size: 13px;
+  line-height: 1.7;
+  color: var(--color-text-secondary);
+}
+
+.tool-card {
+  margin: 4px 0;
+  background: transparent;
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-sm);
+}
+
+.tool-card__head { height: 28px; }
+
+/* ---------- 5. Markdown 阅读流 ---------- */
+.markdown {
+  color: var(--color-text-chat);
+}
+
+.markdown h1,
+.markdown h2,
+.markdown h3 {
+  letter-spacing: -0.012em;
+}
+
+.markdown h2 {
+  margin-top: 1.2em;
+  padding-bottom: 0.3em;
+  border-bottom: 1px solid var(--color-border-subtle);
+}
+
+.markdown table {
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+}
+
+.markdown th {
+  background: var(--color-surface-raised);
+  font-weight: 600;
+  color: var(--color-text-secondary);
+  letter-spacing: 0.02em;
+}
+
+.markdown code {
+  border-radius: 5px;
+  padding: 0.12em 0.38em;
+}
+
+.markdown blockquote {
+  border-left-width: 2px;
+  color: var(--color-text-secondary);
+}
+
+/* 删除线：GFM 的 ~~文本~~，弱化为「已失效」而非强错误色 */
+.markdown del,
+.markdown s {
+  color: var(--color-text-muted);
+  text-decoration: line-through;
+  text-decoration-color: var(--color-border-strong);
+  text-decoration-thickness: 1px;
+}
+
+/* 表格：右上角复制按钮，贴着滚动容器上沿出现，不占正文行高 */
+.markdown-table-wrap { position: relative; }
+.markdown-table__copy {
+  position: absolute;
+  top: 6px;
+  right: 8px;
+  z-index: var(--z-base);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  font-size: 11px;
+  line-height: 1;
+  color: var(--color-text-muted);
+  background: var(--color-bg-elevated);
+  border: 1px solid var(--color-border-default);
+  border-radius: var(--radius-xs);
+  opacity: 0;
+  transition: opacity var(--duration-fast) var(--ease-out), color var(--duration-fast), border-color var(--duration-fast);
+}
+.markdown-table-wrap:hover .markdown-table__copy,
+.markdown-table__copy:focus-visible,
+.markdown-table__copy.is-copied { opacity: 1; }
+.markdown-table__copy:hover { color: var(--color-text-primary); border-color: var(--color-border-strong); }
+.markdown-table__copy.is-copied { color: var(--color-success); border-color: var(--color-accent-border); }
+/* 只有右上角那一个表头单元格需要给复制按钮让位 */
+.markdown-table-wrap thead tr th:last-child { padding-right: 84px; }
+
+/* 代码块：更紧的头部、更低的边框存在感 */
+.code-block {
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-md);
+}
+
+.code-block__head {
+  height: 32px;
+  background: var(--code-bg-header);
+  border-bottom: 1px solid var(--color-border-subtle);
+}
+
+/* 行号 gutter：与 <pre> 共享 1.7 行高与顶部内边距，逐行对齐。
+   横向滚动只发生在 <pre> 上，行号列固定不动。 */
+.code-block__scroll { display: flex; align-items: stretch; }
+.code-block__gutter {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  padding: 14px 10px 16px 12px;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.7;
+  text-align: right;
+  color: var(--color-text-muted);
+  opacity: 0.55;
+  user-select: none;
+  border-right: 1px solid var(--color-border-subtle);
+  background: var(--code-bg-header);
+}
+.code-block__gutter span { display: block; height: calc(12.5px * 1.7); }
+.code-block__scroll pre { flex: 1 1 auto; min-width: 0; }
+
+/* ---------- 6. 输入区 ---------- */
+.composer {
+  padding: 6px 24px 14px;
+  background: linear-gradient(180deg, transparent 0%, var(--color-bg-base) 22px);
+}
+
+.composer__inner {
+  border: 1px solid var(--color-border-default);
+  border-radius: 16px;
+  background: var(--color-bg-elevated);
+  box-shadow: var(--shadow-card);
+  transition: border-color var(--duration-base) var(--ease-out), box-shadow var(--duration-base) var(--ease-out);
+}
+
+.composer__inner:focus-within {
+  border-color: var(--color-accent-border);
+  box-shadow: 0 0 0 3px var(--color-accent-soft), var(--shadow-card);
+}
+
+.composer__inner--dragging {
+  border-color: var(--color-accent);
+  background: var(--color-bg-input);
+  box-shadow: 0 0 0 3px var(--color-accent-soft);
+}
+
+.composer__textarea {
+  font-size: 15px;
+  line-height: 1.66;
+}
+
+.composer__send {
+  border-radius: 10px;
+}
+
+/* ---------- 7. 侧栏 ---------- */
+.sidebar {
+  background: var(--color-bg-deep);
+  border-right: 1px solid var(--color-border-subtle);
+}
+
+.sb-chrome__brand {
+  font-weight: 650;
+  letter-spacing: 0.01em;
+  color: var(--color-text-primary);
+}
+
+.side-new-chat {
+  height: 34px;
+  border-radius: 10px;
+  background: var(--color-surface-raised);
+}
+
+.side-new-chat:hover {
+  background: var(--color-accent-soft);
+  border-color: var(--color-accent-border);
+}
+
+/* 会话行：选中态用左缘指示条 + 暖底，去掉多余描边 */
+.side-session {
+  border-radius: 8px;
+}
+
+.side-session--active {
+  background: var(--color-bg-active);
+}
+
+.side-session--active .side-session__title {
+  color: var(--color-text-primary);
+  font-weight: 550;
+}
+
+.sb-dock-nav {
+  margin: 0 6px 6px;
+  padding: 6px 6px;
+  border-top: 1px solid var(--color-border-subtle);
+}
+
+.sb-dock-btn {
+  width: 32px;
+  height: 30px;
+  border-radius: 8px;
+}
+
+.sb-dock-btn--active {
+  background: var(--color-accent-soft);
+  color: var(--color-accent-strong);
+}
+
+/* ---------- 8. 检查器 ---------- */
+.right-panel {
+  background: var(--color-bg-deep);
+  border-left: 1px solid var(--color-border-subtle);
+}
+
+.right-panel .panel-section {
+  padding: 12px;
+  margin-bottom: 8px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-border-subtle);
+  background: var(--color-surface-2);
+}
+
+.right-panel__head {
+  border-bottom: 1px solid var(--color-border-subtle);
+}
+
+/* ---------- 9. 欢迎页 ---------- */
+.welcome__title {
+  letter-spacing: -0.02em;
+  font-weight: 650;
+}
+
+.welcome__desc {
+  max-width: 460px;
+  line-height: 1.7;
+}
+
+.welcome__card {
+  border-radius: var(--radius-md);
+  transition: border-color var(--duration-fast), background var(--duration-fast), transform var(--duration-fast);
+}
+
+.welcome__card:hover {
+  border-color: var(--color-accent-border);
+  background: var(--color-surface-raised);
+  transform: translateY(-1px);
+}
+
+/* ---------- 10. 浮层（Dialog / Popover / Toast） ---------- */
+.dialog {
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--color-border-default);
+  box-shadow: var(--shadow-float);
+}
+
+.popover {
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-border-default);
+  box-shadow: var(--shadow-panel);
+}
+
+.toast {
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-border-default);
+  box-shadow: var(--shadow-panel);
+}
+
+/* ---------- 11. 通用件 ---------- */
+.btn {
+  border-radius: 8px;
+  transition: background var(--duration-fast) var(--ease-out), color var(--duration-fast) var(--ease-out), border-color var(--duration-fast) var(--ease-out);
+}
+
+.btn--primary {
+  background: var(--brand-gradient);
+  color: var(--color-on-brand);
+}
+
+.btn--primary:hover:not(:disabled) {
+  background: var(--brand-gradient-hover);
+}
+
+.input {
+  border-radius: 8px;
+  background: var(--material-input);
+  border: 1px solid var(--color-border-subtle);
+}
+
+.input:focus,
+.input:focus-visible {
+  border-color: var(--color-accent-border);
+  box-shadow: 0 0 0 3px var(--color-accent-soft);
+  outline: none;
+}
+
+.chip {
+  border-radius: 999px;
+}
+
+/* 焦点环统一为细铜环 */
+:focus-visible {
+  outline: 2px solid var(--color-accent-border);
+  outline-offset: 1px;
+}
+
+/* ---------- 12. P5.5 图片预览：缩放 / 加载失败 / 工具条 ---------- */
+.lightbox__top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 52px;
+  padding: 0 16px;
+  flex: 0 0 auto;
+}
+.lightbox__tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.08);
+}
+.lightbox__tool,
+.lightbox__close {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  color: #fff;
+  opacity: 0.85;
+}
+.lightbox__tool:hover:not(:disabled),
+.lightbox__close:hover { background: rgba(255, 255, 255, 0.14); opacity: 1; }
+.lightbox__tool:disabled { opacity: 0.3; cursor: default; }
+.lightbox__minus { font-size: 18px; line-height: 1; }
+.lightbox__zoom {
+  min-width: 54px;
+  height: 30px;
+  padding: 0 8px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: #fff;
+  opacity: 0.85;
+  border-radius: 8px;
+}
+.lightbox__zoom:hover { background: rgba(255, 255, 255, 0.14); opacity: 1; }
+/* 缩放后的图片：容器裁剪溢出，transform 以中心为原点 */
+.lightbox__image { overflow: hidden; cursor: zoom-in; }
+.lightbox__img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  border-radius: var(--radius-md);
+  transform-origin: center center;
+  transition: transform var(--duration-fast) var(--ease-out);
+  will-change: transform;
+}
+.lightbox__error {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 24px;
+  color: rgba(255, 255, 255, 0.82);
+  font-size: 13px;
+  text-align: center;
+}
+.lightbox__error span {
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.5);
+  word-break: break-all;
+}
+.lightbox__hint {
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.45);
+  white-space: nowrap;
+}
+@media (max-width: 640px) {
+  .lightbox__hint { display: none; }
+}

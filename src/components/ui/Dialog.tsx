@@ -1,5 +1,7 @@
 import * as RadixDialog from '@radix-ui/react-dialog'
+import { AnimatePresence, motion } from 'motion/react'
 import { useState, type ReactNode } from 'react'
+import { fadeVariants, popVariants, springPop } from '../../motion/presets'
 import { AlertIcon, CheckIcon, InfoIcon, XIcon } from './icons'
 import { Button, IconButton } from './primitives'
 
@@ -43,39 +45,61 @@ export function Dialog({
 
   return (
     <RadixDialog.Root open={open} onOpenChange={onOpenChange}>
-      <RadixDialog.Portal>
-        <RadixDialog.Overlay className="dialog-overlay" />
-        <RadixDialog.Content className={`dialog dialog--${tone}`} style={{ maxWidth: width }}>
-          <div className="dialog__header">
-            {hasIcon ? (
-              <div className="dialog__icon" aria-hidden="true">
-                {resolvedIcon}
-              </div>
-            ) : null}
-            <div className="dialog__heading">
-              <RadixDialog.Title className="dialog__title">{title}</RadixDialog.Title>
-              {description ? (
-                <RadixDialog.Description className="dialog__desc">
-                  {description}
-                </RadixDialog.Description>
-              ) : null}
-            </div>
-            {showCloseButton ? (
-              <RadixDialog.Close asChild>
-                <IconButton
-                  label="关闭对话框"
-                  className="dialog__close"
-                  disabled={closeDisabled}
-                >
-                  <XIcon size={16} />
-                </IconButton>
-              </RadixDialog.Close>
-            ) : null}
-          </div>
-          {children ? <div className="dialog__body">{children}</div> : null}
-          {footer ? <div className="dialog__footer">{footer}</div> : null}
-        </RadixDialog.Content>
-      </RadixDialog.Portal>
+      <AnimatePresence>
+        {open ? (
+          <RadixDialog.Portal forceMount>
+            <RadixDialog.Overlay asChild>
+              <motion.div
+                className="dialog-overlay"
+                variants={fadeVariants}
+                initial="hidden"
+                animate="visible"
+                exit="exit"
+              />
+            </RadixDialog.Overlay>
+            <RadixDialog.Content asChild>
+              <motion.div
+                className={`dialog dialog--${tone}`}
+                style={{ maxWidth: width, transformOrigin: 'center center' }}
+                variants={popVariants}
+                initial="hidden"
+                animate="visible"
+                exit="exit"
+                transition={springPop}
+              >
+                <div className="dialog__header">
+                  {hasIcon ? (
+                    <div className="dialog__icon" aria-hidden="true">
+                      {resolvedIcon}
+                    </div>
+                  ) : null}
+                  <div className="dialog__heading">
+                    <RadixDialog.Title className="dialog__title">{title}</RadixDialog.Title>
+                    {description ? (
+                      <RadixDialog.Description className="dialog__desc">
+                        {description}
+                      </RadixDialog.Description>
+                    ) : null}
+                  </div>
+                  {showCloseButton ? (
+                    <RadixDialog.Close asChild>
+                      <IconButton
+                        label="关闭对话框"
+                        className="dialog__close"
+                        disabled={closeDisabled}
+                      >
+                        <XIcon size={16} />
+                      </IconButton>
+                    </RadixDialog.Close>
+                  ) : null}
+                </div>
+                {children ? <div className="dialog__body">{children}</div> : null}
+                {footer ? <div className="dialog__footer">{footer}</div> : null}
+              </motion.div>
+            </RadixDialog.Content>
+          </RadixDialog.Portal>
+        ) : null}
+      </AnimatePresence>
     </RadixDialog.Root>
   )
 }

@@ -25,6 +25,7 @@ import {
   ZapIcon,
 } from '../components/ui/icons'
 import { Badge, Button, Field } from '../components/ui/primitives'
+import { PageFrame } from '../components/layout/PageFrame'
 import { Switch } from '../components/ui/Switch'
 import { QuickPromptManager } from '../components/chat/QuickPromptManager'
 import { RoleSelector } from '../components/chat/RoleSelector'
@@ -123,6 +124,7 @@ export function SettingsView() {
   const settings = useSettingsStore((s) => s.settings)
   const loading = useSettingsStore((s) => s.loading)
   const dirty = useSettingsStore((s) => s.dirty)
+  const credentialBlocked = useSettingsStore((s) => s.credentialBlocked)
   const load = useSettingsStore((s) => s.load)
   const update = useSettingsStore((s) => s.update)
   const save = useSettingsStore((s) => s.save)
@@ -157,8 +159,6 @@ export function SettingsView() {
   // 引擎未加载时回退到已选模型：API 首个请求会自动把它拉起。
   const apiModelId = engine.modelId ?? engine.modelName ?? settings.activeModelId ?? ''
   const ollamaModels = external?.ollama ?? []
-  const currentCategory = CATEGORIES.find((item) => item.id === category)!
-  const CurrentIcon = currentCategory.icon
 
   useEffect(() => {
     void load()
@@ -229,13 +229,23 @@ export function SettingsView() {
     }
   }
 
+  /** 主动保存（点「重试」时用）：允许清除上次拒绝授权后的封锁，重新请求一次授权。 */
   const persist = async () => {
     setSaving(true)
-    // 用户主动保存：允许清除上次拒绝授权后的重试封锁，重新请求授权一次。
     const saved = await save(undefined, { userInitiated: true })
     setSaving(false)
     if (saved) toast('success', '设置已保存')
   }
+
+  // 自动保存：改动停手 700ms 后落库。标题栏因此不再需要「保存设置」按钮，
+  // 只在保存失败（凭据授权被拒等）时才给一个「重试」。
+  useEffect(() => {
+    if (!dirty || loading) return
+    const timer = window.setTimeout(() => { void save() }, 700)
+    return () => window.clearTimeout(timer)
+    // settings 每次 update 都会换新对象，用它做依赖即天然的去抖。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dirty, loading, settings])
 
   const visibleProviders = providers.filter((provider) => (
     provider.configured
@@ -255,31 +265,42 @@ export function SettingsView() {
   const prompts = settings.quickPrompts ?? []
 
   return (
-    <div className="settings-view">
-      <div className="settings-view__head">
-        <div>
-          <div className="view__title">偏好设置</div>
-          <div className="view__desc">推理参数、界面外观与本地数据，改动即时保存在本机。</div>
-        </div>
-        <div className="settings-view__head-actions">
-          <div className={`settings-save-state${dirty ? ' settings-save-state--dirty' : ''}`} role="status">
-            <span className="settings-save-state__dot" />
-            {loading ? '正在读取设置' : dirty ? '有未保存的修改' : '所有设置已保存'}
-          </div>
-          <div className="view__actions">
-            <Button variant="ghost" onClick={openOnboarding}>
-              <SparklesIcon size={14} />重新引导
-            </Button>
-            <Button variant="primary" loading={saving} disabled={loading || !dirty} onClick={() => void persist()}>
-              <CheckIcon size={14} />保存设置
-            </Button>
-          </div>
-        </div>
-      </div>
-
+    <PageFrame
+      title="偏好设置"
+      actions={
+        <>
+          {/* 保存状态只做「发生了什么」的提示，不再配一个常驻的保存按钮。 */}
+          <span
+            className={`page__status${credentialBlocked ? ' page__status--error' : dirty ? ' page__status--dirty' : ''}`}
+            role="status"
+          >
+            {loading ? (
+              '正在读取…'
+            ) : saving ? (
+              '正在保存…'
+            ) : credentialBlocked ? (
+              <>
+                <span className="page__status-dot" />
+                保存失败
+                <button type="button" className="page__status-retry" onClick={() => void persist()}>重试</button>
+              </>
+            ) : dirty ? (
+              <>
+                <span className="page__status-dot" />
+                即将自动保存
+              </>
+            ) : (
+              '已自动保存'
+            )}
+          </span>
+          <Button variant="ghost" size="sm" onClick={openOnboarding}>
+            <SparklesIcon size={14} />重新引导
+          </Button>
+        </>
+      }
+    >
       <div className="settings-view__body">
         <nav className="settings-nav" aria-label="设置分类">
-          <div className="settings-nav__caption">设置分类</div>
           {CATEGORIES.map((item) => {
             const Icon = item.icon
             return (
@@ -295,21 +316,15 @@ export function SettingsView() {
                   <span className="settings-nav__label">{item.label}</span>
                   <span className="settings-nav__desc">{item.desc}</span>
                 </span>
-                <ChevronRightIcon size={13} className="settings-nav__chevron" />
               </button>
             )
           })}
+          {/* 系统三页（运行时 / 换源 / 诊断）已回到侧栏 Dock 一级直达，这里不再重复入口。 */}
           <div className="settings-nav__privacy"><CheckIcon size={13} />偏好与数据仅保存在本机</div>
         </nav>
 
         <div className="settings-view__content" data-category={category}>
-          <header className="settings-category">
-            <span className="settings-category__icon"><CurrentIcon size={20} /></span>
-            <div>
-              <h1>{currentCategory.label}</h1>
-              <p>{currentCategory.desc}</p>
-            </div>
-          </header>
+          {/* 分类名与说明已经在左侧导航里给过一遍，右侧不再重复一层标题。 */}
 
           {category === 'general' ? (
             <>
@@ -1259,6 +1274,6 @@ export function SettingsView() {
         </div>
       </div>
       <QuickPromptManager open={quickManagerOpen} onOpenChange={setQuickManagerOpen} />
-    </div>
+    </PageFrame>
   )
 }

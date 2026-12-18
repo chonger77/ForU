@@ -49,6 +49,7 @@ vi.mock('../lib/ipc', () => ({
     sessions: vi.fn(async () => []),
     attachments: vi.fn(async () => []),
     sessionDetail: vi.fn(async () => null),
+    agentApprovalRespond: vi.fn(async () => true),
   },
 }))
 
@@ -818,5 +819,73 @@ describe('会话全部删除后的发送兜底', () => {
     const reused = await useChatStore.getState().createSession()
     expect(reused).toBe(SESSION_ID)
     expect(ipcModule.ipc.sessionCreate).not.toHaveBeenCalled()
+  })
+})
+
+describe('审批响应失败不再让弹窗静默消失（P4）', () => {
+  const REQ = {
+    id: 'approval-1',
+    category: 'write' as const,
+    tool: 'write_file',
+    path: 'src/main.rs',
+    command: '',
+    preview: '',
+    args: {},
+  }
+
+  beforeEach(async () => {
+    resetStore()
+    const ipcModule = await import('../lib/ipc')
+    vi.mocked(ipcModule.ipc.agentApprovalRespond).mockReset().mockResolvedValue(true)
+  })
+
+  it('后端确认后关闭弹窗并复位在途标记', async () => {
+    const ipcModule = await import('../lib/ipc')
+    vi.mocked(ipcModule.ipc.agentApprovalRespond).mockResolvedValueOnce(true)
+    useChatStore.setState({ pendingApproval: REQ as never, approvalResponding: false })
+    await useChatStore.getState().respondApproval('allow')
+    expect(ipcModule.ipc.agentApprovalRespond).toHaveBeenCalledWith('approval-1', 'allow')
+    expect(useChatStore.getState().pendingApproval).toBeNull()
+    expect(useChatStore.getState().approvalResponding).toBe(false)
+  })
+
+  it('IPC 失败时保留弹窗，用户能看到并重试，不静默卡在等待审批', async () => {
+    const ipcModule = await import('../lib/ipc')
+    vi.mocked(ipcModule.ipc.agentApprovalRespond).mockRejectedValueOnce(new Error('ipc down'))
+    useChatStore.setState({ pendingApproval: REQ as never, approvalResponding: false })
+    await useChatStore.getState().respondApproval('deny')
+    expect(useChatStore.getState().pendingApproval?.id).toBe('approval-1')
+    expect(useChatStore.getState().approvalResponding).toBe(false)
+    // 失败保留弹窗后再次提交应真正重试，而不是被守卫吞掉
+    vi.mocked(ipcModule.ipc.agentApprovalRespond).mockResolvedValueOnce(true)
+    await useChatStore.getState().respondApproval('deny')
+    expect(ipcModule.ipc.agentApprovalRespond).toHaveBeenCalledTimes(2)
+    expect(useChatStore.getState().pendingApproval).toBeNull()
+  })
+
+  it('applied=false（已过期/已决策）也关闭弹窗，不残留', async () => {
+    const ipcModule = await import('../lib/ipc')
+    vi.mocked(ipcModule.ipc.agentApprovalRespond).mockResolvedValueOnce(false)
+    useChatStore.setState({ pendingApproval: REQ as never, approvalResponding: false })
+    await useChatStore.getState().respondApproval('allow')
+    expect(useChatStore.getState().pendingApproval).toBeNull()
+  })
+
+  it('在途期间重复点击只发一次 IPC', async () => {
+    const ipcModule = await import('../lib/ipc')
+    let resolveFirst: ((v: boolean) => void) | null = null
+    vi.mocked(ipcModule.ipc.agentApprovalRespond).mockImplementationOnce(
+      () => new Promise<boolean>((resolve) => { resolveFirst = resolve }),
+    )
+    useChatStore.setState({ pendingApproval: REQ as never, approvalResponding: false })
+    const first = useChatStore.getState().respondApproval('allow')
+    // 第一次仍在 in-flight：在途标记阻止第二次提交
+    expect(useChatStore.getState().approvalResponding).toBe(true)
+    await useChatStore.getState().respondApproval('allow')
+    expect(ipcModule.ipc.agentApprovalRespond).toHaveBeenCalledTimes(1)
+    resolveFirst?.(true)
+    await first
+    expect(useChatStore.getState().approvalResponding).toBe(false)
+    expect(useChatStore.getState().pendingApproval).toBeNull()
   })
 })

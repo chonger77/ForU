@@ -1,13 +1,16 @@
-import type { ButtonHTMLAttributes, ReactNode } from 'react'
+import { motion, type HTMLMotionProps } from 'motion/react'
+import type { ReactNode } from 'react'
 import { cn } from '../../lib/utils'
+import { pressMotion, springPress } from '../../motion/presets'
 
 type Variant = 'primary' | 'ghost' | 'outline' | 'danger' | 'subtle'
 type Size = 'sm' | 'md' | 'icon'
 
-interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
+interface ButtonProps extends Omit<HTMLMotionProps<'button'>, 'children'> {
   variant?: Variant
   size?: Size
   loading?: boolean
+  children?: ReactNode
 }
 
 export function Button({
@@ -19,19 +22,24 @@ export function Button({
   disabled,
   ...rest
 }: ButtonProps) {
+  const inactive = disabled || loading
   return (
-    <button
+    <motion.button
       {...rest}
-      disabled={disabled || loading}
+      disabled={inactive}
       className={cn('btn', `btn--${variant}`, `btn--${size}`, className)}
+      transition={springPress}
+      whileHover={inactive ? undefined : pressMotion.button.whileHover}
+      whileTap={inactive ? undefined : pressMotion.button.whileTap}
     >
       {loading ? <Spinner size={14} /> : null}
       {children}
-    </button>
+    </motion.button>
   )
 }
 
-interface IconButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
+interface IconButtonProps extends Omit<HTMLMotionProps<'button'>, 'children'> {
+  children?: ReactNode
   label: string
   active?: boolean
   /** 兼容旧调用；现在默认就没有 title，无需再传。 */
@@ -40,16 +48,20 @@ interface IconButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   showTitle?: boolean
 }
 
-export function IconButton({ label, active, className, children, noTitle, showTitle, ...rest }: IconButtonProps) {
+export function IconButton({ label, active, className, children, noTitle, showTitle, disabled, ...rest }: IconButtonProps) {
   return (
-    <button
+    <motion.button
       {...rest}
+      disabled={disabled}
       aria-label={label}
       title={showTitle && !noTitle ? label : undefined}
       className={cn('btn btn--ghost btn--icon', active && 'btn--active', className)}
+      transition={springPress}
+      whileHover={disabled ? undefined : pressMotion.icon.whileHover}
+      whileTap={disabled ? undefined : pressMotion.icon.whileTap}
     >
       {children}
-    </button>
+    </motion.button>
   )
 }
 

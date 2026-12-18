@@ -1,6 +1,7 @@
 import { useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties } from 'react'
 import { useShallow } from 'zustand/react/shallow'
+import { answeredUserMessages } from '../../lib/timelineTurns'
 import { previewText } from '../../lib/utils'
 import { useChatStore } from '../../stores/chat'
 import { useUiStore } from '../../stores/ui'
@@ -10,9 +11,11 @@ import { useUiStore } from '../../stores/ui'
  * 收起时只保留轻量触达区域，悬浮后展示可跳转的问题列表。
  */
 export function ConversationTimeline() {
-  // 时间线只记录用户问题，避免流式输出时整条时间线跟着每个 token 重算。
+  // 时间线只记录「有回复」的用户问题：取消/失败的提问没有可跳转的内容，
+  // 留在刻度里只会变成一串点过去空空如也的悬空项。筛选返回原消息引用，
+  // 流式 token 不会改变已回复集合，useShallow 据此跳过重渲染。
   const userMessages = useChatStore(
-    useShallow((s) => s.messages.filter((m) => m.role === 'user')),
+    useShallow((s) => answeredUserMessages(s.messages)),
   )
   const currentId = useChatStore((s) => s.currentId)
   const requestJump = useUiStore((s) => s.requestJump)

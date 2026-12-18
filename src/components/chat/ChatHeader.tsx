@@ -1,12 +1,20 @@
 import { useEffect, useRef, useState } from 'react'
-import { startWindowDrag } from '../../lib/ipc'
+import { save } from '@tauri-apps/plugin-dialog'
+import { errorMessage, ipc, startWindowDrag } from '../../lib/ipc'
 import { previewText } from '../../lib/utils'
 import { useChatStore } from '../../stores/chat'
 import { useUiStore } from '../../stores/ui'
-import { BranchIcon, ChatPlusIcon, CheckIcon, CopyIcon, PanelLeftIcon, PanelRightIcon, PencilIcon, SearchIcon } from '../ui/icons'
+import {
+  BranchIcon,
+  ChatPlusIcon,
+  CheckIcon,
+  PanelLeftIcon,
+  PanelRightIcon,
+  PencilIcon,
+  ShareIcon,
+} from '../ui/icons'
 import { IconButton } from '../ui/primitives'
 import { ChatModelPicker } from './ChatModelPicker'
-import { ModelControlBar } from './ModelControlBar'
 
 /**
  * 中间对话栏顶部：三段式布局。
@@ -21,17 +29,15 @@ import { ModelControlBar } from './ModelControlBar'
 export function ChatHeader() {
   const sessions = useChatStore((s) => s.sessions)
   const currentId = useChatStore((s) => s.currentId)
-  const copySession = useChatStore((s) => s.copySession)
   const jumpToParent = useChatStore((s) => s.jumpToParent)
   const renameSession = useChatStore((s) => s.renameSession)
   const createSession = useChatStore((s) => s.createSession)
   const sidebarOpen = useUiStore((s) => s.sidebarOpen)
   const toggleSidebar = useUiStore((s) => s.toggleSidebar)
   const setView = useUiStore((s) => s.setView)
-  const focusSearch = useUiStore((s) => s.focusSearch)
-  const focusMessageSearch = useUiStore((s) => s.focusMessageSearch)
   const rightOpen = useUiStore((s) => s.rightOpen)
   const toggleRight = useUiStore((s) => s.toggleRight)
+  const toast = useUiStore((s) => s.toast)
 
   const current = sessions.find((s) => s.id === currentId)
   const title = current?.title ?? '新对话'
@@ -62,6 +68,23 @@ export function ChatHeader() {
     if (currentId && next && next !== title) void renameSession(currentId, next)
   }
 
+  // 分享：与侧栏「导出所选」同一套逻辑，只是固定针对当前会话。
+  const shareCurrent = async () => {
+    if (!currentId) return
+    try {
+      const target = await save({
+        defaultPath: `${(title || '对话').replace(/[\\/:*?"<>|]/g, '_')}.md`,
+        filters: [{ name: 'Markdown', extensions: ['md'] }],
+      })
+      if (target) {
+        await ipc.exportSessionSave(currentId, target)
+        toast('success', '对话已导出')
+      }
+    } catch (error) {
+      toast('error', `导出失败：${errorMessage(error)}`)
+    }
+  }
+
   return (
     <header className="chat-header" data-tauri-drag-region onMouseDown={startWindowDrag}>
       {/* 侧栏收起时，展开/搜索/新建三个入口并排放在这里：
@@ -74,13 +97,6 @@ export function ChatHeader() {
             onClick={toggleSidebar}
           >
             <PanelLeftIcon size={17} />
-          </IconButton>
-          <IconButton
-            label="搜索会话"
-            className="chat-header__icon-btn"
-            onClick={() => { setView('chat'); toggleSidebar(); focusSearch() }}
-          >
-            <SearchIcon size={17} />
           </IconButton>
           <IconButton
             label="新建对话"
@@ -150,30 +166,22 @@ export function ChatHeader() {
           </button>
         ) : null}
       </div>
-      {/* 右侧聚合：模型胶囊 → 能力分段开关 → 会话动作 + 检查器开关。 */}
-      <ChatModelPicker />
-      <ModelControlBar />
+      {/* 右侧只保留两组锚点：模型选择 + 检查器开关。
+          查找(⌘F)/复制/会话查图标已收敛：查找走快捷键，复制在消息操作栏，
+          本轮能力开关（搜索/工具）迁入输入器工具栏。 */}
+      <div className="chat-header__controls">
+        <ChatModelPicker />
+      </div>
       <div className="chat-header__tools">
-        {currentId ? (
-          <IconButton
-            label="在当前对话中查找（⌘F）"
-            showTitle
-            className="chat-header__icon-btn"
-            onClick={focusMessageSearch}
-          >
-            <SearchIcon size={16} />
-          </IconButton>
-        ) : null}
-        {currentId ? (
-          <IconButton
-            label="复制会话为独立副本"
-            showTitle
-            className="chat-header__icon-btn"
-            onClick={() => void copySession(currentId)}
-          >
-            <CopyIcon size={15} />
-          </IconButton>
-        ) : null}
+        <IconButton
+          label="分享当前会话"
+          showTitle
+          className="chat-header__icon-btn"
+          disabled={!currentId}
+          onClick={() => void shareCurrent()}
+        >
+          <ShareIcon size={16} />
+        </IconButton>
         <IconButton
           label={rightOpen ? '收起检查器' : '展开检查器'}
           showTitle

@@ -19,6 +19,7 @@ import {
   ServerIcon,
 } from '../components/ui/icons'
 import { Badge, Button, EmptyState, Spinner } from '../components/ui/primitives'
+import { PageFrame } from '../components/layout/PageFrame'
 import { Dialog } from '../components/ui/Dialog'
 
 type CheckFilter = 'attention' | 'all'
@@ -148,6 +149,7 @@ function TraceRow({ trace }: { trace: RequestTrace }) {
 
 export function DiagnosticsView() {
   const toast = useUiStore((s) => s.toast)
+  const setDockHealth = useUiStore((s) => s.setDockHealth)
   const engine = useModelsStore((s) => s.engine)
   const services = useModelsStore((s) => s.services)
   const diagnosePhase = useModelsStore((s) => s.diagnosePhase)
@@ -202,6 +204,15 @@ export function DiagnosticsView() {
   const optionalChecks = useMemo(() => report?.checks.filter((check) => !check.ok && isOptionalCheck(check)) ?? [], [report])
   const optionalServiceCount = optionalChecks.filter((check) => check.name !== 'Apple Silicon').length
   const allOk = !!report && attentionChecks.length === 0
+  // 自检结束后同步给侧栏：只有必须处理的检查项失败或引擎异常才点亮指示点，
+  // 可选服务未连接（Ollama / LM Studio）不算故障。
+  useEffect(() => {
+    if (!report) return
+    setDockHealth({
+      diagnostics: attentionChecks.length > 0 || report.engine.state === 'error',
+      runtimes: report.engine.state === 'error',
+    })
+  }, [report, attentionChecks.length, setDockHealth])
   // 没有异常项时自动落到「全部」：否则检查结果只剩一张「没有需要处理的问题」的空卡片，
   // 用户既看不到到底检查了什么，顶部「全部 3」也无从对照。
   const effectiveFilter = checkFilter === 'attention' && (report?.checks.filter((check) => !check.ok).length ?? 0) === 0
@@ -214,21 +225,20 @@ export function DiagnosticsView() {
   const engineLabel = phaseLabel(report?.engine.phase ?? engine.phase, report?.engine.state ?? engine.state)
 
   return (
-    <div className="diag-view">
-      <div className="diag-view__head">
-        <div>
-          <div className="view__title">诊断中心</div>
-          <div className="view__desc">检查运行环境，快速定位影响对话的问题。</div>
-        </div>
-        <div className="view__actions">
+    <PageFrame
+      title="诊断中心"
+      desc="检查运行环境，快速定位影响对话的问题。"
+      actions={
+        <>
           <Button variant="ghost" loading={loading} onClick={() => void run()}>
             <RefreshIcon size={14} />重新自检
           </Button>
           <Button variant="outline" onClick={() => void exportBundle()}>
             <DownloadIcon size={14} />导出诊断包
           </Button>
-        </div>
-      </div>
+        </>
+      }
+    >
 
       {loading && !report ? (
         <EmptyState icon={<Spinner size={20} />} title="正在检查运行环境" description="读取数据库、推理引擎和本地服务状态…" />
@@ -406,6 +416,6 @@ export function DiagnosticsView() {
         <div className="mono muted diag-export__path">{exported?.path}</div>
         <pre className="log-view diag-export__preview">{exported?.preview}</pre>
       </Dialog>
-    </div>
+    </PageFrame>
   )
 }

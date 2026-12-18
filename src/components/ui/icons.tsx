@@ -109,6 +109,23 @@ export const CheckIcon = (p: IconProps) => (
   </svg>
 )
 
+/** 多选会话：两行带勾选框的列表，用于「最近」标题行的直接入口。 */
+export const MultiSelectIcon = (p: IconProps) => (
+  <svg {...base(p)}>
+    <rect x="3" y="4" width="7" height="7" rx="1.5" />
+    <path d="m4.8 7.5 1.4 1.4L9 5.9" />
+    <path d="M13.5 7.5H21M3 17.5h1.5M13.5 17.5H21" />
+  </svg>
+)
+
+/** 排序：一长一短的水平条 + 上下箭头，箭头方向随升/降序切换。 */
+export const SortIcon = (p: IconProps) => (
+  <svg {...base(p)}>
+    <path d="M4 6h10M4 12h7M4 18h4" />
+    <path d="m17 9 3-3 3 3M20 6v12" />
+  </svg>
+)
+
 export const AlertIcon = (p: IconProps) => (
   <svg {...base(p)}>
     <path d="M12 3 2.5 20h19L12 3Z" />
@@ -138,6 +155,13 @@ export const ArrowDownIcon = (p: IconProps) => (
 export const ChevronRightIcon = (p: IconProps) => (
   <svg {...base(p)}>
     <path d="m9 6 6 6-6 6" />
+  </svg>
+)
+
+/** 返回上一层：与 ChevronRightIcon 对称的左向箭头。 */
+export const ChevronLeftIcon = (p: IconProps) => (
+  <svg {...base(p)}>
+    <path d="m15 6-6 6 6 6" />
   </svg>
 )
 
@@ -366,5 +390,15 @@ export const GlobeIcon = (p: IconProps) => (
   <svg {...base(p)}>
     <circle cx="12" cy="12" r="9" />
     <path d="M3 12h18M12 3c2.5 2.6 3.8 5.6 3.8 9s-1.3 6.4-3.8 9c-2.5-2.6-3.8-5.6-3.8-9S9.5 5.6 12 3Z" />
+  </svg>
+)
+
+/** 分享 / 导出：三点连线，语义上对应「把当前内容送出去」。 */
+export const ShareIcon = (p: IconProps) => (
+  <svg {...base(p)}>
+    <circle cx="18" cy="5" r="2.5" />
+    <circle cx="6" cy="12" r="2.5" />
+    <circle cx="18" cy="19" r="2.5" />
+    <path d="m8.2 10.8 7.6-4.4M8.2 13.2l7.6 4.4" />
   </svg>
 )

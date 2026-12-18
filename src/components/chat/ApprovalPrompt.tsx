@@ -57,6 +57,7 @@ function DiffPreview({ request }: { request: AgentApprovalRequest }) {
 /** 写文件/执行命令前的确认卡：悬浮在输入框上方，本轮工具会等待这里的选择。 */
 export function ApprovalPrompt() {
   const request = useChatStore((s) => s.pendingApproval)
+  const responding = useChatStore((s) => s.approvalResponding)
   const respond = useChatStore((s) => s.respondApproval)
   if (!request) return null
 
@@ -147,6 +148,7 @@ export function ApprovalPrompt() {
         <button
           type="button"
           className="btn btn--ghost btn--sm"
+          disabled={responding}
           onClick={() => void respond('deny')}
         >
           拒绝
@@ -154,6 +156,7 @@ export function ApprovalPrompt() {
         <button
           type="button"
           className="btn btn--outline btn--sm"
+          disabled={responding}
           onClick={() => void respond('allow_session')}
           title={isCommand ? '本会话内后续 20 次命令不再逐次确认，之后会重新询问' : '本会话内后续 20 次写文件不再逐次确认，之后会重新询问'}
         >
@@ -162,9 +165,10 @@ export function ApprovalPrompt() {
         <button
           type="button"
           className="btn btn--primary btn--sm"
+          disabled={responding}
           onClick={() => void respond('allow')}
         >
-          仅本次允许
+          {responding ? '提交中…' : '仅本次允许'}
         </button>
       </div>
     </section>

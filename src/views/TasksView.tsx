@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { open as openDialog } from '@tauri-apps/plugin-dialog'
 import { errorMessage, ipc } from '../lib/ipc'
 import type {
   AgentPermission,
@@ -12,16 +13,25 @@ import { useUiStore } from '../stores/ui'
 import {
   AlertIcon,
   CheckIcon,
+  ChevronDownIcon,
   ChevronRightIcon,
   FolderIcon,
   PlusIcon,
   RefreshIcon,
   SearchIcon,
   StopIcon,
+  XIcon,
   ZapIcon,
 } from '../components/ui/icons'
 import { Button, Field, IconButton } from '../components/ui/primitives'
+import { Tooltip } from '../components/ui/Tooltip'
+import { PageFrame } from '../components/layout/PageFrame'
 import { Dialog } from '../components/ui/Dialog'
+import { Pressable } from '../motion'
+import { TaskActivityTimeline } from '../components/tasks/TaskActivityTimeline'
+import { TaskApprovalPanel } from '../components/tasks/TaskApprovalPanel'
+import { TaskFileChangesPanel } from '../components/tasks/TaskFileChangesPanel'
+import { TaskRestorePanel } from '../components/tasks/TaskRestorePanel'
 
 const STATUS_META: Record<TaskStatus, { label: string; className: string }> = {
   pending: { label: '待执行', className: 'task-badge--pending' },
@@ -32,15 +42,28 @@ const STATUS_META: Record<TaskStatus, { label: string; className: string }> = {
   cancelled: { label: '已取消', className: 'task-badge--cancelled' },
 }
 
-const STATUS_FILTERS: Array<{ value: TaskStatus | ''; label: string }> = [
+/** 按高频巡检 / 人工介入优先级排列；计数只在两个需要行动的 Tab 上展示。 */
+const STATUS_FILTERS: Array<{ value: TaskStatus | ''; label: string; countKey?: 'running' | 'approval' }> = [
   { value: '', label: '全部' },
-  { value: 'running', label: '执行中' },
-  { value: 'waiting_approval', label: '等待审批' },
+  { value: 'running', label: '执行中', countKey: 'running' },
+  { value: 'waiting_approval', label: '等待审批', countKey: 'approval' },
+  { value: 'pending', label: '待执行' },
   { value: 'completed', label: '已完成' },
   { value: 'failed', label: '失败' },
   { value: 'cancelled', label: '已取消' },
-  { value: 'pending', label: '待执行' },
 ]
+
+/** 空状态里可直接点选的示例目标，降低空白页的上手门槛。 */
+const EXAMPLE_GOALS = [
+  '为登录模块补充单元测试并全部通过',
+  '审查 src/ 下的并发问题，附回归测试',
+  '把 README 补成完整的新手上手指南',
+]
+
+/** 胶囊只显示末级目录名，完整路径放在 title 与菜单项里。 */
+function folderLabel(path: string): string {
+  return path.split(/[\\/]/).filter(Boolean).pop() ?? path
+}
 
 function timeAgo(ts: number): string {
   if (!ts) return ''
@@ -63,9 +86,9 @@ interface NewTaskState {
   autoApprove: boolean
 }
 
-const emptyNewTask = (): NewTaskState => ({
+const emptyNewTask = (workspacePath = ''): NewTaskState => ({
   goal: '',
-  workspacePath: '',
+  workspacePath,
   permission: 'edit',
   autoApprove: false,
 })
@@ -74,31 +97,73 @@ const emptyNewTask = (): NewTaskState => ({
 export function TasksView() {
   const toast = useUiStore((s) => s.toast)
   const setView = useUiStore((s) => s.setView)
+  const workspacePath = useUiStore((s) => s.tasksWorkspacePath)
+  const recentWorkspaces = useUiStore((s) => s.tasksRecentWorkspaces)
+  const setWorkspacePath = useUiStore((s) => s.setTasksWorkspacePath)
+  const setDockTaskCounts = useUiStore((s) => s.setDockTaskCounts)
   const selectSession = useChatStore((s) => s.selectSession)
   const setDraft = useChatStore((s) => s.setDraft)
 
   const [tasks, setTasks] = useState<TaskSummary[]>([])
+  const [counts, setCounts] = useState({ running: 0, approval: 0 })
   const [query, setQuery] = useState('')
   const [statusFilter, setStatusFilter] = useState<TaskStatus | ''>('')
   const [loading, setLoading] = useState(false)
   const [detail, setDetail] = useState<TaskDetail | null>(null)
   const [detailLoading, setDetailLoading] = useState(false)
   const [createOpen, setCreateOpen] = useState(false)
-  const [newTask, setNewTask] = useState<NewTaskState>(emptyNewTask)
+  const [newTask, setNewTask] = useState<NewTaskState>(() => emptyNewTask(workspacePath))
   const [creating, setCreating] = useState(false)
   const [actionBusy, setActionBusy] = useState(false)
+  const [workspaceMenuOpen, setWorkspaceMenuOpen] = useState(false)
+  const searchRef = useRef<HTMLInputElement>(null)
+  const workspaceMenuRef = useRef<HTMLDivElement>(null)
+  /** 待审批任务打开详情时滚动到审批区，减少在长详情里找按钮的成本。 */
+  const approvalScrollRef = useRef(false)
 
+  // 无筛选的全量列表只为计数服务：搜索/筛选仍交给后端，不改原有查询语义。
   const load = useCallback(async () => {
     setLoading(true)
     try {
-      const list = await ipc.taskList(query || undefined, statusFilter || undefined, 200, 0)
+      const [list, all] = await Promise.all([
+        ipc.taskList(query || undefined, statusFilter || undefined, 200, 0),
+        ipc.taskList(undefined, undefined, 500, 0),
+      ])
       setTasks(list)
+      const next = {
+        running: all.filter((item) => item.status === 'running').length,
+        approval: all.filter((item) => item.status === 'waiting_approval').length,
+      }
+      setCounts(next)
+      setDockTaskCounts(next)
     } catch (error) {
       toast('error', `加载任务失败：${errorMessage(error)}`)
     } finally {
       setLoading(false)
     }
-  }, [query, statusFilter, toast])
+  }, [query, statusFilter, toast, setDockTaskCounts])
+
+  useEffect(() => {
+    if (!workspaceMenuOpen) return
+    const onDown = (event: MouseEvent) => {
+      if (!workspaceMenuRef.current?.contains(event.target as Node)) setWorkspaceMenuOpen(false)
+    }
+    document.addEventListener('mousedown', onDown)
+    return () => document.removeEventListener('mousedown', onDown)
+  }, [workspaceMenuOpen])
+
+  // ⌘F / Ctrl+F 在任务页聚焦任务搜索；对话页的同名快捷键由 App 独占，互不干扰。
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== 'f') return
+      if (document.querySelector('[role="dialog"]')) return
+      event.preventDefault()
+      searchRef.current?.focus()
+      searchRef.current?.select()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [])
 
   useEffect(() => {
     void load()
@@ -114,16 +179,69 @@ export function TasksView() {
     return () => window.clearInterval(timer)
   }, [detail, load])
 
-  const openDetail = useCallback(async (id: string) => {
+  // 任务详情打开时，上面的列表轮询会让位（避免打断阅读），但详情头部的状态
+  // 徽标 / 「取消执行」「继续执行」按钮不能因此冻结：后端状态转换
+  // （running → waiting_approval → completed 等）没有全局事件，只靠 task_status
+  // 查询暴露。这里用轻量状态查询只更新摘要里的可变字段，不重拉整份详情——
+  // 后者会重建 messages/config 对象，让活动、审批、恢复等子面板的展开/翻页
+  // 状态被重置。查询失败静默跳过，下一轮再试，不打扰用户。
+  const openTaskId = detail?.summary.id ?? null
+  useEffect(() => {
+    if (!openTaskId) return
+    let cancelled = false
+    const tick = async () => {
+      if (document.hidden) return
+      try {
+        const status = await ipc.taskStatus(openTaskId)
+        if (cancelled) return
+        setDetail((prev) => mergeTaskStatusIntoDetail(prev, status))
+      } catch {
+        // 状态查询失败不弹提示：低频轮询下一轮会重试，避免噪声。
+      }
+    }
+    void tick()
+    const timer = window.setInterval(() => void tick(), 4000)
+    return () => {
+      cancelled = true
+      window.clearInterval(timer)
+    }
+  }, [openTaskId])
+
+  const openDetail = useCallback(async (id: string, focusApproval = false) => {
     setDetailLoading(true)
+    if (focusApproval) approvalScrollRef.current = true
     try {
       setDetail(await ipc.taskDetail(id))
     } catch (error) {
+      approvalScrollRef.current = false
       toast('error', `读取任务详情失败：${errorMessage(error)}`)
     } finally {
       setDetailLoading(false)
     }
   }, [toast])
+
+  // 详情渲染后再滚动：审批面板按 taskId 异步加载，早一帧取不到节点。
+  useEffect(() => {
+    if (!approvalScrollRef.current || detailLoading || !detail) return
+    approvalScrollRef.current = false
+    requestAnimationFrame(() => {
+      const section = document.querySelector('.task-approval')
+      section?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    })
+  }, [detail, detailLoading])
+
+  const pickWorkspace = async () => {
+    try {
+      const selected = await openDialog({ directory: true, multiple: false, title: '选择 Agent 任务工作目录' })
+      if (typeof selected !== 'string') return
+      setWorkspacePath(selected)
+      setWorkspaceMenuOpen(false)
+      setNewTask((prev) => ({ ...prev, workspacePath: selected }))
+      toast('success', `任务工作目录已切换为 ${folderLabel(selected)}`)
+    } catch (error) {
+      toast('error', `选择目录失败：${errorMessage(error)}`)
+    }
+  }
 
   const handleCreate = useCallback(async () => {
     if (!newTask.goal.trim()) {
@@ -145,7 +263,7 @@ export function TasksView() {
       )
       toast('success', '任务已创建，现在可以委托智能体执行')
       setCreateOpen(false)
-      setNewTask(emptyNewTask())
+      setNewTask(emptyNewTask(workspacePath))
       await load()
       await openDetail(task.id)
     } catch (error) {
@@ -153,7 +271,7 @@ export function TasksView() {
     } finally {
       setCreating(false)
     }
-  }, [newTask, toast, load, openDetail])
+  }, [newTask, workspacePath, toast, load, openDetail])
 
   const handleContinue = useCallback(async (taskId: string) => {
     setActionBusy(true)
@@ -191,76 +309,208 @@ export function TasksView() {
   }, [selectSession, setView])
 
   return (
-    <div className="tasks-view">
-      <div className="tasks-head">
-        <div className="tasks-head__text">
-          <strong className="tasks-head__title">Agent 任务</strong>
-          <span className="tasks-head__desc">
-            委托智能体在本地项目完成一件事。任务与普通对话分开管理，但共用同一套消息与执行引擎。
+    <PageFrame
+      title="Agent 任务"
+      className="page--tasks"
+      desc="在本地工作目录中自主推进任务，记录目标、工具调用与文件改动。"
+      headerMeta={
+        <div className="tasks-ws" ref={workspaceMenuRef}>
+          <span className="tasks-ws__mark" aria-hidden><FolderIcon size={12} /></span>
+          <span className="tasks-ws__name" title={workspacePath || '尚未绑定工作目录'}>
+            {workspacePath ? folderLabel(workspacePath) : '未绑定工作目录'}
           </span>
+          <Tooltip label="切换或选择任务工作目录">
+            <button
+              type="button"
+              className="tasks-ws__switch"
+              aria-label="切换任务工作目录"
+              aria-expanded={workspaceMenuOpen}
+              onClick={() => setWorkspaceMenuOpen((v) => !v)}
+            >
+              <ChevronDownIcon size={12} />
+            </button>
+          </Tooltip>
+          {workspaceMenuOpen ? (
+            <div className="tasks-ws__menu" role="menu">
+              <div className="tasks-ws__menu-title">任务工作目录</div>
+              {recentWorkspaces.map((path) => (
+                <button
+                  key={path}
+                  type="button"
+                  role="menuitem"
+                  className={`tasks-ws__menu-item${path === workspacePath ? ' is-current' : ''}`}
+                  title={path}
+                  onClick={() => {
+                    setWorkspacePath(path)
+                    setNewTask((prev) => ({ ...prev, workspacePath: path }))
+                    setWorkspaceMenuOpen(false)
+                  }}
+                >
+                  <FolderIcon size={13} />
+                  <span className="truncate">{folderLabel(path)}</span>
+                  {path === workspacePath ? <CheckIcon size={12} /> : null}
+                </button>
+              ))}
+              <div className="tasks-ws__menu-sep" />
+              <button type="button" role="menuitem" className="tasks-ws__menu-item" onClick={() => void pickWorkspace()}>
+                <PlusIcon size={13} /> 选择其他目录…
+              </button>
+              {workspacePath ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="tasks-ws__menu-item"
+                  onClick={() => {
+                    setWorkspacePath('')
+                    setNewTask((prev) => ({ ...prev, workspacePath: '' }))
+                    setWorkspaceMenuOpen(false)
+                  }}
+                >
+                  <XIcon size={13} /> 解除绑定
+                </button>
+              ) : null}
+            </div>
+          ) : null}
         </div>
-        <Button variant="primary" onClick={() => setCreateOpen(true)}>
-          <PlusIcon size={14} /> 新建任务
-        </Button>
-      </div>
+      }
+      actions={
+        !loading && tasks.length === 0 ? null : (
+          <Button variant="primary" onClick={() => setCreateOpen(true)}>
+            <PlusIcon size={14} /> 新建任务
+          </Button>
+        )
+      }
+    >
 
       <div className="tasks-toolbar">
         <div className="tasks-search">
-          <SearchIcon size={14} />
+          <SearchIcon size={14} className="tasks-search__icon" />
           <input
-            className="input input--sm"
+            ref={searchRef}
+            className="tasks-search__input"
             value={query}
-            placeholder="搜索目标或标题…"
+            placeholder="搜索任务目标（⌘F）"
+            aria-label="搜索任务目标"
             onChange={(e) => setQuery(e.target.value)}
           />
-        </div>
-        <div className="tasks-filters">
-          {STATUS_FILTERS.map((f) => (
-            <button
-              type="button"
-              key={f.value}
-              className={`tasks-filter${statusFilter === f.value ? ' tasks-filter--active' : ''}`}
-              onClick={() => setStatusFilter(f.value)}
-            >
-              {f.label}
+          {query ? (
+            <button type="button" className="tasks-search__clear" aria-label="清空搜索" onClick={() => { setQuery(''); searchRef.current?.focus() }}>
+              <XIcon size={12} />
             </button>
-          ))}
+          ) : null}
         </div>
-        <IconButton label="刷新" onClick={() => void load()} disabled={loading}>
-          <RefreshIcon size={14} />
-        </IconButton>
-      </div>
-
-      <div className="tasks-body">
-        <div className="tasks-list">
-          {loading && tasks.length === 0 ? (
-            <div className="empty-state"><div className="empty-state__title">加载中…</div></div>
-          ) : tasks.length === 0 ? (
-            <div className="empty-state">
-              <div className="empty-state__icon"><ZapIcon size={22} /></div>
-              <div className="empty-state__title">还没有 Agent 任务</div>
-              <div className="empty-state__desc">点「新建任务」，描述你希望智能体完成的事。</div>
-            </div>
-          ) : (
-            tasks.map((task) => (
+        <div className="tasks-filters" role="tablist" aria-label="任务状态筛选">
+          {STATUS_FILTERS.map((f) => {
+            const count = f.countKey ? counts[f.countKey] : 0
+            return (
               <button
                 type="button"
-                key={task.id}
-                className={`task-row${detail?.summary.id === task.id ? ' task-row--active' : ''}`}
-                onClick={() => void openDetail(task.id)}
+                role="tab"
+                aria-selected={statusFilter === f.value}
+                key={f.value}
+                className={`tasks-filter${statusFilter === f.value ? ' tasks-filter--active' : ''}`}
+                onClick={() => setStatusFilter(f.value)}
               >
-                <div className="task-row__top">
-                  <StatusBadge status={task.status} />
-                  <span className="task-row__time muted">{timeAgo(task.updatedAt)}</span>
-                </div>
-                <div className="task-row__goal">{task.goal}</div>
-                <div className="task-row__meta muted">
-                  {task.modelId ? <span className="mono" title="最近执行模型">{task.modelId}</span> : <span>尚未执行</span>}
-                  <span>·</span>
-                  <span>{task.messageCount} 条消息</span>
-                </div>
+                {f.label}
+                {f.countKey && count > 0 ? <span className={`tasks-filter__count${f.countKey === 'approval' ? ' is-urgent' : ''}`}>{count > 99 ? '99+' : count}</span> : null}
               </button>
-            ))
+            )
+          })}
+        </div>
+        <Tooltip label="刷新任务状态（执行中每 4 秒自动刷新）">
+          <IconButton label="刷新任务状态" onClick={() => void load()} disabled={loading}>
+            <RefreshIcon size={14} />
+          </IconButton>
+        </Tooltip>
+      </div>
+
+      {!loading && tasks.length === 0 ? (
+        <div className="tasks-empty">
+          <div className="tasks-empty__main">
+            <div className="tasks-empty__mark"><ZapIcon size={26} /></div>
+            <h2 className="tasks-empty__title">把一件事交给智能体</h2>
+            <p className="tasks-empty__lead">
+              智能体会在本地工作目录里自主拆解并执行，目标、工具调用与文件改动全程留痕。
+            </p>
+            <Button variant="primary" className="tasks-empty__cta" onClick={() => setCreateOpen(true)}>
+              <PlusIcon size={15} /> 新建第一个任务
+            </Button>
+            <div className="tasks-empty__examples">
+              <div className="tasks-empty__examples-label">试试这些目标</div>
+              <div className="tasks-empty__example-grid">
+                {EXAMPLE_GOALS.map((goal, index) => (
+                  <Pressable
+                    as="button"
+                    key={goal}
+                    className="tasks-empty__example"
+                    onClick={() => { setNewTask({ ...emptyNewTask(workspacePath), goal }); setCreateOpen(true) }}
+                  >
+                    <span className="tasks-empty__example-index">{String(index + 1).padStart(2, '0')}</span>
+                    <span className="tasks-empty__example-text">{goal}</span>
+                    <span className="tasks-empty__example-action">填入 <ChevronRightIcon size={12} /></span>
+                  </Pressable>
+                ))}
+              </div>
+            </div>
+            <div className="tasks-empty__hints">
+              <span><CheckIcon size={13} /> 本地执行，代码不出机器</span>
+              <span><CheckIcon size={13} /> 全程可追溯，关键操作可审批</span>
+              <span><CheckIcon size={13} /> 完成后可在对话里继续追问</span>
+            </div>
+          </div>
+        </div>
+      ) : (
+      <div className="tasks-body">
+        <div className="tasks-list">
+          <div className="tasks-list__head">
+            <span>任务</span>
+            <span className="tasks-list__count">{tasks.length}</span>
+          </div>
+          {loading && tasks.length === 0 ? (
+            <div className="empty-state"><div className="empty-state__title">加载中…</div></div>
+          ) : (
+            tasks.map((task) => {
+              const active = detail?.summary.id === task.id
+              const needsApproval = task.status === 'waiting_approval'
+              const step = needsApproval
+                ? '等待你审批关键操作'
+                : task.statusReason || task.lastMessage || (task.status === 'running' ? '智能体正在执行…' : '')
+              return (
+                <Pressable
+                  key={task.id}
+                  role="button"
+                  tabIndex={0}
+                  aria-current={active ? 'true' : undefined}
+                  className={`task-card${active ? ' task-card--active' : ''}`}
+                  onClick={() => void openDetail(task.id)}
+                  onKeyDown={(event) => {
+                    if (event.target instanceof HTMLElement && (event.target as HTMLElement).closest('button, a, input')) return
+                    if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); void openDetail(task.id) }
+                  }}
+                >
+                  <div className="task-card__head">
+                    <StatusBadge status={task.status} />
+                    <span className="task-card__time">{timeAgo(task.updatedAt)}</span>
+                  </div>
+                  <div className="task-card__goal">{task.goal}</div>
+                  <div className="task-card__meta">
+                    <span className="task-card__dir" title={workspacePath}>
+                      <FolderIcon size={12} /> {workspacePath ? folderLabel(workspacePath) : '本地工作目录'}
+                    </span>
+                    <span>·</span>
+                    <span>{task.messageCount} 条消息</span>
+                  </div>
+                  {step ? <div className={`task-card__step${needsApproval ? ' is-urgent' : ''}`}>{step}</div> : null}
+                  <div className="task-card__actions" onClick={(event) => event.stopPropagation()}>
+                    <button type="button" onClick={() => void openDetail(task.id)}>查看详情</button>
+                    {needsApproval ? (
+                      <button type="button" className="is-urgent" onClick={() => void openDetail(task.id, true)}>去审批</button>
+                    ) : null}
+                    <button type="button" onClick={() => void handleOpenInChat(task.id)}>回到对话</button>
+                  </div>
+                </Pressable>
+              )
+            })
           )}
         </div>
 
@@ -285,6 +535,7 @@ export function TasksView() {
           )}
         </div>
       </div>
+      )}
 
       <Dialog
         open={createOpen}
@@ -309,7 +560,7 @@ export function TasksView() {
               rows={4}
             />
           </Field>
-          <Field label="工作目录" hint="留空表示在对话中再选择；Agent 工具需要一个工作目录。">
+          <Field label="工作目录" hint="默认使用顶部绑定的目录，可在此覆盖；Agent 工具需要一个工作目录。">
             <input
               className="input"
               value={newTask.workspacePath}
@@ -338,7 +589,7 @@ export function TasksView() {
           </label>
         </div>
       </Dialog>
-    </div>
+    </PageFrame>
   )
 }
 
@@ -418,6 +669,18 @@ function TaskDetailPanel({
         </div>
       ) : null}
 
+      {/* P3.2 B3：审批管理 —— 待审批操作、权限范围、批准/拒绝、历史与终态。 */}
+      <TaskApprovalPanel taskId={summary.id} />
+
+      {/* P3.2 B4：文件变更 —— 精确到 hash 的变更事实账本（含 B5 Diff 查看入口）。 */}
+      <TaskFileChangesPanel taskId={summary.id} />
+
+      {/* P3.2 B6：安全恢复 —— 三方 Hash 校验的恢复预览 / 确认执行 / 历史。 */}
+      <TaskRestorePanel taskId={summary.id} />
+
+      {/* P3.2 B2：Activity 时间线 —— 任务什么时候开始、Agent 在做什么、调了哪些工具、结果如何。 */}
+      <TaskActivityTimeline taskId={summary.id} />
+
       {detail.messages.length === 0 ? (
         <div className="empty-state">
           <div className="empty-state__title">还没有执行记录</div>
@@ -442,6 +705,28 @@ function TaskDetailPanel({
       )}
     </div>
   )
+}
+
+/**
+ * 把轻量 task_status 查询到的可变字段回填到任务详情摘要。
+ * 只覆盖状态相关字段，保留 goal/title/时间戳等不变字段；id 不匹配时原样返回，
+ * 防止详情已切换/关闭后过期查询回填错误任务。
+ */
+export function mergeTaskStatusIntoDetail(
+  detail: TaskDetail | null,
+  status: { taskId: string; status: TaskStatus; statusReason: string | null; statusUpdatedAt: number; activeTurnId: string | null },
+): TaskDetail | null {
+  if (!detail || detail.summary.id !== status.taskId) return detail
+  return {
+    ...detail,
+    summary: {
+      ...detail.summary,
+      status: status.status,
+      statusReason: status.statusReason,
+      statusUpdatedAt: status.statusUpdatedAt,
+      activeTurnId: status.activeTurnId,
+    },
+  }
 }
 
 function permissionLabel(p: AgentPermission): string {

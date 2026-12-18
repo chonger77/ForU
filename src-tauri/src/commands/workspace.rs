@@ -6,11 +6,14 @@ use serde::{Deserialize, Serialize};
 use tauri::State;
 
 use crate::error::{AppError, AppResult};
+use crate::infra::approval as approval_repo;
 use crate::infra::checkpoint::{self, CheckpointFile, CheckpointMeta, CheckpointRestore};
 use crate::infra::diff::{CheckpointDiff, compare as compare_checkpoints};
 use crate::infra::db;
 use crate::infra::diagnostics::{self, Diagnostic, DiagnosticCommand, DiagnosticCounts, DiagnosticReport};
+use crate::infra::fsutil::now_ms;
 use crate::infra::store;
+use crate::types::ApprovalStatus;
 use crate::infra::workspace::{self, AgentPermission, GitHunks, GitOverview, Workspace, WorkspaceSummary};
 use crate::state::{AppState, ApprovalDecision};
 
@@ -88,6 +91,11 @@ pub async fn workspace_mentions(
 /// 回应用户对一次工具操作的审批：allow / allow_session / deny（可附带拒绝理由）。
 /// 「本会话允许此类」由后端在收到决定时按请求自带的 session/category 记录，
 /// 前端无需重复传递，避免两个来源不一致。
+///
+/// P3.2 B3：先原子持久化决策（仅 pending 可写，终态/重复点击返回 false），
+/// 落库成功后才唤醒等待中的 Agent。**持久化失败一律不 respond**，让等待侧
+/// 走超时/拒绝路径，绝不因 DB 异常默认放行。等待侧 `await_approval` 收到
+/// 决策后会再次幂等落库（CAS 返回 false 属正常），并据此决定是否放行工具。
 #[tauri::command]
 pub async fn agent_approval_respond(
     state: State<'_, AppState>,
@@ -95,9 +103,47 @@ pub async fn agent_approval_respond(
     decision: String,
     reason: Option<String>,
 ) -> AppResult<bool> {
-    Ok(state
-        .approvals
-        .respond(&request_id, ApprovalDecision::parse(&decision, reason)))
+    let parsed = ApprovalDecision::parse(&decision, reason);
+    let (status, decision_value, decision_reason): (ApprovalStatus, &str, Option<String>) =
+        match &parsed {
+            ApprovalDecision::Allow => (
+                ApprovalStatus::Approved,
+                approval_repo::decision::ALLOW,
+                None,
+            ),
+            ApprovalDecision::AllowSession => (
+                ApprovalStatus::Approved,
+                approval_repo::decision::ALLOW_SESSION,
+                None,
+            ),
+            ApprovalDecision::Deny(reason) => (
+                ApprovalStatus::Rejected,
+                approval_repo::decision::DENY,
+                reason.clone(),
+            ),
+        };
+
+    let db = state.db.clone();
+    let rid = request_id.clone();
+    let status_copy = status;
+    let value = decision_value.to_string();
+    // 先持久化决策；记录不存在（如普通会话尚未落库）或已是终态时返回 false。
+    let applied = db::call(&db, move |conn| {
+        approval_repo::decide(
+            conn,
+            &rid,
+            status_copy,
+            &value,
+            decision_reason.as_deref(),
+            now_ms(),
+        )
+    })
+    .await?;
+    if !applied {
+        // 重复决策 / 旧 turn 迟到决策 / 已过期：不唤醒任何 waiter。
+        return Ok(false);
+    }
+    Ok(state.approvals.respond(&request_id, parsed))
 }
 
 /// 撤销条目：由前端根据工具调用结果构造（单步撤销时只有一条）。

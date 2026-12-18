@@ -3,16 +3,15 @@ import { open as openDialog } from '@tauri-apps/plugin-dialog'
 import { errorMessage } from '../../lib/ipc'
 import { useChatStore } from '../../stores/chat'
 import { useUiStore } from '../../stores/ui'
-import { ChatIcon, WrenchIcon } from '../ui/icons'
+import { ChatIcon, ChevronDownIcon, WrenchIcon } from '../ui/icons'
+import { MenuItem, MenuLabel, MenuSeparator, Popover } from '../ui/Popover'
 
 /**
- * 对话 / Agent 编码 一键切换。
+ * 会话模式切换：单个紧凑的「对话 ⌄ / Agent ⌄」下拉，取代原先并排两个按钮。
  *
- * 之前启用智能体埋在右栏三层设置里，用户根本不知道它存在；
- * 现在放在输入框工具栏第一位：
- *   - 切到「Agent 编码」：没有工作区时自动弹出文件夹选择（选中即扫描并启用
- *     智能体，默认手动审批）；已有工作区直接启用，不用去右栏翻开关。
- *   - 切回「对话」：只关闭智能体，工作区与权限配置原样保留，随时切回来。
+ *   - 对话：普通问答，模型不会改动任何文件；
+ *   - Agent 编码：没有工作区时自动弹文件夹选择（选中即扫描并启用智能体，
+ *     默认手动审批）；已有工作区直接启用。
  */
 export function ComposerModeSwitch() {
   const config = useChatStore((s) => s.sessionConfig)
@@ -20,7 +19,8 @@ export function ComposerModeSwitch() {
   const setWorkspacePath = useChatStore((s) => s.setWorkspacePath)
   const toast = useUiStore((s) => s.toast)
   const [busy, setBusy] = useState(false)
-  const anchorRef = useRef<HTMLDivElement>(null)
+  const [open, setOpen] = useState(false)
+  const anchorRef = useRef<HTMLButtonElement>(null)
 
   const agentOn = (config?.agentMode ?? false) && !!config?.workspacePath
 
@@ -45,38 +45,53 @@ export function ComposerModeSwitch() {
   const pick = (mode: 'chat' | 'agent') => {
     if (mode === 'agent') {
       if (!agentOn) void enableAgent()
-      return
+    } else if (agentOn) {
+      void update({ agentMode: false })
     }
-    if (agentOn) void update({ agentMode: false })
+    setOpen(false)
   }
 
   return (
-    <div className="mode-switch" ref={anchorRef} role="group" aria-label="会话模式">
+    <>
       <button
+        ref={anchorRef}
         type="button"
-        className={`mode-switch__item${!agentOn ? ' mode-switch__item--active' : ''}`}
-        aria-pressed={!agentOn}
-        title="对话模式：普通问答，模型不会改动任何文件"
-        onClick={() => pick('chat')}
-      >
-        <ChatIcon size={12} />
-        <span>对话</span>
-      </button>
-      <button
-        type="button"
-        className={`mode-switch__item${agentOn ? ' mode-switch__item--active mode-switch__item--agent' : ''}`}
-        aria-pressed={agentOn}
+        className={`mode-dropdown${agentOn ? ' mode-dropdown--agent' : ''}`}
+        aria-haspopup="menu"
+        aria-expanded={open}
         disabled={busy}
         title={busy
           ? '正在选择工作区文件夹…'
           : agentOn
-            ? 'Agent 编码：已启用，模型可读写工作区文件（点击关闭）'
-            : 'Agent 编码：选择项目文件夹后自动启用，模型可读码、改码、跑命令'}
-        onClick={() => pick('agent')}
+            ? 'Agent 编码：模型可读写工作区文件'
+            : '对话模式：普通问答，模型不会改动任何文件'}
+        onClick={() => setOpen((v) => !v)}
       >
-        <WrenchIcon size={12} />
-        <span>Agent</span>
+        {agentOn ? <WrenchIcon size={13} /> : <ChatIcon size={13} />}
+        <span>{agentOn ? 'Agent' : '对话'}</span>
+        <ChevronDownIcon size={11} />
       </button>
-    </div>
+      <Popover open={open} anchorRef={anchorRef} onClose={() => setOpen(false)} width={250} className="popover--menu">
+        <MenuLabel>会话模式</MenuLabel>
+        <MenuItem
+          icon={<ChatIcon size={14} />}
+          label="对话"
+          hint="普通问答，不改文件"
+          active={!agentOn}
+          onClick={() => pick('chat')}
+        />
+        <MenuItem
+          icon={<WrenchIcon size={14} />}
+          label="Agent 编码"
+          hint={agentOn ? '已启用 · 点击保持' : '选文件夹后启用'}
+          active={agentOn}
+          onClick={() => pick('agent')}
+        />
+        <MenuSeparator />
+        <div className="thinking-menu__note">
+          {agentOn ? '切换回对话会保留已挂载的工作区。' : '启用 Agent 需先选择一个本地项目文件夹。'}
+        </div>
+      </Popover>
+    </>
   )
 }

@@ -6,7 +6,7 @@
 #   bash scripts/package.sh --no-dmg   # 只产 .app，跳过 dmg
 #   SKIP_ENGINE_PREPARE=1 bash scripts/package.sh   # 跳过内置引擎准备（资源已就绪时提速）
 #
-# Rust 编译目录统一放在 ~/.foru/build-target（见 src-tauri/.cargo/config.toml），
+# Rust 编译目录统一放在 ~/.foru/build-target（由本脚本 export CARGO_TARGET_DIR 指定），
 # 与其他 ForU 数据集中管理。历史曾因 release strip 损坏 proc-macro .dylib 而外置 /tmp，
 # 根因已由 Cargo.toml 的 strip=false 根治；脚本仍自检 dylib，发现损坏自动清空重建。
 #
@@ -89,8 +89,8 @@ fi
 
 # Tauri 只打 .app。它的 dmg 打包脚本 bundle_dmg.sh 用 grep -E 查找中间镜像，
 # 在新版 macOS / 某些 shell 环境（如 WorkBuddy 沙箱的 toybox grep）下会报
-# "brackets not balanced" 而失败，故 dmg 改由下方 hdiutil 直接从 .app 生成，
-# 一步到位、无中间挂载，任何环境都稳定。
+# "brackets not balanced" 而失败，故 dmg 改由 scripts/build-dmg.sh 生成：
+# 内部用 hdiutil + Finder 布局，产出带 Applications 快捷方式与背景图的安装镜像。
 echo "==> [1/5] 构建 ForU.app（含前端 tsc+vite 与 Rust release）"
 pnpm tauri build --bundles app
 
@@ -149,7 +149,7 @@ cp -R "$BUILT_APP" "$OUT_DIR/ForU.app"
 echo "    .app 已放到 $OUT_DIR/ForU.app"
 
 if [[ "$MADE_DMG" == "1" ]]; then
-  echo "==> [5/5] 用 hdiutil 生成 dmg（${DMG_NAME}）"
+  echo "==> [5/5] 生成 dmg（含 Applications 快捷方式与背景图，${DMG_NAME}）"
   # 旧 dmg 同样备份而非覆盖。
   if ls "$OUT_DIR"/*.dmg >/dev/null 2>&1; then
     mkdir -p "$OUT_DIR/.previous"
@@ -157,7 +157,9 @@ if [[ "$MADE_DMG" == "1" ]]; then
       mv "$old" "$OUT_DIR/.previous/$(basename "$old").bak-$(date +%Y%m%d-%H%M%S)"
     done
   fi
-  /usr/bin/hdiutil create -volname ForU -srcfolder "$OUT_DIR/ForU.app" -ov -format UDZO "$OUT_DIR/$DMG_NAME" >/dev/null
+  bash "$PROJECT_ROOT/scripts/build-dmg.sh" \
+    "$OUT_DIR/ForU.app" "$OUT_DIR/$DMG_NAME" "ForU" \
+    "$PROJECT_ROOT/src-tauri/icons/dmg-background.png"
   if [[ ! -f "$OUT_DIR/$DMG_NAME" ]]; then
     echo "错误：dmg 生成失败" >&2
     exit 1
@@ -177,8 +179,7 @@ echo "==> 生成校验和"
 echo "    校验和：$OUT_DIR/SHA256SUMS-${VERSION}-${ARCH}.txt"
 
 # 只清理本脚本确定无用的中间产物：
-# - src-tauri/target：早期未外置 target-dir 时的遗留空壳（.cargo/config.toml 已重定向，
-#   正常构建不会再写入这里）。
+# - src-tauri/target：早期未通过环境变量外置 target 时的遗留目录，正常构建不会写入。
 # 不再删除 $TARGET_DIR/debug —— 那是共享构建目录，其他工作区/主仓库的 tauri dev
 # 依赖它，删掉会导致并行开发全量重编（P2.1 审计问题 #5）。
 echo "==> 清理遗留目录"

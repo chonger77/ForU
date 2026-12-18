@@ -28,7 +28,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_NAME="ForU"
-# 产物路径与 package.sh / src-tauri/.cargo/config.toml 保持一致：
+# 产物路径与 package.sh 保持一致：
 # 打包产物在 release/，构建中间产物在 ~/.foru/build-target。
 APP_PATH="$ROOT/release/ForU.app"
 BUNDLE_DIR="$HOME/.foru/build-target/release/bundle"
@@ -148,5 +148,5 @@ rm -f "$ZIP_PATH"
 echo ""
 echo "==> 完成：$APP_PATH"
 echo "    状态 C：已签名 + 已公证，可分发。"
-echo "    建议同时运行 scripts/package.sh 重新生成与签名产物一致的 dmg，"
-echo "    或对本 .app 手动 hdiutil create 后分发。"
+echo "    请重新生成与该 .app 一致的 dmg（保留 Applications 快捷方式与背景图）："
+echo "      bash scripts/build-dmg.sh \"$APP_PATH\" \"$ROOT/release/ForU.dmg\""

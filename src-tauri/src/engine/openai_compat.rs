@@ -32,6 +32,11 @@ const MAX_SSE_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 /// 也无排查方向，这里做专门翻译。其余错误原样透传，避免丢失后端信息。
 fn translate_backend_error(status: reqwest::StatusCode, text: &str) -> String {
     let lower = text.to_ascii_lowercase();
+    // 上下文超限时绝不回显裸 HTTP 400；这里给出统一可行动提示，
+    // 具体窗口/估算值由 chat 命令层的预算报告补充。
+    if crate::engine::context_budget::is_context_overflow_error(text) {
+        return crate::engine::context_budget::friendly_context_error(None, "OpenAI Compatible");
+    }
     if !lower.contains("generation thread died") {
         return format!("HTTP {status}: {}", text.chars().take(300).collect::<String>());
     }
@@ -402,9 +407,13 @@ impl EngineAdapter for OpenAiCompat {
             .unwrap_or("")
             .to_string();
         let (content, inline_thinking) = protocol::split_reasoning(&content);
+        // 与流式路径一致：reasoning_content 键存在但为 null 时也要回退到 reasoning（P5.4-C1）。
         let field_thinking = message
-            .and_then(|m| m.get("reasoning_content").or_else(|| m.get("reasoning")))
-            .and_then(|v| v.as_str())
+            .and_then(|m| {
+                m.get("reasoning_content")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| m.get("reasoning").and_then(|v| v.as_str()))
+            })
             .filter(|s| !s.is_empty())
             .map(str::to_string);
         let thinking = match (field_thinking, inline_thinking) {
@@ -563,10 +572,14 @@ fn consume_sse_value(
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
+        // 两个字段都可能「存在但为 null」。必须按「值是否为有效字符串」回退，
+        // 不能用 `.or_else` 按「键是否存在」回退：某些 vLLM/网关同帧下发
+        // reasoning_content:null + reasoning:"真实思考"，键存在会挡住回退，
+        // 导致 thinking 静默丢失（P5.4-C1 回归）。
         let mut thinking = delta
             .get("reasoning_content")
-            .or_else(|| delta.get("reasoning"))
             .and_then(|v| v.as_str())
+            .or_else(|| delta.get("reasoning").and_then(|v| v.as_str()))
             .unwrap_or("")
             .to_string();
         // 正文里内嵌的 <think> 一并归入思考，不让推理过程混进回答。
@@ -909,6 +922,33 @@ mod tests {
         .expect("error:null 不应让整轮失败");
         assert!(finished, "[DONE] 必须报结束");
         assert_eq!(done.content, "hi");
+    }
+
+    #[test]
+    fn sse_block_null_reasoning_content_falls_back_to_reasoning() {
+        // P5.4-C1 回归：部分 OpenAI 兼容后端（如某些 vLLM / 网关）在同一帧里
+        // 同时下发 reasoning_content 与 reasoning，但把前者置 null、后者带真实思考。
+        // 此前 `.or_else` 只在键缺失时回退，键存在但为 null 时不回退 → thinking 静默丢失。
+        let block = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"答案\",\"reasoning_content\":null,\"reasoning\":\"真实思考\"}}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let mut done = ChatDone::default();
+        let mut calls = Vec::new();
+        let mut corruption = CorruptionTracker::new();
+        let mut think_parser = Reasoner::default();
+        let mut finish = false;
+        let mut sink = |_delta: Delta| Ok(());
+        consume_sse_block(
+            block, &mut done, &mut calls, &mut corruption, &mut finish, &mut think_parser, &mut sink,
+        )
+        .unwrap();
+        assert_eq!(done.content, "答案");
+        assert_eq!(
+            done.thinking.as_deref(),
+            Some("真实思考"),
+            "reasoning_content=null 时必须回退到 reasoning，不能丢掉 thinking"
+        );
     }
 
     #[test]

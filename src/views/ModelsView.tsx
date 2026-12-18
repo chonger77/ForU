@@ -23,6 +23,7 @@ import {
   XIcon,
   TrashIcon,
   ChevronDownIcon,
+  ChevronRightIcon,
   PlayIcon,
   StopIcon,
   PauseIcon,
@@ -32,6 +33,10 @@ import {
   CopyIcon,
 } from '../components/ui/icons'
 import { Badge, Button, EmptyState, Field, ProgressBar, Spinner } from '../components/ui/primitives'
+import { SegmentedTabs } from '../components/ui/SegmentedTabs'
+import type { SegmentedTabItem } from '../components/ui/SegmentedTabs'
+import { PageFrame } from '../components/layout/PageFrame'
+import { AnimatedPresence, Pressable } from '../motion'
 
 /** 长得像权重、但不能单独当模型运行的附属文件：选中后只能「仅下载」。 */
 const SPECIAL_ROLES: FileRole[] = ['draft', 'adapter', 'imatrix']
@@ -72,9 +77,27 @@ function RecommendBubble({ model, busy, onDownload }: { model: CatalogModel; bus
 import { ConfirmDialog, Dialog } from '../components/ui/Dialog'
 
 type Tab = 'providers' | 'local' | 'discover' | 'resolve'
+type LocalFormat = 'all' | 'gguf' | 'safetensors' | 'mlx' | 'onnx'
+type DiscoverCategory = 'all' | 'chat' | 'code' | 'vision' | 'light'
+type DiscoverScale = 'all' | 'small' | 'medium' | 'large'
 
 /** 稳定的空引用：zustand v5 选择器必须返回稳定引用，否则 useSyncExternalStore 会无限重渲染。 */
 const EMPTY_MODELS: ModelRecord[] = []
+
+/**
+ * 发现页本机硬件适配提示：按参数量粗估权重体积（约 0.6GB/B，Q4），
+ * 与可用内存比较给出「轻松 / 可运行 / 偏紧 / 加投影」四档。仅作浏览提示，精确评估在解析页。
+ */
+function hardwareFit(paramsB: number | null, usableGb: number): { label: string; detail: string } {
+  if (paramsB == null) return { label: '未知', detail: '参数量未知' }
+  const needGb = paramsB * 0.6
+  // 硬件信息尚未探测到（可用内存为 0）时只报估算体积，避免误报「放不下」。
+  if (usableGb <= 0) return { label: '待探测', detail: `权重约 ${needGb.toFixed(1)} GB（Q4 估算）` }
+  if (needGb <= usableGb * 0.45) return { label: '轻松', detail: `约 ${needGb.toFixed(1)} GB，内存充裕` }
+  if (needGb <= usableGb * 0.8) return { label: '可运行', detail: `约 ${needGb.toFixed(1)} GB / 可用 ${usableGb.toFixed(0)} GB` }
+  if (needGb <= usableGb) return { label: '偏紧', detail: `约 ${needGb.toFixed(1)} GB，建议低内存加载` }
+  return { label: '放不下', detail: `约 ${needGb.toFixed(1)} GB > 可用 ${usableGb.toFixed(0)} GB` }
+}
 
 /** 上下文窗口预设档位：与后端自动档位保持一致，便于用户对照。 */
 const CTX_PRESETS = [4096, 8192, 16384, 32768, 65536] as const
@@ -206,6 +229,13 @@ export function ModelsView() {
   const autoExpanded = useRef(false)
   const [providerQuery, setProviderQuery] = useState('')
   const [localModelQuery, setLocalModelQuery] = useState('')
+  /** 本地文件按格式筛选：all 表示不筛。 */
+  const [localFormat, setLocalFormat] = useState<'all' | 'gguf' | 'safetensors' | 'mlx' | 'onnx'>('all')
+  /** 发现页用途分类与规模筛选。 */
+  const [discoverCategory, setDiscoverCategory] = useState<'all' | 'chat' | 'code' | 'vision' | 'light'>('all')
+  const [discoverScale, setDiscoverScale] = useState<'all' | 'small' | 'medium' | 'large'>('all')
+  /** 本机模型行的展开态：详情收进行尾箭头，主行保持一行。 */
+  const [localOpen, setLocalOpen] = useState<Record<string, boolean>>({})
   /** 本机模型能力档案：视觉 / MTP / 工具实测、推荐量化与适配评分。 */
   const [profiles, setProfiles] = useState<Record<string, ModelProfile>>({})
   const [importMenuOpen, setImportMenuOpen] = useState(false)
@@ -1071,9 +1101,32 @@ export function ModelsView() {
   )
   const remainingSecs = aggregateSpeed > 0 ? remainingBytes / aggregateSpeed : null
 
-  // ---- 在线搜索结果：排序 + 隐藏已下载 ----
+  // ---- 在线搜索结果：用途 / 规模筛选 + 排序 + 隐藏已下载 ----
+  /** 用途分类：按名称与标签的关键词软匹配，全部档不过滤。 */
+  const categoryKeywords: Record<Exclude<typeof discoverCategory, 'all'>, string[]> = {
+    chat: ['chat', 'instruct', '对话', 'qwen', 'llama', 'gemma'],
+    code: ['coder', 'code', '编程', 'deepseek'],
+    vision: ['vision', 'vl', '视觉', ' multimodal', 'mmproj'],
+    light: ['mini', 'small', 'light', '0.5b', '1.5b', '3b', '4b', '轻量'],
+  }
+  const matchCategory = (name: string, tags: string[]) => {
+    if (discoverCategory === 'all') return true
+    if (discoverCategory === 'light') {
+      const m = name.match(/(\d+(?:\.\d+)?)\s*b/i)
+      return m ? Number(m[1]) <= 4 : true
+    }
+    const hay = `${name} ${tags.join(' ')}`.toLowerCase()
+    return categoryKeywords[discoverCategory].some((kw) => hay.includes(kw))
+  }
+  const matchScale = (paramsB: number | null) => {
+    if (discoverScale === 'all' || paramsB == null) return true
+    if (discoverScale === 'small') return paramsB <= 4
+    if (discoverScale === 'medium') return paramsB > 4 && paramsB <= 14
+    return paramsB > 14
+  }
   const visibleOnline = online
     .filter((model) => !hideDownloadedOnline || !downloaded(model.file))
+    .filter((model) => matchCategory(model.name, model.tags) && matchScale(model.paramsB))
     .slice()
     .sort((a, b) => {
       switch (onlineSort) {
@@ -1100,7 +1153,36 @@ export function ModelsView() {
   }
 
   const recommended = catalog.find((model) => model.id === recommendedId)
-  const filteredLocal = local.filter((model) => model.name.toLowerCase().includes(localModelQuery.trim().toLowerCase()))
+  const formatFilter = (model: ModelRecord) => localFormat === 'all' || model.format === localFormat
+  const filteredLocal = local.filter((model) => (
+    model.name.toLowerCase().includes(localModelQuery.trim().toLowerCase()) && formatFilter(model)
+  ))
+  const localTotalBytes = local.reduce((sum, model) => sum + (model.sizeBytes ?? 0), 0)
+  /** 顶部统一的 Tab 与搜索框配置：搜索框语义随当前页签切换。 */
+  const tabItems: SegmentedTabItem<Tab>[] = [
+    { key: 'providers', label: '服务模型', count: visibleProviders.length },
+    { key: 'local', label: '本地文件', count: local.length },
+    { key: 'discover', label: '发现' },
+    { key: 'resolve', label: '解析下载', count: runningDownloads.length || null, badgeTone: 'accent' },
+  ]
+  const toolbarSearch = {
+    providers: {
+      value: providerQuery, set: setProviderQuery,
+      placeholder: '搜索服务名称或地址…', label: '搜索服务', submit: undefined as (() => void) | undefined,
+    },
+    local: {
+      value: localModelQuery, set: setLocalModelQuery,
+      placeholder: '搜索本地模型…', label: '搜索本地模型', submit: undefined as (() => void) | undefined,
+    },
+    discover: {
+      value: onlineInput, set: setOnlineInput,
+      placeholder: '搜索模型名称或仓库 ID…', label: '搜索在线模型', submit: () => void searchOnline(onlineInput),
+    },
+    resolve: {
+      value: linkInput, set: setLinkInput,
+      placeholder: '粘贴模型链接或仓库 ID（HF / ModelScope / 直链）…', label: '粘贴模型链接', submit: () => void resolveLink(),
+    },
+  }[tab]
 
   const importGguf = async () => {
     try {
@@ -1222,61 +1304,43 @@ export function ModelsView() {
   }
 
   return (
-    <div className="view">
-      <div className="view__inner view__inner--wide">
-        <div className="view__header models-view__header">
-          <div>
-            <div className="view__title">模型库</div>
-            <div className="view__desc">连接正在使用的服务，或把新模型下载、导入到本机。</div>
-          </div>
-          <div className="models-add">
-            <Button size="sm" variant="primary" onClick={() => openEditor()}>
-              <PlusIcon size={14} />
-              添加服务
-            </Button>
-            {/* 只留导入入口：链接下载已由「解析下载」页签承担，不再重复放图标。 */}
-            <div className="models-add__group">
-              <button type="button" className="models-add__icon" aria-label="导入本地模型" aria-expanded={importMenuOpen} onClick={() => setImportMenuOpen((open) => !open)}>
-                <BoxIcon size={15} />
-              </button>
-            </div>
-            {importMenuOpen ? (
-              <>
-                <button type="button" className="menu-dismiss" aria-label="关闭导入菜单" onClick={() => setImportMenuOpen(false)} />
-                <div className="import-menu">
-                  <button type="button" onClick={() => { setImportMenuOpen(false); void importGguf() }}>
-                    <BoxIcon size={15} />
-                    <span><strong>GGUF 文件</strong><small>选择单个 .gguf 模型</small></span>
-                  </button>
-                  <button type="button" onClick={() => { setImportMenuOpen(false); void importMlx() }}>
-                    <FolderIcon size={15} />
-                    <span><strong>MLX 目录</strong><small>选择完整模型文件夹</small></span>
-                  </button>
-                </div>
-              </>
-            ) : null}
-          </div>
+    <PageFrame
+      title="模型库"
+      desc="连接服务、管理本地模型文件，或从仓库解析下载。所有模型都留在本机。"
+      className="page--models"
+      actions={
+        <div className="models-add">
+          <Button size="sm" variant="primary" onClick={() => openEditor()}>
+            <PlusIcon size={14} />
+            添加服务
+          </Button>
         </div>
+      }
+    >
 
-        <div className="models-nav" role="tablist" aria-label="模型来源">
-          <button type="button" role="tab" aria-selected={tab === 'providers'} className={`models-nav__tab${tab === 'providers' ? ' models-nav__tab--active' : ''}`} onClick={() => setTab('providers')}>
-            <ServerIcon size={15} />
-            <span>服务模型</span>
-            {visibleProviders.length > 0 ? <small>{visibleProviders.length}</small> : null}
-          </button>
-          <button type="button" role="tab" aria-selected={tab === 'local'} className={`models-nav__tab${tab === 'local' ? ' models-nav__tab--active' : ''}`} onClick={() => setTab('local')}>
-            <BoxIcon size={15} />
-            <span>本地文件</span>
-            {local.length > 0 ? <small>{local.length}</small> : null}
-          </button>
-          <button type="button" role="tab" aria-selected={tab === 'discover'} className={`models-nav__tab${tab === 'discover' ? ' models-nav__tab--active' : ''}`} onClick={() => setTab('discover')}>
-            <SearchIcon size={15} />
-            <span>发现</span>
-          </button>
-          <button type="button" role="tab" aria-selected={tab === 'resolve'} className={`models-nav__tab${tab === 'resolve' ? ' models-nav__tab--active' : ''}`} onClick={() => setTab('resolve')}>
-            <DownloadIcon size={15} />
-            <span>解析下载</span>
-          </button>
+        <div className="models-toolbar">
+          <div className="models-toolbar__left">
+            <SegmentedTabs<Tab> items={tabItems} value={tab} onChange={setTab} ariaLabel="模型来源" />
+          </div>
+          {tab !== 'resolve' ? (
+            <div className="models-toolbar__right">
+              <label className="search-field">
+                <SearchIcon size={14} />
+                <input
+                  value={toolbarSearch.value}
+                  placeholder={toolbarSearch.placeholder}
+                  aria-label={toolbarSearch.label}
+                  onChange={(event) => toolbarSearch.set(event.target.value)}
+                  onKeyDown={(event) => { if (event.key === 'Enter' && toolbarSearch.submit) toolbarSearch.submit() }}
+                />
+                {toolbarSearch.value ? (
+                  <button type="button" className="search-clear" aria-label="清空搜索" onClick={() => toolbarSearch.set('')}>
+                    <XIcon size={12} />
+                  </button>
+                ) : null}
+              </label>
+            </div>
+          ) : null}
         </div>
 
 
@@ -1284,15 +1348,8 @@ export function ModelsView() {
           <section className="models-section" aria-labelledby="provider-section-title">
             <div className="models-section__head">
               <div>
-                <h2 id="provider-section-title">我的服务</h2>
-                <p>只显示已添加、已安装或正在运行的服务。</p>
-              </div>
-              <div className="models-section__tools">
-                <label className="search-field models-search">
-                  <SearchIcon size={13} />
-                  <input value={providerQuery} onChange={(event) => setProviderQuery(event.target.value)} placeholder="查找服务" aria-label="查找服务" />
-                </label>
-                <Button size="sm" variant="ghost" onClick={() => openEditor()}><PlusIcon size={13} />添加</Button>
+                <h2 id="provider-section-title">已连接的服务</h2>
+                <p>点击展开查看服务内的模型，或用主按钮启动 / 停止。</p>
               </div>
             </div>
 
@@ -1317,31 +1374,6 @@ export function ModelsView() {
               </div>
             )}
 
-            {/* 没有任何服务在运行时，页面下半部会完全空着。此时给出可执行的三条下一步，
-                而不是让用户面对空白（对标成熟产品的空态引导）。 */}
-            {!providerQuery && filteredProviders.length > 0 && !visibleProviders.some((provider) => providerStatusById[provider.id]?.running) ? (
-              <section className="models-guide" aria-labelledby="models-guide-title">
-                <h3 id="models-guide-title">还没有服务在运行</h3>
-                <p>连接一个服务后即可读取并加载其中的模型。三种方式任选其一：</p>
-                <div className="models-guide__grid">
-                  <button type="button" className="models-guide__card" onClick={() => openEditor()}>
-                    <span className="models-guide__icon"><PlusIcon size={16} /></span>
-                    <strong>添加服务</strong>
-                    <small>接入 Ollama、LM Studio 或任意 OpenAI 兼容接口。</small>
-                  </button>
-                  <button type="button" className="models-guide__card" onClick={() => setTab('local')}>
-                    <span className="models-guide__icon"><FolderIcon size={16} /></span>
-                    <strong>导入本机模型</strong>
-                    <small>已有 GGUF / MLX 文件？扫描或导入即可直接加载。</small>
-                  </button>
-                  <button type="button" className="models-guide__card" onClick={() => setTab('discover')}>
-                    <span className="models-guide__icon"><DownloadIcon size={16} /></span>
-                    <strong>浏览并下载模型</strong>
-                    <small>从模型仓库直接下载到本机，无需先连接服务。</small>
-                  </button>
-                </div>
-              </section>
-            ) : null}
           </section>
         ) : null}
 
@@ -1350,18 +1382,60 @@ export function ModelsView() {
             <div className="models-section__head">
               <div>
                 <h2 id="local-section-title">本机模型</h2>
-                <p>{local.length > 0 ? `${local.length} 个模型可用 · 可用内存约 ${usableGb.toFixed(1)} GB` : '扫描模型目录，或直接导入已有文件。'}</p>
+                <p>{local.length > 0 ? `可直接在对话里加载运行 · 可用内存约 ${usableGb.toFixed(1)} GB` : '扫描模型目录，或直接导入已有文件。'}</p>
               </div>
               <div className="models-section__tools">
-                {local.length > 0 ? (
-                  <label className="search-field models-search">
-                    <SearchIcon size={13} />
-                    <input value={localModelQuery} onChange={(event) => setLocalModelQuery(event.target.value)} placeholder="筛选模型" aria-label="筛选本地模型" />
-                  </label>
-                ) : null}
+                <div className="models-add">
+                  <Button size="sm" variant="outline" aria-expanded={importMenuOpen} onClick={() => setImportMenuOpen((open) => !open)}>
+                    <PlusIcon size={13} />
+                    <span className="models-add__import-text">导入本地文件</span>
+                  </Button>
+                  {importMenuOpen ? (
+                    <>
+                      <button type="button" className="menu-dismiss" aria-label="关闭导入菜单" onClick={() => setImportMenuOpen(false)} />
+                      <div className="import-menu">
+                        <button type="button" onClick={() => { setImportMenuOpen(false); void importGguf() }}>
+                          <BoxIcon size={15} />
+                          <span><strong>GGUF 文件</strong><small>选择单个 .gguf 模型</small></span>
+                        </button>
+                        <button type="button" onClick={() => { setImportMenuOpen(false); void importMlx() }}>
+                          <FolderIcon size={15} />
+                          <span><strong>MLX 目录</strong><small>选择完整模型文件夹</small></span>
+                        </button>
+                      </div>
+                    </>
+                  ) : null}
+                </div>
                 <Button size="sm" variant="ghost" onClick={() => void scan()} loading={loading}><RefreshIcon size={13} />扫描</Button>
               </div>
             </div>
+            {local.length > 0 ? (
+              <>
+                <div className="models-filter-row">
+                  <SegmentedTabs<LocalFormat>
+                    items={[
+                      { key: 'all', label: '全部', count: local.length },
+                      { key: 'gguf', label: 'GGUF', count: local.filter((m) => m.format === 'gguf').length || null },
+                      { key: 'safetensors', label: 'Safetensors', count: local.filter((m) => m.format === 'safetensors').length || null },
+                      { key: 'mlx', label: 'MLX', count: local.filter((m) => m.format === 'mlx').length || null },
+                      { key: 'onnx', label: 'ONNX', count: local.filter((m) => m.format === 'onnx').length || null },
+                    ]}
+                    value={localFormat}
+                    onChange={setLocalFormat}
+                    variant="subtle"
+                    size="sm"
+                    ariaLabel="按格式筛选本地模型"
+                  />
+                  <span className="models-toolbar__right" style={{ marginLeft: 'auto' }}>
+                    <span className="models-summary">
+                      <span><strong>{filteredLocal.length}</strong> 个文件</span>
+                      <i className="models-summary__sep" />
+                      <span>占用 <strong>{formatBytes(localTotalBytes)}</strong></span>
+                    </span>
+                  </span>
+                </div>
+              </>
+            ) : null}
             {local.length === 0 ? (
               <EmptyState
                 icon={<BoxIcon size={20} />}
@@ -1373,90 +1447,91 @@ export function ModelsView() {
               <EmptyState icon={<SearchIcon size={20} />} title="没有匹配的模型" description="换个关键词再试试。" action={<Button variant="outline" onClick={() => setLocalModelQuery('')}>清除筛选</Button>} />
             ) : (
               <div className="model-grid">
-                {filteredLocal.map((model) => (
-                  <div key={model.id} className={`model-card-item${model.id === activeId ? ' model-card-item--active' : ''}`}>
-                    <div className="model-card-item__head">
-                      <div className="model-card-item__name" title={model.name}>{baseModelName(model.name, model.quant)}</div>
-                      {model.id === activeId ? <Badge tone="success">使用中</Badge> : null}
-                    </div>
-                    <div className="model-card-item__meta">
-                      <Badge>{model.format.toUpperCase()}</Badge>
-                      {model.quant ? <Badge>{model.quant}</Badge> : null}
-                      {model.paramsB ? <Badge>{model.paramsB}B</Badge> : null}
-                      {model.hasProjector ? <Badge tone="accent">含视觉投影</Badge> : null}
-                      {(() => {
-                        const profile = profiles[model.id]
-                        if (!profile) return null
-                        return (
+                {filteredLocal.map((model) => {
+                  const profile = profiles[model.id]
+                  const open = !!localOpen[model.id]
+                  const active = model.id === activeId
+                  return (
+                    <Pressable key={model.id} className={`model-card${active ? ' model-card--active' : ''}`}>
+                      {/* 头部：格式徽记 + 名称 + 使用中状态 */}
+                      <div className="model-card__head">
+                        <span className="model-card__glyph">{model.format === 'mlx' ? 'M' : 'G'}</span>
+                        <div className="model-card__ident">
+                          <div className="model-card__name" title={model.name}>{baseModelName(model.name, model.quant)}</div>
+                          <div className="model-card__repo">{model.repo ?? model.format.toUpperCase() + ' · 本地'}</div>
+                        </div>
+                        {active ? <span className="model-card__live"><span />使用中</span> : null}
+                      </div>
+
+                      {/* 规格：参数 / 量化 / 格式 / 大小，四格平铺 */}
+                      <div className="model-card__specs">
+                        <div><strong>{model.paramsB ? `${model.paramsB}B` : '—'}</strong><small>参数</small></div>
+                        <div><strong>{model.quant ?? '—'}</strong><small>量化</small></div>
+                        <div><strong>{model.format.toUpperCase()}</strong><small>格式</small></div>
+                        <div><strong>{formatBytes(model.sizeBytes)}</strong><small>大小</small></div>
+                      </div>
+
+                      {/* 能力标签：一眼可见，不再藏进详情 */}
+                      <div className="model-card__tags">
+                        {active ? <span className="tag tag--success">运行中</span> : null}
+                        {model.hasProjector ? <span className="tag">视觉投影</span> : null}
+                        {profile ? (
                           <>
-                            {profile.mtp ? (
-                              <Badge tone="accent" title="同目录含 MTP / 草稿权重，加载时自动启用投机解码">
-                                MTP 加速
-                              </Badge>
-                            ) : null}
-                            {profile.vision && !model.hasProjector ? (
-                              <Badge tone="accent" title="已检测到视觉投影，可识别图片">视觉</Badge>
-                            ) : null}
-                            {profile.tools === true ? (
-                              <Badge tone="success" title="最近一次加载实测支持工具调用">工具调用</Badge>
-                            ) : profile.tools === false ? (
-                              <Badge tone="warning" title="最近一次实测不支持工具调用">无工具调用</Badge>
-                            ) : (
-                              <Badge tone="neutral" title="工具能力需要加载一次后实测，静态文件无法判断">工具未实测</Badge>
-                            )}
+                            {profile.mtp ? <span className="tag">MTP 加速</span> : null}
+                            {profile.tools === true ? <span className="tag tag--success">工具调用</span> : null}
+                            {profile.tools === false ? <span className="tag tag--warn">无工具调用</span> : null}
                             {profile.fitScore > 0 ? (
-                              <Badge tone={fitTone[profile.fitLevel] ?? 'neutral'} title={profile.fitDetail}>
-                                适配 {profile.fitScore} · {profile.fitLabel}
-                              </Badge>
+                              <span className="tag" title={profile.fitDetail}>适配 {profile.fitLabel}</span>
                             ) : null}
-                            {profile.recommendedQuant ? (
-                              <Badge
-                                tone="warning"
-                                title={`按本机可用内存 ${usableGb.toFixed(1)}GB 更合适的量化：${profile.recommendedQuant}`}
-                              >
-                                建议 {profile.recommendedQuant}
-                              </Badge>
-                            ) : null}
+                            {profile.recommendedQuant ? <span className="tag tag--warn">建议 {profile.recommendedQuant}</span> : null}
                           </>
-                        )
-                      })()}
-                      {model.id === activeId && activeCtx ? (
-                        <Badge tone="accent">上下文 {formatCtxLabel(activeCtx)}</Badge>
-                      ) : null}
-                      {model.id === activeId && activeCtxLimit ? (
-                        <Badge tone="accent">上限 {formatCtxLabel(activeCtxLimit)}</Badge>
-                      ) : null}
-                      <Badge>{formatBytes(model.sizeBytes)}</Badge>
-                    </div>
-                    <div className="model-card-item__path" title={model.path ?? ''}>{model.path ?? '—'}</div>
-                    <div className="model-card-item__actions">
-                      <Button
-                        size="sm"
-                        variant={model.id === activeId ? 'subtle' : 'primary'}
-                        loading={busyId === model.id}
-                        /* 加载中禁用一切模型按钮：既防同一模型二次点击，也防抢占式连点 */
-                        disabled={busyId !== null}
-                        onClick={() => openLoad(model)}
-                      >
-                        {model.id === activeId ? '重新加载' : '加载'}
-                      </Button>
-                      {modelOriginUrl(model) ? (
+                        ) : !active ? <span className="tag tag--muted">工具能力未实测</span> : null}
+                      </div>
+
+                      {/* 底部：加载主操作 + 详情展开 */}
+                      <div className="model-card__foot">
                         <Button
                           size="sm"
-                          variant="ghost"
-                          title={`复制来源链接：${modelOriginUrl(model)}`}
-                          onClick={() => copyLink(modelOriginUrl(model), '来源链接')}
+                          variant={active ? 'subtle' : 'primary'}
+                          loading={busyId === model.id}
+                          /* 加载中禁用一切模型按钮：既防同一模型二次点击，也防抢占式连点 */
+                          disabled={busyId !== null}
+                          onClick={() => openLoad(model)}
                         >
-                          <CopyIcon size={12} />复制链接
+                          {active ? '重新加载' : '加载模型'}
                         </Button>
+                        <button
+                          type="button"
+                          className="model-card__more"
+                          aria-expanded={open}
+                          aria-label={`${model.name} 详情与操作`}
+                          onClick={() => setLocalOpen((prev) => ({ ...prev, [model.id]: !prev[model.id] }))}
+                        >
+                          详情 <ChevronRightIcon size={13} />
+                        </button>
+                      </div>
+
+                      {/* 展开：路径与文件操作 */}
+                      {open ? (
+                        <div className="model-card__detail">
+                          <div className="model-card-item__path" title={model.path ?? ''}>{model.path ?? '—'}</div>
+                          {active && activeCtx ? <div className="model-card__ctx">上下文 {formatCtxLabel(activeCtx)}{activeCtxLimit ? ` · 上限 ${formatCtxLabel(activeCtxLimit)}` : ''}</div> : null}
+                          <div className="model-card-item__actions">
+                            {modelOriginUrl(model) ? (
+                              <Button size="sm" variant="ghost" title={`复制来源链接：${modelOriginUrl(model)}`} onClick={() => copyLink(modelOriginUrl(model), '来源链接')}>
+                                <CopyIcon size={12} />复制链接
+                              </Button>
+                            ) : null}
+                            <Button size="sm" variant="ghost" onClick={() => void ipc.revealModel(model.id).catch((error) => toast('error', errorMessage(error)))}>
+                              <FolderIcon size={12} />定位
+                            </Button>
+                            <Button size="sm" variant="ghost" aria-label={`删除 ${model.name}`} onClick={() => setPendingDelete(model)}><TrashIcon size={12} /></Button>
+                          </div>
+                        </div>
                       ) : null}
-                      <Button size="sm" variant="ghost" onClick={() => void ipc.revealModel(model.id).catch((error) => toast('error', errorMessage(error)))}>
-                        <FolderIcon size={12} />定位
-                      </Button>
-                      <Button size="sm" variant="ghost" aria-label={`删除 ${model.name}`} onClick={() => setPendingDelete(model)}><TrashIcon size={12} /></Button>
-                    </div>
-                  </div>
-                ))}
+                    </Pressable>
+                  )
+                })}
               </div>
             )}
           </section>
@@ -1465,17 +1540,42 @@ export function ModelsView() {
         {tab === 'discover' ? (
           <div className="download-center">
             <div className="online-search">
-              <div className="online-search__bar">
-                <label className="search-field">
-                  <SearchIcon size={13} />
-                  <input
-                    value={onlineInput}
-                    placeholder="搜索模型，例如 Qwen2.5 7B、Llama、Gemma…"
-                    aria-label="在线搜索模型"
-                    onChange={(event) => setOnlineInput(event.target.value)}
-                    onKeyDown={(event) => { if (event.key === 'Enter') void searchOnline(onlineInput) }}
+              <div className="discover-filters">
+                <div className="discover-filters__group">
+                  <span className="discover-filters__label">用途</span>
+                  <SegmentedTabs<DiscoverCategory>
+                    items={[
+                      { key: 'all', label: '推荐' },
+                      { key: 'chat', label: '对话' },
+                      { key: 'code', label: '编程' },
+                      { key: 'vision', label: '视觉' },
+                      { key: 'light', label: '轻量' },
+                    ]}
+                    value={discoverCategory}
+                    onChange={setDiscoverCategory}
+                    variant="subtle"
+                    size="sm"
+                    ariaLabel="按用途筛选"
                   />
-                </label>
+                </div>
+                <div className="discover-filters__group">
+                  <span className="discover-filters__label">规模</span>
+                  <SegmentedTabs<DiscoverScale>
+                    items={[
+                      { key: 'all', label: '不限' },
+                      { key: 'small', label: '≤ 4B' },
+                      { key: 'medium', label: '4–14B' },
+                      { key: 'large', label: '> 14B' },
+                    ]}
+                    value={discoverScale}
+                    onChange={setDiscoverScale}
+                    variant="subtle"
+                    size="sm"
+                    ariaLabel="按规模筛选"
+                  />
+                </div>
+              </div>
+              <div className="online-search__bar">
                 <div className="source-switch" role="group" aria-label="搜索来源">
                   {([
                     { id: 'both', label: '全部' },
@@ -2073,55 +2173,61 @@ export function ModelsView() {
                   : '从 Hugging Face 与 ModelScope 公开目录实时搜索，可一键下载到本地。不需要账号，网络不通时自动尝试镜像。'}
               />
             ) : (
-              /* 单列行式：名称完整展示（可折行），repo/meta/操作各占一行且禁止换行。
-                 旧的窄网格卡在大名称下全线折行，已废弃。 */
-              <div className="online-list">
-                {visibleOnline.map((model) => (
-                  <div key={model.id} className="online-item">
-                    <div className="online-item__main">
-                      <div className="online-item__title">
-                        <strong className="online-item__name">{model.name}</strong>
+              /* 多列卡片网格：名称 / 简介 / 推荐版本与大小 / 本机硬件适配提示 / 下载状态。
+                 分类与规模筛选由顶部 SegmentedTabs 控制，筛选后的结果在此成网格展示。 */
+              <div className="discover-grid">
+                {visibleOnline.map((model) => {
+                  const fit = hardwareFit(model.paramsB, usableGb)
+                  const isDone = downloaded(model.file)
+                  return (
+                    <Pressable key={model.id} className="discover-card">
+                      <div className="discover-card__head">
+                        <div className="discover-card__name" title={model.name}>{model.name}</div>
                         <Badge tone={model.source === 'hf' ? 'accent' : 'success'}>{model.source === 'hf' ? 'HF' : 'MS'}</Badge>
-                        {downloaded(model.file) ? <Badge tone="success"><CheckIcon size={11} />已下载</Badge> : null}
-                        {model.paramsB ? <Badge>{model.paramsB}B</Badge> : null}
                       </div>
-                      <div className="online-item__sub">
-                        <span className="online-item__repo mono" title={model.repo}>{model.repo}</span>
-                        <span className="online-item__facts">
-                          {model.downloads !== null ? <span>↓ {formatCompact(model.downloads)}</span> : null}
-                          {model.likes !== null ? <span>♥ {model.likes}</span> : null}
-                          {model.updatedAt ? <span>更新 {model.updatedAt.slice(0, 10)}</span> : null}
-                        </span>
+                      <div className="discover-card__desc">{model.tags.filter((t) => !/^conversational|text-generation|gguf$/i.test(t)).slice(0, 3).join(' · ') || '公开模型仓库，可解析后按需下载。'}</div>
+                      <div className="discover-card__meta">
+                        {model.paramsB ? <Badge>{model.paramsB}B 参数</Badge> : null}
+                        {model.file ? <Badge title={model.file}>推荐 {model.file.length > 22 ? `…${model.file.slice(-22)}` : model.file}</Badge> : null}
+                        {model.downloads !== null ? <Badge tone="neutral">↓ {formatCompact(model.downloads)}</Badge> : null}
+                        {isDone ? <Badge tone="success"><CheckIcon size={11} />已下载</Badge> : null}
                       </div>
-                    </div>
-                    <div className="online-item__actions">
-                      <button
-                        type="button"
-                        className="catalog-card__iconbtn"
-                        title="在浏览器打开源页面"
-                        aria-label="在浏览器打开源页面"
-                        onClick={() => void ipc.openExternal(canonicalRepoUrl(model.repo, model.source) ?? '').catch((error) => toast('error', `打开页面失败：${errorMessage(error)}`))}
-                      >
-                        <ArrowRightIcon size={13} />
-                      </button>
-                      <button
-                        type="button"
-                        className="catalog-card__iconbtn"
-                        title="复制仓库地址"
-                        aria-label="复制仓库地址"
-                        onClick={() => copyLink(canonicalRepoUrl(model.repo, model.source), '仓库地址')}
-                      >
-                        <CopyIcon size={13} />
-                      </button>
-                      <Button size="sm" variant="ghost" onClick={() => setOnlineDetail(model)}>详情</Button>
-                      {downloaded(model.file) ? null : (
-                        <Button size="sm" variant="primary" onClick={() => openLinkResolve(canonicalRepoUrl(model.repo, model.source) ?? '')}>
-                          <DownloadIcon size={12} />获取模型
-                        </Button>
-                      )}
-                    </div>
-                  </div>
-                ))}
+                      <div className="discover-card__fit" title={fit.detail}>
+                        <CpuIcon size={13} />
+                        <span>本机适配 <b>{fit.label}</b> · {fit.detail}</span>
+                      </div>
+                      <div className="discover-card__foot">
+                        <span className="discover-card__repo mono truncate" title={model.repo}>{model.repo}</span>
+                        <div className="online-item__actions">
+                          <button
+                            type="button"
+                            className="catalog-card__iconbtn"
+                            title="在浏览器打开源页面"
+                            aria-label="在浏览器打开源页面"
+                            onClick={() => void ipc.openExternal(canonicalRepoUrl(model.repo, model.source) ?? '').catch((error) => toast('error', `打开页面失败：${errorMessage(error)}`))}
+                          >
+                            <ArrowRightIcon size={13} />
+                          </button>
+                          <button
+                            type="button"
+                            className="catalog-card__iconbtn"
+                            title="复制仓库地址"
+                            aria-label="复制仓库地址"
+                            onClick={() => copyLink(canonicalRepoUrl(model.repo, model.source), '仓库地址')}
+                          >
+                            <CopyIcon size={13} />
+                          </button>
+                          <Button size="sm" variant="ghost" onClick={() => setOnlineDetail(model)}>详情</Button>
+                          {!isDone ? (
+                            <Button size="sm" variant="primary" onClick={() => openLinkResolve(canonicalRepoUrl(model.repo, model.source) ?? '')}>
+                              <DownloadIcon size={12} />获取
+                            </Button>
+                          ) : null}
+                        </div>
+                      </div>
+                    </Pressable>
+                  )
+                })}
               </div>
             )}
 
@@ -2143,7 +2249,7 @@ export function ModelsView() {
                 <div className="view__section-title">精选目录</div>
                 <div className="model-grid">
                   {catalog.map((model) => (
-                    <div key={model.id} className={`catalog-card${model.id === recommendedId ? ' catalog-card--recommended' : ''}`}>
+                    <Pressable key={model.id} className={`catalog-card${model.id === recommendedId ? ' catalog-card--recommended' : ''}`}>
                       <div className="catalog-card__head">
                         <div className="catalog-card__name">{model.name}</div>
                         {model.id === recommendedId ? <Badge tone="accent">推荐</Badge> : null}
@@ -2160,7 +2266,7 @@ export function ModelsView() {
                           <Button size="sm" variant="primary" loading={activeDownloadFiles.has(model.file)} onClick={() => downloadCatalog(model)}><DownloadIcon size={12} />下载</Button>
                         )}
                       </div>
-                    </div>
+                    </Pressable>
                   ))}
                 </div>
               </div>
@@ -2176,7 +2282,6 @@ export function ModelsView() {
           ) : null}
           </>
         ) : null}
-      </div>
 
       <Dialog
         open={loadTarget !== null}
@@ -2343,7 +2448,7 @@ export function ModelsView() {
         confirmText="删除"
         onConfirm={() => { if (pendingDelete) void removeModel(pendingDelete) }}
       />
-    </div>
+    </PageFrame>
   )
 }
 
@@ -2398,7 +2503,7 @@ function ProviderCard({
         ) : null}
       </div>
 
-      {expanded ? (
+      <AnimatedPresence show={expanded} preset="reveal">
         <div className="provider-row__body" id={panelId}>
           <div className="provider-row__details">
             <span className="mono" title={config.baseUrl}>{config.baseUrl}</span>
@@ -2473,7 +2578,7 @@ function ProviderCard({
             )}
           </div>
         </div>
-      ) : null}
+      </AnimatedPresence>
 
       <ConfirmDialog
         open={confirmDelete}

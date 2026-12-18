@@ -246,8 +246,9 @@ pub async fn runtime_llamacpp_versions(
 pub async fn runtime_versions(
     state: State<'_, AppState>,
     id: String,
+    force: Option<bool>,
 ) -> AppResult<Vec<RuntimeVersionOption>> {
-    Ok(registry::runtime_versions(&state.http, &id).await)
+    Ok(registry::runtime_versions(&state.http, &id, force.unwrap_or(false)).await)
 }
 
 /// 手动安装 / 升级运行时。version 为空表示使用配置里的默认版本。

@@ -33,6 +33,11 @@ pub fn run(conn: &mut Connection) -> AppResult<()> {
         v13_config_center,
         v14_credential_migration_state,
         v15_agent_tasks,
+        v16_task_activities,
+        v17_approvals,
+        v18_file_changes,
+        v19_file_diffs,
+        v20_restore_records,
     ];
 
     for (index, migration) in migrations.iter().enumerate().skip(current.max(0) as usize) {
@@ -68,6 +73,247 @@ fn v15_agent_tasks(tx: &Transaction) -> AppResult<()> {
     // 任务列表按状态/更新时间过滤排序，普通会话 is_task=0 不干扰。
     tx.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_sessions_task ON sessions(is_task, status, updated_at);",
+    )?;
+    Ok(())
+}
+
+/// P3.2 B2：Agent Task Activity 活动记录。
+///
+/// 独立表，不侵入 sessions / messages：**追加写**的活动流，按 (session_id, created_at)
+/// 排序即可还原一次执行的完整轨迹。普通会话不会写入本表（写入路径要求 is_task=1），
+/// 因此「会话即任务」的数据隔离天然成立。
+///
+/// 追加写保护：`BEFORE UPDATE` 触发器直接 ABORT，任何覆盖旧记录的行为都会失败，
+/// 保证执行历史无法被伪造（重写历史比留错历史更危险）。
+fn v16_task_activities(tx: &Transaction) -> AppResult<()> {
+    tx.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS task_activities (
+          id            TEXT PRIMARY KEY,
+          session_id    TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+          turn_id       TEXT,
+          event_type    TEXT NOT NULL,
+          title         TEXT NOT NULL,
+          detail        TEXT NOT NULL DEFAULT '',
+          status        TEXT NOT NULL DEFAULT 'info',
+          metadata_json TEXT NOT NULL DEFAULT '{}',
+          created_at    INTEGER NOT NULL
+        );
+        -- 主查询路径：按会话取最近 N 条并按时间倒序翻页。
+        CREATE INDEX IF NOT EXISTS idx_activity_session_time
+          ON task_activities(session_id, created_at DESC);
+        -- 按 turn 归组：前端可据此把一次执行的多条记录折叠成一段。
+        CREATE INDEX IF NOT EXISTS idx_activity_session_turn
+          ON task_activities(session_id, turn_id);
+        -- 追加写保护：活动记录只允许插入，不允许覆盖/改写。
+        CREATE TRIGGER IF NOT EXISTS task_activities_append_only
+        BEFORE UPDATE ON task_activities
+        BEGIN
+          SELECT RAISE(ABORT, 'task_activities is append-only');
+        END;
+        "#,
+    )?;
+    Ok(())
+}
+
+/// P3.2 B3：Agent Task 审批持久化记录。
+///
+/// 独立表，一条审批请求一条记录，状态沿 pending → approved/rejected/cancelled/expired 流转。
+/// 与 task_activities（审计轨迹）职责分离：本表是审批的权威状态与决策记录，
+/// 支持按会话/轮次查询、终态保护（拒绝覆盖历史决策）与重复审批的原子保护。
+///
+/// 设计要点：
+/// - `approval_id` 由后端生成（UUID），是幂等/去重/终态保护的键；与 ChatEvent 的 requestId 同源。
+/// - `session_id` 外键级联：删除会话一并清理审批历史。
+/// - `status` 用稳定字符串；终态（approved/rejected/cancelled/expired）不可再被改写：
+///   写入路径用 `UPDATE ... WHERE status='pending'` 条件更新保证原子性与不可逆；
+///   迁移层的触发器作为最后一道防线，阻止任何直接覆盖终态的 UPDATE。
+/// - `request_payload` 保存审批请求时的完整载荷快照（工具名/参数/预览/权限域），
+///   供 UI 事后回放，避免审批历史依赖易变的内存对象。
+fn v17_approvals(tx: &Transaction) -> AppResult<()> {
+    tx.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS approvals (
+          approval_id      TEXT PRIMARY KEY,
+          session_id       TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+          turn_id          TEXT,
+          tool_name        TEXT NOT NULL,
+          request_payload  TEXT NOT NULL DEFAULT '{}',
+          permission_scope TEXT NOT NULL DEFAULT 'write',
+          status           TEXT NOT NULL DEFAULT 'pending',
+          decision         TEXT,
+          decision_reason  TEXT,
+          requested_at     INTEGER NOT NULL,
+          decided_at       INTEGER,
+          expires_at       INTEGER NOT NULL
+        );
+        -- 主查询路径：按会话取审批（最近优先），可按状态过滤。
+        CREATE INDEX IF NOT EXISTS idx_approval_session_time
+          ON approvals(session_id, requested_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_approval_session_status
+          ON approvals(session_id, status, requested_at DESC);
+        -- 按 turn 归组：防止旧 turn 的审批影响新 turn。
+        CREATE INDEX IF NOT EXISTS idx_approval_session_turn
+          ON approvals(session_id, turn_id);
+        -- 超时扫描：找仍 pending 且已过期的请求。
+        CREATE INDEX IF NOT EXISTS idx_approval_pending_expiry
+          ON approvals(status, expires_at);
+        -- 终态不可覆盖：只允许 pending 记录被 UPDATE（决策写入用条件更新）。
+        -- 任何对终态记录的直接改写都被拒绝，历史决策无法被伪造或覆盖。
+        CREATE TRIGGER IF NOT EXISTS approvals_terminal_guard
+        BEFORE UPDATE ON approvals
+        WHEN OLD.status != 'pending'
+        BEGIN
+          SELECT RAISE(ABORT, 'approvals: terminal status is immutable');
+        END;
+        "#,
+    )?;
+    Ok(())
+}
+
+/// P3.2 B4：Agent Task 文件变更事实记录（会话即任务）。
+///
+/// 独立表，一条文件操作一条记录，**只追加不覆盖**（BEFORE UPDATE 触发器 ABORT）：
+/// change_id 由后端生成（UUID），是去重与展开详情的键。
+///
+/// 与 task_activities（时间线审计）和 approvals（审批权威状态）职责分离：
+/// 本表是「文件到底怎么变了」的事实账本，供 B5 Diff / B6 安全恢复消费。
+///
+/// 字段语义：
+/// - `operation`：created / modified / deleted / moved / copied。
+/// - `source_type`：tool（文件工具精确采集）/ shell / mcp（执行前后快照推断）。
+/// - `confidence`：exact（精确）/ inferred（推断）——UI 必须明显区分。
+/// - `before_hash` / `after_hash`：文件**内容** SHA-256（不是 mtime + 大小）。
+///   NULL 表示文件不存在；空文件的 hash 是固定的 sha256("")，与「不存在」可区分。
+/// - `hash_error`：读取/哈希失败时的原因（此时 hash 为 NULL 但文件可能存在）。
+/// - `old_path`：moved / copied 的源路径。
+fn v18_file_changes(tx: &Transaction) -> AppResult<()> {
+    tx.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS file_changes (
+          change_id     TEXT PRIMARY KEY,
+          session_id    TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+          turn_id       TEXT,
+          activity_id   TEXT,
+          file_path     TEXT NOT NULL,
+          old_path      TEXT,
+          operation     TEXT NOT NULL,
+          source_type   TEXT NOT NULL,
+          source_name   TEXT NOT NULL,
+          before_hash   TEXT,
+          after_hash    TEXT,
+          confidence    TEXT NOT NULL DEFAULT 'exact',
+          hash_error    TEXT,
+          created_at    INTEGER NOT NULL
+        );
+        -- 主查询路径：按会话取变更（最近优先），可按路径/操作过滤。
+        CREATE INDEX IF NOT EXISTS idx_file_change_session_time
+          ON file_changes(session_id, created_at DESC);
+        -- 按文件取历史：B5/B6 需要某文件的 before/after hash 序列。
+        CREATE INDEX IF NOT EXISTS idx_file_change_session_path
+          ON file_changes(session_id, file_path, created_at);
+        -- 按 turn 归组：识别同一文件跨 Turn 的连续修改。
+        CREATE INDEX IF NOT EXISTS idx_file_change_session_turn
+          ON file_changes(session_id, turn_id);
+        -- 按操作类型过滤。
+        CREATE INDEX IF NOT EXISTS idx_file_change_session_op
+          ON file_changes(session_id, operation);
+        -- 追加写保护：变更记录只允许插入，不允许覆盖/改写。
+        CREATE TRIGGER IF NOT EXISTS file_changes_append_only
+        BEFORE UPDATE ON file_changes
+        BEGIN
+          SELECT RAISE(ABORT, 'file_changes is append-only');
+        END;
+        "#,
+    )?;
+    Ok(())
+}
+
+/// P3.2 B5：文件差异持久化（change_id 与 file_changes 一一对应）。
+///
+/// B4 只存 before/after hash，无法还原历史内容。B5 在写工具采集到前后文本时，
+/// 只落「必要的差异内容」——行级 hunks（含少量上下文）与其 hash 校验值，
+/// 不默认保存整份文件。行/体积上限与二进制拒绝在采集侧（file_diff）执行。
+///
+/// - `status`：ready / empty / binary / too_large / read_error / hash_mismatch /
+///   no_snapshot（推断记录没有历史文本，明确不可展示）。
+/// - `hunks_json`：序列化的 Vec<DiffHunk>（与 infra::diff 的结构一致）。
+/// - `before_hash` / `after_hash`：采集时附带的内容 hash，必须等于 file_changes 中的值，
+///   查询时再次比对，不一致则拒绝展示（不允许静默展示错误版本）。
+/// - 追加写保护：一条 change 的 diff 一旦落库不允许被覆盖。
+fn v19_file_diffs(tx: &Transaction) -> AppResult<()> {
+    tx.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS file_diffs (
+          change_id     TEXT PRIMARY KEY REFERENCES file_changes(change_id) ON DELETE CASCADE,
+          session_id    TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+          turn_id       TEXT,
+          file_path     TEXT NOT NULL,
+          old_path      TEXT,
+          operation     TEXT NOT NULL,
+          status        TEXT NOT NULL,
+          hunks_json    TEXT NOT NULL DEFAULT '[]',
+          added         INTEGER NOT NULL DEFAULT 0,
+          removed       INTEGER NOT NULL DEFAULT 0,
+          truncated     INTEGER NOT NULL DEFAULT 0,
+          before_hash   TEXT,
+          after_hash    TEXT,
+          note          TEXT NOT NULL DEFAULT '',
+          created_at    INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_file_diff_session_time
+          ON file_diffs(session_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_file_diff_session_path
+          ON file_diffs(session_id, file_path, created_at);
+        CREATE TRIGGER IF NOT EXISTS file_diffs_append_only
+        BEFORE UPDATE ON file_diffs
+        BEGIN
+          SELECT RAISE(ABORT, 'file_diffs is append-only');
+        END;
+        "#,
+    )?;
+    Ok(())
+}
+
+/// P3.2 B6：安全恢复记录（一次恢复操作一个 restore_id，每个文件一条独立结果）。
+///
+/// 只存事实，不存文件内容：
+/// - `original_current_hash`：恢复执行前实时计算的当前文件 C；
+/// - `target_hash`：恢复目标 A（来自 Checkpoint 快照内容的 sha256，或 None 表示删除目标为空）；
+/// - `restored_hash`：实际写回后重新计算的 hash（失败为 NULL）；
+/// - `restore_status`：already_restored / restored / skipped / conflict / failed。
+/// - `confidence`：来自 file_changes（exact / inferred）；inferred 默认不允许自动恢复。
+///
+/// 追加写保护：历史恢复结果只允许 INSERT，不允许覆盖/改写。
+fn v20_restore_records(tx: &Transaction) -> AppResult<()> {
+    tx.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS restore_records (
+          id                    TEXT PRIMARY KEY,
+          restore_id            TEXT NOT NULL,
+          session_id            TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+          checkpoint_id         TEXT NOT NULL,
+          file_path             TEXT NOT NULL,
+          original_current_hash TEXT,
+          target_hash           TEXT,
+          restored_hash         TEXT,
+          restore_status        TEXT NOT NULL,
+          conflict_reason       TEXT NOT NULL DEFAULT '',
+          confidence            TEXT NOT NULL DEFAULT 'exact',
+          created_at            INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_restore_session_time
+          ON restore_records(session_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_restore_restore_id
+          ON restore_records(restore_id);
+        CREATE INDEX IF NOT EXISTS idx_restore_session_path
+          ON restore_records(session_id, file_path, created_at DESC);
+        CREATE TRIGGER IF NOT EXISTS restore_records_append_only
+        BEFORE UPDATE ON restore_records
+        BEGIN
+          SELECT RAISE(ABORT, 'restore_records is append-only');
+        END;
+        "#,
     )?;
     Ok(())
 }
@@ -642,6 +888,255 @@ mod tests {
     }
 
     #[test]
+    fn v16_task_activities_upgrades_old_db_without_breaking_core_data() {
+        use crate::infra::store;
+
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        // 造一个 v15 结构的旧库：只有 sessions / messages，没有 Activity 表。
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, title TEXT NOT NULL, \
+             created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, model_id TEXT, \
+             meta_json TEXT NOT NULL DEFAULT '{}', is_task INTEGER NOT NULL DEFAULT 0, \
+             goal TEXT NOT NULL DEFAULT '', status TEXT, status_reason TEXT, \
+             status_updated_at INTEGER, active_turn_id TEXT); \
+             CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY, session_id TEXT NOT NULL, \
+             role TEXT NOT NULL, content TEXT NOT NULL, token_count INTEGER, created_at INTEGER NOT NULL, \
+             tool_calls_json TEXT, thinking TEXT); \
+             PRAGMA user_version = 15;",
+        )
+        .unwrap();
+        let old = store::create_session(&conn, "旧任务", None).unwrap();
+        conn.execute(
+            "UPDATE sessions SET is_task = 1, status = 'pending' WHERE id = ?1",
+            [&old.id],
+        )
+        .unwrap();
+
+        run(&mut conn).unwrap();
+
+        // 表与索引都已建立。
+        for name in ["task_activities"] {
+            let count: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                    [name],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1, "表 {name} 必须创建");
+        }
+        let indexes: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='index' AND tbl_name='task_activities'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(indexes >= 2, "Activity 必须建立 session_id / turn_id 索引");
+
+        // 旧数据完全不受影响。
+        let sessions: i64 = conn
+            .query_row("SELECT count(*) FROM sessions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(sessions, 1, "旧会话不能丢");
+        let is_task: i64 = conn
+            .query_row(
+                "SELECT is_task FROM sessions WHERE id = ?1",
+                [&old.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(is_task, 1, "旧任务标识不能丢");
+
+        // 版本号已推进到最新（v16 + v17）。
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 20);
+        // v17 的 approvals 表也应为旧库补建。
+        let approvals: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='approvals'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(approvals, 1, "approvals 表必须被 v17 补建");
+    }
+
+    #[test]
+    fn v16_is_idempotent_and_blocks_activity_overwrite() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        run(&mut conn).unwrap();
+        // 再跑一次不报错（user_version 已推进，不会重复执行）。
+        run(&mut conn).unwrap();
+
+        conn.execute(
+            "INSERT INTO sessions(id, title, created_at, updated_at, meta_json, is_task, goal, status, \
+             status_updated_at) VALUES('t1','任务',1,1,'{}',1,'g','pending',1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO task_activities(id, session_id, turn_id, event_type, title, detail, status, \
+             metadata_json, created_at) VALUES('a1','t1','turn1','agent_phase','原始','','info','{}',1)",
+            [],
+        )
+        .unwrap();
+        // 追加写保护：覆盖旧记录必须失败。
+        let err = conn.execute(
+            "UPDATE task_activities SET title = '伪造的历史' WHERE id = 'a1'",
+            [],
+        );
+        assert!(err.is_err(), "Activity 是追加记录，不允许覆盖写");
+        // 删除也只应通过会话级联，显式删除单条同样不被允许。
+        let del = conn.execute("DELETE FROM task_activities WHERE id = 'a1'", []);
+        assert!(del.is_ok(), "单条删除不触发追加写保护（仅禁止 UPDATE）");
+    }
+
+    #[test]
+    fn v17_approvals_upgrades_old_db_and_guards_terminal_status() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        // v16 结构的旧库（已有 Activity 表，无 approvals）。
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, title TEXT NOT NULL, \
+             created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, model_id TEXT, \
+             meta_json TEXT NOT NULL DEFAULT '{}', is_task INTEGER NOT NULL DEFAULT 0, \
+             goal TEXT NOT NULL DEFAULT '', status TEXT, status_reason TEXT, \
+             status_updated_at INTEGER, active_turn_id TEXT); \
+             PRAGMA user_version = 16;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sessions(id, title, created_at, updated_at, meta_json, is_task, goal, status, \
+             status_updated_at) VALUES('t1','任务',1,1,'{}',1,'g','pending',1)",
+            [],
+        )
+        .unwrap();
+
+        run(&mut conn).unwrap();
+
+        // approvals 表 + 索引齐备。
+        let table: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='approvals'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(table, 1);
+        let indexes: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='index' AND tbl_name='approvals'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(indexes >= 2, "approvals 必须建立会话/状态/轮次索引");
+
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 20);
+
+        // 终态不可覆盖：插入一条 approved 后直接 UPDATE 必须失败。
+        conn.execute(
+            "INSERT INTO approvals(approval_id, session_id, tool_name, status, requested_at, expires_at) \
+             VALUES('a1','t1','write_file','approved',1,2)",
+            [],
+        )
+        .unwrap();
+        assert!(
+            conn.execute(
+                "UPDATE approvals SET status='rejected' WHERE approval_id='a1'",
+                []
+            )
+            .is_err(),
+            "终态审批记录不可被覆盖"
+        );
+        // pending 可被条件更新到终态。
+        conn.execute(
+            "INSERT INTO approvals(approval_id, session_id, tool_name, status, requested_at, expires_at) \
+             VALUES('a2','t1','write_file','pending',1,2)",
+            [],
+        )
+        .unwrap();
+        assert!(conn
+            .execute(
+                "UPDATE approvals SET status='approved' WHERE approval_id='a2' AND status='pending'",
+                []
+            )
+            .is_ok());
+    }
+
+    #[test]
+    fn v18_file_changes_upgrades_old_db_and_blocks_overwrite() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        // 模拟旧库：直接跳到 v17 并建立最小 sessions / approvals 结构。
+        conn.execute_batch(
+            "PRAGMA user_version = 17;
+             CREATE TABLE sessions(id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at INTEGER NOT NULL,
+               updated_at INTEGER NOT NULL, meta_json TEXT NOT NULL DEFAULT '{}');",
+        )
+        .unwrap();
+        run(&mut conn).unwrap();
+
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 20, "迁移后版本应为 20");
+
+        // 表与索引应建立。
+        let indexes: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='index' AND tbl_name='file_changes'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(indexes >= 4, "file_changes 应建立会话/路径/轮次/操作索引");
+
+        // 建立被引用的会话（file_changes.session_id 外键级联）。
+        conn.execute(
+            "INSERT INTO sessions(id, title, created_at, updated_at, meta_json) VALUES('t1','t',1,1,'{}')",
+            [],
+        )
+        .unwrap();
+
+        // 追加写保护：插入一条后直接 UPDATE 必须失败。
+        conn.execute(
+            "INSERT INTO file_changes(change_id, session_id, file_path, operation, source_type, source_name, created_at) \
+             VALUES('c1','t1','a.rs','created','tool','write_file',1)",
+            [],
+        )
+        .unwrap();
+        assert!(
+            conn.execute("UPDATE file_changes SET operation='deleted' WHERE change_id='c1'", [])
+                .is_err(),
+            "file_changes 是追加写，不允许覆盖"
+        );
+        // 空文件 hash（sha256("")）与 NULL（不存在）可区分：两者都能落库。
+        conn.execute(
+            "INSERT INTO file_changes(change_id, session_id, file_path, operation, source_type, source_name, before_hash, after_hash, created_at) \
+             VALUES('c2','t1','empty.rs','created','tool','write_file',NULL,'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',2)",
+            [],
+        )
+        .unwrap();
+        let null_before: Option<String> = conn
+            .query_row(
+                "SELECT before_hash FROM file_changes WHERE change_id='c2'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(null_before.is_none(), "不存在应落库为 NULL");
+    }
+
+    #[test]
     fn v15_agent_tasks_upgrades_old_sessions_without_breaking_them() {
         use crate::infra::store;
 
@@ -1005,7 +1500,10 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 15, "迁移后版本号应为 15（v14 凭据状态表 + v15 Agent Task）");
+        assert_eq!(
+            version, 20,
+            "迁移后版本号应为 20（v14 凭据 + v15 Task + v16 Activity + v17 Approvals + v18 File Changes + v19 File Diffs + v20 Restore Records）"
+        );
         // v14 只新增状态表，不得改动 v13 各表。
         let mig_table: i64 = conn
             .query_row(

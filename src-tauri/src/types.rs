@@ -104,6 +104,393 @@ pub struct TaskStatusView {
     pub active_turn_id: Option<String>,
 }
 
+/// P3.2 B2：单条任务活动记录（与前端 `TaskActivity` 对齐）。
+///
+/// 活动是**追加写**的执行轨迹：谁在什么时候做了什么、结果如何。
+/// detail 是压缩后的可读摘要，不含模型逐 Token 输出，也不含凭据。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivityRecord {
+    /// 活动唯一 id。
+    pub id: String,
+    /// 所属会话（= task_id）。
+    pub session_id: String,
+    /// 所属执行轮次；无法归属到具体轮次时为 NULL。
+    pub turn_id: Option<String>,
+    /// 事件类型（task_started / agent_phase / tool_call_* / approval_* / task_*）。
+    pub event_type: String,
+    /// 一行标题。
+    pub title: String,
+    /// 可展开的详情摘要。
+    pub detail: String,
+    /// 活动状态（info / running / success / error / pending）。
+    pub status: String,
+    /// 结构化附加信息（工具名、耗时、错误摘要等）。
+    #[serde(default)]
+    pub metadata: serde_json::Value,
+    /// 发生时间（毫秒）。
+    pub created_at: i64,
+}
+
+/// P3.2 B2：一页活动记录（游标分页）。
+///
+/// items 按时间**正序**（旧 → 新）；has_more 表示还有更早记录可加载；
+/// next_cursor 为加载更早记录时使用的游标。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivityPage {
+    pub items: Vec<ActivityRecord>,
+    pub has_more: bool,
+    pub next_cursor: Option<String>,
+}
+
+/// P3.2 B3：审批状态机。终态（approved/rejected/cancelled/expired）不可再被改写。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalStatus {
+    Pending,
+    Approved,
+    Rejected,
+    Cancelled,
+    Expired,
+}
+
+impl ApprovalStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ApprovalStatus::Pending => "pending",
+            ApprovalStatus::Approved => "approved",
+            ApprovalStatus::Rejected => "rejected",
+            ApprovalStatus::Cancelled => "cancelled",
+            ApprovalStatus::Expired => "expired",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "pending" => Some(ApprovalStatus::Pending),
+            "approved" => Some(ApprovalStatus::Approved),
+            "rejected" => Some(ApprovalStatus::Rejected),
+            "cancelled" => Some(ApprovalStatus::Cancelled),
+            "expired" => Some(ApprovalStatus::Expired),
+            _ => None,
+        }
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        !matches!(self, ApprovalStatus::Pending)
+    }
+}
+
+/// P3.2 B3：单条审批记录（权威状态 + 决策 + 请求快照）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalRecord {
+    pub approval_id: String,
+    pub session_id: String,
+    pub turn_id: Option<String>,
+    pub tool_name: String,
+    /// 审批请求时的载荷快照（工具名/参数/预览/权限域）。
+    pub request_payload: serde_json::Value,
+    /// 权限范围：write / run。
+    pub permission_scope: String,
+    pub status: ApprovalStatus,
+    /// 用户决策：allow / allow_session / deny / timeout / cancel / restart。
+    pub decision: Option<String>,
+    pub decision_reason: Option<String>,
+    pub requested_at: i64,
+    pub decided_at: Option<i64>,
+    pub expires_at: i64,
+}
+
+/// P3.2 B3：一页审批记录（游标分页）。items 按时间正序（旧 → 新）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalPage {
+    pub items: Vec<ApprovalRecord>,
+    pub has_more: bool,
+    pub next_cursor: Option<String>,
+}
+
+/// P3.2 B4：文件变更操作类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileOperation {
+    Created,
+    Modified,
+    Deleted,
+    Moved,
+    Copied,
+}
+
+impl FileOperation {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            FileOperation::Created => "created",
+            FileOperation::Modified => "modified",
+            FileOperation::Deleted => "deleted",
+            FileOperation::Moved => "moved",
+            FileOperation::Copied => "copied",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "created" => Some(FileOperation::Created),
+            "modified" => Some(FileOperation::Modified),
+            "deleted" => Some(FileOperation::Deleted),
+            "moved" => Some(FileOperation::Moved),
+            "copied" => Some(FileOperation::Copied),
+            _ => None,
+        }
+    }
+}
+
+/// P3.2 B4：变更采集可信度。exact=文件工具精确采集；inferred=快照差异推断。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileChangeConfidence {
+    Exact,
+    Inferred,
+}
+
+impl FileChangeConfidence {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            FileChangeConfidence::Exact => "exact",
+            FileChangeConfidence::Inferred => "inferred",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "exact" => Some(FileChangeConfidence::Exact),
+            "inferred" => Some(FileChangeConfidence::Inferred),
+            _ => None,
+        }
+    }
+}
+
+/// P3.2 B4：单条文件变更事实记录。
+///
+/// before_hash / after_hash 为文件内容 SHA-256；None 表示文件不存在（区分于空文件的固定 hash）。
+/// hash_error 非空表示当时无法读取/计算 hash（此时文件状态未知，不伪造成不存在）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileChangeRecord {
+    pub change_id: String,
+    pub session_id: String,
+    pub turn_id: Option<String>,
+    /// 关联的 Activity id（可选）。
+    pub activity_id: Option<String>,
+    pub file_path: String,
+    /// moved / copied 的源路径。
+    pub old_path: Option<String>,
+    pub operation: FileOperation,
+    /// 采集来源类型：tool / shell / mcp。
+    pub source_type: String,
+    /// 产生变更的工具名（write_file / apply_patch / run_command / mcp__xxx）。
+    pub source_name: String,
+    pub before_hash: Option<String>,
+    pub after_hash: Option<String>,
+    pub confidence: FileChangeConfidence,
+    pub hash_error: Option<String>,
+    pub created_at: i64,
+}
+
+/// P3.2 B4：一页文件变更记录（游标分页）。items 按时间正序（旧 → 新）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileChangePage {
+    pub items: Vec<FileChangeRecord>,
+    pub has_more: bool,
+    pub next_cursor: Option<String>,
+}
+
+/// P3.2 B5：差异中的一行（ctx / add / del），行号 1-based，缺失侧为 None。
+/// 与前端 `CheckpointDiffLine` 结构一致，可复用现有 `diffView` 渲染逻辑。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileDiffLine {
+    pub kind: String,
+    pub text: String,
+    pub old_line: Option<usize>,
+    pub new_line: Option<usize>,
+}
+
+/// P3.2 B5：差异中的一个改动块（与 infra::diff::DiffHunk 对齐）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileDiffHunk {
+    pub header: String,
+    pub old_start: usize,
+    pub old_count: usize,
+    pub new_start: usize,
+    pub new_count: usize,
+    pub lines: Vec<FileDiffLine>,
+    pub added: usize,
+    pub removed: usize,
+}
+
+/// P3.2 B5：一条文件变更的差异摘要（不含 hunks，供列表使用）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileDiffSummary {
+    pub change_id: String,
+    pub turn_id: Option<String>,
+    pub file_path: String,
+    pub old_path: Option<String>,
+    pub operation: FileOperation,
+    pub confidence: FileChangeConfidence,
+    pub source_name: String,
+    /// ready / empty / binary / too_large / read_error / hash_mismatch / no_snapshot。
+    pub status: String,
+    pub has_content: bool,
+    pub added: usize,
+    pub removed: usize,
+    pub truncated: bool,
+    pub before_hash: Option<String>,
+    pub after_hash: Option<String>,
+    pub note: String,
+    pub created_at: i64,
+}
+
+/// P3.2 B5：当前工作区文件与「Agent 最后一次写入」Hash 的一致性结果。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileCurrentState {
+    /// matching / changed / missing / no_workspace / read_error。
+    pub state: String,
+    pub current_hash: Option<String>,
+    pub expected_hash: Option<String>,
+    pub note: String,
+}
+
+/// P3.2 B5：单条变更的完整差异详情（含 hunks 与当前文件一致性）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileDiffDetail {
+    pub summary: FileDiffSummary,
+    pub hunks: Vec<FileDiffHunk>,
+    pub current: FileCurrentState,
+}
+
+// ==================== P3.2 B6：安全恢复 ====================
+
+/// P3.2 B6：单文件恢复安全等级（服务端判定，前端只展示）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestoreSafety {
+    /// C == A：文件已处于目标状态，无需覆盖。
+    AlreadyRestored,
+    /// C == B 且 C != A：仍是 Agent 写入状态，可在用户确认后恢复。
+    Restorable,
+    /// C != A 且 C != B：存在外部修改冲突，默认跳过。
+    Conflict,
+    /// 缺少可靠的 A 或 B（或路径/类型/快照不安全），默认跳过。
+    Skip,
+}
+
+impl RestoreSafety {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RestoreSafety::AlreadyRestored => "already_restored",
+            RestoreSafety::Restorable => "restorable",
+            RestoreSafety::Conflict => "conflict",
+            RestoreSafety::Skip => "skip",
+        }
+    }
+}
+
+/// P3.2 B6：三方 Hash 比较的输入/结果（A=快照，B=Agent 最近写入，C=当前）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreDecision {
+    pub file_path: String,
+    pub operation: FileOperation,
+    /// A：Checkpoint 快照中该文件的 hash（None=快照中不存在/为空跳过）。
+    pub restore_target_hash: Option<String>,
+    /// B：Agent 最近一次精确写入后的 after_hash。
+    pub after_hash: Option<String>,
+    /// C：恢复前实时计算的当前文件 hash。
+    pub current_hash: Option<String>,
+    pub safety: RestoreSafety,
+    /// 人类可读的判定依据（含冲突原因）。
+    pub reason: String,
+    pub confidence: FileChangeConfidence,
+    /// 该决策是否可以进入用户确认后的恢复列表。
+    pub can_restore: bool,
+}
+
+/// P3.2 B6：恢复预览结果（只读，不修改任何文件）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestorePreview {
+    pub task_id: String,
+    pub checkpoint_id: String,
+    /// 检查点是否被截断（truncated 时禁止依赖删除快照外文件的操作）。
+    pub checkpoint_truncated: bool,
+    pub created_at_ms: i64,
+    pub decisions: Vec<RestoreDecision>,
+    /// 各安全等级计数，便于前端汇总。
+    pub restorable_count: usize,
+    pub already_restored_count: usize,
+    pub conflict_count: usize,
+    pub skipped_count: usize,
+    /// 执行恢复时必须携带的预览凭据（防预览/执行之间的 TOCTOU 需要重算）。
+    pub note: String,
+}
+
+/// P3.2 B6：单文件恢复执行结果。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreFileResult {
+    pub file_path: String,
+    pub restore_status: String,
+    pub original_current_hash: Option<String>,
+    pub target_hash: Option<String>,
+    pub restored_hash: Option<String>,
+    pub conflict_reason: String,
+    pub confidence: FileChangeConfidence,
+    /// 执行阶段重新校验后是否被阻止（预览后又变化 / 类型 / 符号链接等）。
+    pub blocked: bool,
+}
+
+/// P3.2 B6：一次恢复操作的完整结果。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreExecution {
+    pub restore_id: String,
+    pub task_id: String,
+    pub checkpoint_id: String,
+    pub created_at_ms: i64,
+    pub results: Vec<RestoreFileResult>,
+    pub restored_count: usize,
+    pub skipped_count: usize,
+    pub conflict_count: usize,
+    pub failed_count: usize,
+    /// 是否存在部分失败（前端据此显示「部分失败」而非整体成功）。
+    pub partial_failure: bool,
+}
+
+/// P3.2 B6：持久化的单文件恢复记录。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreRecord {
+    pub id: String,
+    pub restore_id: String,
+    pub session_id: String,
+    pub checkpoint_id: String,
+    pub file_path: String,
+    pub original_current_hash: Option<String>,
+    pub target_hash: Option<String>,
+    pub restored_hash: Option<String>,
+    pub restore_status: String,
+    pub conflict_reason: String,
+    pub confidence: FileChangeConfidence,
+    pub created_at: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionConfig {
@@ -236,7 +623,14 @@ pub struct SessionDetail {
 ///
 /// 非破坏性设计：数据库里的原始消息一条不删，只把 `cutoff_at` 之前的消息
 /// 从「发给模型的上下文」中换成这段摘要，用户回看会话仍是完整记录。
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// 摘要格式版本：1 = P1 之前的历史摘要；2 = 含工具轮次、按窗口预算截断的摘要。
+pub const CHAT_SUMMARY_VERSION: u32 = 2;
+
+fn legacy_chat_summary_version() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatSummaryRecord {
     pub summary: String,
@@ -245,6 +639,21 @@ pub struct ChatSummaryRecord {
     /// 被摘要覆盖的消息条数（仅用于 UI 展示）。
     pub compressed_count: i64,
     pub updated_at: i64,
+    /// 摘要格式版本。旧记录缺省反序列化为 1，重开会话不会丢失。
+    #[serde(default = "legacy_chat_summary_version")]
+    pub version: u32,
+}
+
+impl Default for ChatSummaryRecord {
+    fn default() -> Self {
+        Self {
+            summary: String::new(),
+            cutoff_at: 0,
+            compressed_count: 0,
+            updated_at: 0,
+            version: CHAT_SUMMARY_VERSION,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

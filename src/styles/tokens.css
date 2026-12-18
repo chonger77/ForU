@@ -1,155 +1,44 @@
 /* ============================================================
-   设计令牌唯一定义处：组件禁止硬编码颜色 / 圆角 / 阴影。
+   ForU Design Tokens — 「石板蓝 · 纯灰阶」极简工作台
+   ForU — Intelligent Workspace
 
-   视觉语言「液态玻璃 · LIQUID GLASS」—— macOS 原生血统：
-     · 底色：石墨中性（近黑 / 冷白），无彩色倾向，让内容成为唯一焦点
-     · 强调：电光蓝单点强调，只出现在交互、进度、当前态
-     · 材质：半透明磨砂层 + 高光边缘（rim light）+ 深而柔的扩散投影
-     · 形态：大圆角、连续曲面、悬浮感；无光斑、无网格、无霓虹辉光
+   Single source of truth for color / typography / spacing / radius /
+   border / shadow / motion / component-state tokens.
+   Components must consume tokens instead of hard-coded colors.
 
-   令牌名保持向后兼容（历史组件仍引用同名变量），只换值与语义。
+   Design direction (UI/UX redesign):
+     · 3–4 neutral gray surfaces + whitespace build hierarchy
+     · ONE low-saturation slate blue accent (dark #7aa6e8 / light #2457a6)
+     · no amber / purple / neon-green chrome; semantic colors only on real events
+     · dark and light themes tuned independently, both WCAG AA (>=4.8:1)
    ============================================================ */
 
 :root {
-  /* ---------- 品牌色板：电光蓝（唯一强调色） ---------- */
-  --brand-50: #eef4ff;
-  --brand-100: #dbe7ff;
-  --brand-300: #a8c4ff;
-  --brand-500: #4c8dff;
-  --brand-600: #3a7bf0;
-  --brand-700: #2b64cf;
+  /* ---------- Typography families ---------- */
+  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'SF Pro Text',
+    'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif;
+  --font-mono: 'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, Consolas, monospace;
 
-  /* ---------- 语义色（大幅降饱和，避免与强调色抢注意力） ---------- */
-  --color-neon: #4c8dff;          /* 主强调：电光蓝 */
-  --color-plasma: #7aa2ff;        /* 辅助：浅蓝 */
-  --color-quantum: #8ea6c8;       /* 信息：冷灰蓝 */
-  --color-ion: #d9c3a0;           /* 暖调点缀（极少使用） */
-
-  /* ---------- 背景与材质（深色 · 石墨夜）
-     遮蔽度对齐 macOS 原生毛玻璃：浮层近实色，blur 只做增强。
-     可滚动浮层禁用 backdrop-filter —— 遮蔽全靠底色的 alpha。 ---------- */
-  --color-bg-base: #0c0c0f;
-  --color-bg-deep: #08080a;
-  --color-bg-panel: #111114;
-  --color-bg-elevated: #17171b;
-  --color-bg-hover: #1a1a1f;
-  --color-bg-active: rgba(76, 141, 255, 0.16);
-  --color-bg-input: #151519;
-
-  --material-panel: #111114;
-  --material-elevated: #17171b;
-  --material-input: #151519;
-  --material-hover: #1a1a1f;
-  --surface-highlight: #1c1c21;
-
-  /* 纯色体系：不再使用毛玻璃与高光边缘 */
-  --glass-blur: none;
-  --glass-blur-strong: none;
-  --glass-rim: none;
-  --glass-rim-strong: none;
-  --glass-edge: none;
-
-  /* ---------- 文本 ---------- */
-  --color-text-primary: #f4f4f6;
-  /* 对话正文比标题柔和一档：长文阅读不刺眼 */
-  --color-text-chat: #dcdee5;
-  --color-text-secondary: #a7a7b0;
-  --color-text-muted: #71717c;
-  --color-text-inverse: #0b0b0d;
-  --color-on-brand: #f7faff;
-
-  /* ---------- 边框 ---------- */
-  --color-border-subtle: rgba(255, 255, 255, 0.055);
-  --color-border-default: rgba(255, 255, 255, 0.09);
-  --color-border-strong: rgba(255, 255, 255, 0.16);
-  --color-border: var(--color-border-default);
-  --color-surface-raised: rgba(255, 255, 255, 0.045);
-  --color-surface-2: rgba(255, 255, 255, 0.035);
-  --color-bg-subtle: var(--color-bg-hover);
-  --color-text-tertiary: var(--color-text-muted);
-  --color-text-warning: var(--color-warning);
-
-  /* ---------- 强调与语义 ---------- */
-  --color-accent: #4c8dff;
-  --color-accent-strong: #7aa2ff;
-  --color-accent-soft: rgba(76, 141, 255, 0.13);
-  --color-accent-border: rgba(76, 141, 255, 0.36);
-  --color-selection: rgba(76, 141, 255, 0.30);
-  --color-accent-2: #7aa2ff;
-  --color-accent-2-soft: rgba(122, 162, 255, 0.12);
-  --color-accent-3: #d9c3a0;
-  --color-accent-3-soft: rgba(217, 195, 160, 0.10);
-
-  --color-success: #3ecf8e;
-  --color-success-soft: rgba(62, 207, 142, 0.12);
-  --color-warning: #e8b04b;
-  --color-warning-soft: rgba(232, 176, 75, 0.12);
-  --color-warning-border: rgba(232, 176, 75, 0.32);
-  --color-danger: #e5484d;
-  --color-danger-soft: rgba(229, 72, 77, 0.13);
-
-  /* 环境光已取消：纯色底 */
-  --bg-orb-a: transparent;
-  --bg-orb-b: transparent;
-  --bg-orb-c: transparent;
-  --tech-grid: transparent;
-  --tech-grid-strong: transparent;
-  --tech-glow: transparent;
-  --tech-glow-soft: transparent;
-  --tech-edge: rgba(76, 141, 255, 0.30);
-  --tech-fill: transparent;
-  --surface-gradient: none;
-
-  /* 主按钮 / 头像：纯电光蓝（不再使用渐变） */
-  --brand-gradient: #4c8dff;
-  --brand-gradient-hover: #5f99ff;
-  --brand-gradient-aurora: #4c8dff;
-
-  --overlay: rgba(0, 0, 0, 0.52);
-  --scrim: rgba(0, 0, 0, 0.42);
-  --scrim-strong: rgba(0, 0, 0, 0.58);
-
-  /* ---------- 金融涨跌（中国市场规范：涨红、跌绿） ---------- */
-  --color-rise: #f2637a;
-  --color-rise-soft: rgba(242, 99, 122, 0.12);
-  --color-fall: #3ecf8e;
-  --color-fall-soft: rgba(62, 207, 142, 0.12);
-
-  /* ---------- 代码块与语法高亮（石墨底 + 蓝青语法） ---------- */
-  --code-bg: #0a0a0c;
-  --code-bg-header: #17171b;
-  --syntax-keyword: #8fb4ff;
-  --syntax-string: #8fd6b4;
-  --syntax-number: #e8c07d;
-  --syntax-comment: #6b6b76;
-  --syntax-function: #9ecbff;
-  --syntax-variable: #e9e9ee;
-  --syntax-type: #a8c4ff;
-  --syntax-operator: #c4c4cc;
-
-  /* ---------- 字体 ---------- */
-  --font-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'SF Pro Display',
-    'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
-  --font-mono: 'SF Mono', ui-monospace, 'JetBrains Mono', Menlo, monospace;
-
-  /* ---------- 字号 ---------- */
+  /* ---------- Type scale (px) ---------- */
   --text-2xs: 11px;
   --text-xs: 12px;
   --text-sm: 13px;
   --text-md: 14px;
   --text-lg: 16px;
   --text-xl: 20px;
-  --text-2xl: 26px;
-  --text-3xl: 34px;
-  --text-tertiary: var(--text-xs);
+  --text-2xl: 24px;
+  --text-3xl: 30px;
   --text-base: var(--text-md);
-  /* 对话正文：阅读流专用字阶 */
-  --text-chat: 15.5px;
-  --leading-chat: 1.78;
-  --tracking-tight: -0.015em;
-  --tracking-tighter: -0.028em;
+  --text-chat: 15px;
+  --text-tertiary: var(--text-xs);
+  --leading-tight: 1.3;
+  --leading-normal: 1.5;
+  --leading-chat: 1.68;
+  --tracking-tight: -0.01em;
+  --tracking-tighter: -0.02em;
 
-  /* ---------- 间距 ---------- */
+  /* ---------- Spacing scale ---------- */
+  --space-0: 0px;
   --space-1: 4px;
   --space-2: 8px;
   --space-3: 12px;
@@ -161,112 +50,159 @@
   --space-10: 40px;
   --space-12: 48px;
 
-  /* ---------- 圆角（连续曲面，液态玻璃） ---------- */
-  --radius-xs: 8px;
-  --radius-sm: 10px;
-  --radius-md: 14px;
-  --radius-lg: 18px;
-  --radius-xl: 24px;
-  --radius-2xl: 30px;
+  /* ---------- Shape ---------- */
+  --radius-xs: 6px;
+  --radius-sm: 8px;
+  --radius-md: 10px;
+  --radius-lg: 12px;
+  --radius-xl: 16px;
+  --radius-2xl: 20px;
   --radius-pill: 999px;
 
-  /* ---------- 阴影（深而柔，边缘带 1px 高光） ---------- */
-  --shadow-float: 0 40px 100px rgba(0, 0, 0, 0.62), 0 12px 32px rgba(0, 0, 0, 0.38);
-  --shadow-panel: 0 24px 64px rgba(0, 0, 0, 0.46), 0 4px 14px rgba(0, 0, 0, 0.28);
-  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.34), 0 10px 28px rgba(0, 0, 0, 0.24);
-  --shadow-ambient: 0 1px 2px rgba(0, 0, 0, 0.28), 0 6px 18px rgba(0, 0, 0, 0.16);
-  --shadow-inset: inset 0 1px 0 rgba(255, 255, 255, 0.09);
-  --shadow-focus: 0 0 0 3px rgba(76, 141, 255, 0.30);
-  --shadow-glow: 0 14px 38px rgba(76, 141, 255, 0.30), 0 3px 10px rgba(76, 141, 255, 0.16);
-  --shadow-glow-sm: 0 6px 18px rgba(76, 141, 255, 0.24);
-
-  /* ---------- 动效 ---------- */
+  /* ---------- Motion ---------- */
   --duration-fast: 140ms;
-  --duration-base: 240ms;
-  --duration-panel: 320ms;
-  --ease-out: cubic-bezier(0.22, 0.9, 0.24, 1);
-  --ease-panel: cubic-bezier(0.32, 0.72, 0.16, 1);
-  --ease-spring: cubic-bezier(0.34, 1.36, 0.64, 1);
+  --duration-base: 180ms;
+  --duration-panel: 240ms;
+  --ease-out: cubic-bezier(0.2, 0.7, 0.3, 1);
+  --ease-panel: cubic-bezier(0.3, 0.7, 0.2, 1);
+  --ease-spring: cubic-bezier(0.34, 1.2, 0.64, 1);
 
-  /* ---------- 布局 ---------- */
-  --topbar-height: 60px;
-  --sidebar-width: 268px;
-  --rail-width: 64px;
-  --rightpanel-width: 328px;
-  --chat-max-width: 784px;
+  /* ---------- Layout ---------- */
+  --topbar-height: 52px;
+  --sidebar-width: 240px;
+  --sidebar-width-compact: 220px;
+  --rail-width: 56px;
+  --rightpanel-width: 300px;
+  --chat-max-width: 720px;
+  --settings-max-width: 680px;
   --titlebar-inset: 0px;
 
-  color-scheme: dark;
-}
+  /* ---------- Z-index: 6 semantic tiers ----------
+     Replaces the old scattered numbers (12/40/80/220/240/260/300/400/900).
+     Ordering guarantees toast is never covered by role/model selectors. */
+  --z-base: 0;        /* document flow */
+  --z-sticky: 20;     /* sticky top bar */
+  --z-drawer: 100;    /* narrow-screen sidebar / inspector overlay */
+  --z-popover: 200;   /* all popovers incl. model & role selectors */
+  --z-dialog: 300;    /* confirm / onboarding / global settings modals */
+  --z-toast: 600;     /* toast notifications — above dialogs & selectors */
+  --z-tooltip: 700;   /* Radix portal hover tooltips — topmost */
 
-/* ============================================================
-   浅色主题：冷白石墨 —— 无彩色底 + 同款电光蓝（加深保对比）
-   ============================================================ */
-:root[data-theme='light'] {
-  --brand-500: #1f6bf5;
-  --brand-600: #1a5ddb;
-  --brand-700: #154cb3;
+  /* ---------- Raw palette (dark workstation, neutral grays) ---------- */
+  --bg-app: #141517;
+  --bg-sidebar: #17181a;
+  --bg-surface: #1a1b1e;
+  --bg-elevated: #222428;
+  --bg-hover: #2b2d31;
+  --bg-input: #1a1b1e;
+  --text-primary: #eceef1;
+  --text-secondary: #a8aeb8;
+  --text-muted: #8e95a2;
+  --border-color: #33363b;
+  --border-subtle: rgba(236, 238, 241, 0.07);
+  --border-strong: #464a52;
+  --accent: #7aa6e8;
+  --accent-strong: #96b8f0;
+  --accent-contrast: #0f1114;
 
-  --color-neon: #1f6bf5;
-  --color-plasma: #4c8dff;
-  --color-quantum: #5a6f8c;
-  --color-ion: #9a7a4a;
+  /* Status colors (semantic only) */
+  --status-success: #4cc38a;
+  --status-warning: #e5b557;
+  --status-error: #f07a7a;
+  --status-info: #7aa6e8;
+  --status-thinking: #8e98a8;
+  --status-tool: #86a9dd;
 
-  --color-bg-base: #f2f3f5;
-  --color-bg-deep: #e9eaee;
-  --color-bg-panel: #fbfbfc;
-  --color-bg-elevated: #ffffff;
-  --color-bg-hover: #ececf0;
-  --color-bg-active: rgba(31, 107, 245, 0.11);
-  --color-bg-input: #f7f7f9;
+  /* ---------- Legacy-compatible semantic aliases ---------- */
+  --color-bg-base: var(--bg-app);
+  --color-bg-deep: #101113;
+  --color-bg-panel: var(--bg-sidebar);
+  --color-bg-elevated: var(--bg-elevated);
+  --color-bg-hover: var(--bg-hover);
+  --color-bg-active: rgba(236, 238, 241, 0.07);
+  --color-bg-input: var(--bg-input);
+  --color-bg-inset: #17181b;
+  --color-bg-subtle: var(--bg-hover);
 
-  --material-panel: #fbfbfc;
-  --material-elevated: #ffffff;
-  --material-input: #f7f7f9;
-  --material-hover: #ececf0;
-  --surface-highlight: #f0f0f4;
+  --material-panel: var(--bg-sidebar);
+  --material-elevated: var(--bg-elevated);
+  --material-input: var(--bg-input);
+  --material-hover: var(--bg-hover);
 
+  --color-surface-1: var(--bg-surface);
+  --color-surface-2: rgba(236, 238, 241, 0.04);
+  --color-surface-3: rgba(236, 238, 241, 0.08);
+  --color-surface-raised: rgba(236, 238, 241, 0.045);
+
+  /* No glassmorphism: solid, calm surfaces. */
   --glass-blur: none;
   --glass-blur-strong: none;
   --glass-rim: none;
   --glass-rim-strong: none;
   --glass-edge: none;
 
-  --color-text-primary: #101014;
-  --color-text-chat: #23242b;
-  --color-text-secondary: #51515c;
-  --color-text-muted: #83838f;
-  --color-text-inverse: #ffffff;
-  --color-on-brand: #ffffff;
+  /* ---------- Text ---------- */
+  --color-text: var(--text-primary);
+  --color-text-primary: var(--text-primary);
+  --color-text-chat: #e4e7ec;
+  --color-text-secondary: var(--text-secondary);
+  --color-text-muted: var(--text-muted);
+  --color-text-tertiary: var(--text-muted);
+  --color-text-inverse: #141517;
+  --color-on-brand: var(--accent-contrast);
 
-  --color-border-subtle: rgba(17, 17, 20, 0.06);
-  --color-border-default: rgba(17, 17, 20, 0.10);
-  --color-border-strong: rgba(17, 17, 20, 0.18);
-  --color-border: var(--color-border-default);
-  --color-surface-raised: rgba(17, 17, 20, 0.035);
-  --color-surface-2: rgba(17, 17, 20, 0.025);
-  --color-bg-subtle: var(--color-bg-hover);
-  --color-text-tertiary: var(--color-text-muted);
-  --color-text-warning: var(--color-warning);
+  /* ---------- Borders ---------- */
+  --color-border: var(--border-color);
+  --color-border-default: var(--border-subtle);
+  --color-border-subtle: rgba(236, 238, 241, 0.055);
+  --color-border-strong: var(--border-strong);
 
-  --color-accent: #1f6bf5;
-  --color-accent-strong: #1a5ddb;
-  --color-accent-soft: rgba(31, 107, 245, 0.10);
-  --color-accent-border: rgba(31, 107, 245, 0.30);
-  --color-selection: rgba(31, 107, 245, 0.20);
-  --color-accent-2: #4c8dff;
-  --color-accent-2-soft: rgba(76, 141, 255, 0.10);
-  --color-accent-3: #8a6d3f;
-  --color-accent-3-soft: rgba(138, 109, 63, 0.09);
+  /* ---------- Accent (single slate blue) ---------- */
+  --brand-50: #eaf1fc;
+  --brand-100: #d3e2f8;
+  --brand-300: #a9c6ee;
+  --brand-500: #7aa6e8;
+  --brand-600: #628fda;
+  --brand-700: #4d76b8;
+  --color-accent: var(--accent);
+  --color-accent-strong: var(--accent-strong);
+  --color-accent-soft: rgba(122, 166, 232, 0.13);
+  --color-accent-border: rgba(122, 166, 232, 0.4);
+  --color-selection: rgba(122, 166, 232, 0.24);
+  --color-neon: var(--accent);
+  --color-plasma: var(--accent-strong);
+  --color-quantum: var(--status-thinking);
+  --color-ion: var(--status-info);
+  --color-accent-2: var(--status-info);
+  --color-accent-2-soft: rgba(122, 166, 232, 0.12);
+  --color-accent-3: var(--status-tool);
+  --color-accent-3-soft: rgba(134, 169, 221, 0.12);
+  --brand-gradient: var(--accent);
+  --brand-gradient-hover: var(--accent-strong);
+  --brand-gradient-aurora: var(--accent);
 
-  --color-success: #0f9d6b;
-  --color-success-soft: rgba(15, 157, 107, 0.10);
-  --color-warning: #a8710e;
-  --color-warning-soft: rgba(168, 113, 14, 0.10);
-  --color-warning-border: rgba(168, 113, 14, 0.28);
-  --color-danger: #d33a52;
-  --color-danger-soft: rgba(211, 58, 82, 0.09);
+  /* ---------- Status semantics ---------- */
+  --color-success: var(--status-success);
+  --color-success-soft: rgba(76, 195, 138, 0.13);
+  --color-warning: var(--status-warning);
+  --color-warning-soft: rgba(229, 181, 87, 0.13);
+  --color-warning-border: rgba(229, 181, 87, 0.32);
+  --color-text-warning: var(--status-warning);
+  --color-danger: var(--status-error);
+  --color-danger-soft: rgba(240, 122, 122, 0.13);
+  --color-info: var(--status-info);
+  --color-info-soft: rgba(122, 166, 232, 0.13);
+  --color-thinking: var(--status-thinking);
+  --color-thinking-soft: rgba(142, 152, 168, 0.13);
+  --color-tool: var(--status-tool);
+  --color-tool-soft: rgba(134, 169, 221, 0.12);
 
+  --color-rise: var(--status-error);
+  --color-rise-soft: var(--color-danger-soft);
+  --color-fall: var(--status-success);
+  --color-fall-soft: var(--color-success-soft);
+
+  /* Decorative layers disabled: calm, flat professional surface. */
   --bg-orb-a: transparent;
   --bg-orb-b: transparent;
   --bg-orb-c: transparent;
@@ -274,123 +210,257 @@
   --tech-grid-strong: transparent;
   --tech-glow: transparent;
   --tech-glow-soft: transparent;
-  --tech-edge: rgba(31, 107, 245, 0.26);
+  --tech-edge: transparent;
   --tech-fill: transparent;
   --surface-gradient: none;
 
-  --brand-gradient: #1f6bf5;
-  --brand-gradient-hover: #2e78f7;
-  --brand-gradient-aurora: #1f6bf5;
-  --overlay: rgba(20, 22, 28, 0.30);
-  --scrim: rgba(20, 22, 28, 0.34);
-  --scrim-strong: rgba(20, 22, 28, 0.46);
+  --overlay: rgba(8, 10, 12, 0.58);
+  --scrim: rgba(8, 10, 12, 0.42);
+  --scrim-strong: rgba(8, 10, 12, 0.65);
 
-  --color-rise: #d33a52;
-  --color-rise-soft: rgba(211, 58, 82, 0.09);
-  --color-fall: #0f9d6b;
-  --color-fall-soft: rgba(15, 157, 107, 0.09);
+  /* ---------- Code ---------- */
+  --code-bg: #14161a;
+  --code-bg-header: #1b1e23;
+  --syntax-keyword: #8fb8f0;
+  --syntax-string: #9ec49a;
+  --syntax-number: #d9b06b;
+  --syntax-comment: #6f747d;
+  --syntax-function: #86b8d9;
+  --syntax-variable: #e6e3dc;
+  --syntax-type: #a9c6ee;
+  --syntax-operator: #b5b0a6;
 
-  --code-bg: #f6f6f8;
-  --code-bg-header: #e9e9ee;
-  --syntax-keyword: #1f5fd0;
-  --syntax-string: #10714f;
+  /* ---------- Shadows (reserved for overlays only) ---------- */
+  --shadow-float: 0 20px 48px rgba(0, 0, 0, 0.42), 0 4px 12px rgba(0, 0, 0, 0.24);
+  --shadow-panel: 0 12px 32px rgba(0, 0, 0, 0.34), 0 2px 8px rgba(0, 0, 0, 0.2);
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.2);
+  --shadow-ambient: 0 1px 2px rgba(0, 0, 0, 0.18);
+  --shadow-inset: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  --shadow-focus: 0 0 0 2px rgba(122, 166, 232, 0.45);
+  --shadow-glow: 0 6px 18px rgba(122, 166, 232, 0.18);
+  --shadow-glow-sm: 0 3px 10px rgba(122, 166, 232, 0.14);
+
+  /* ---------- Component state tokens ---------- */
+  --control-bg: var(--bg-input);
+  --control-bg-hover: var(--bg-hover);
+  --control-border: var(--border-color);
+  --control-border-focus: var(--accent);
+  --control-radius: 9px;
+  --button-radius: 8px;
+  --panel-radius: 12px;
+  --focus-ring: 0 0 0 2px var(--bg-app), 0 0 0 4px rgba(122, 166, 232, 0.55);
+  --disabled-opacity: 0.45;
+
+  color-scheme: dark;
+}
+
+/* ============================================================
+   Light theme — 冷雾白 (cool mist), independently tuned
+   ============================================================ */
+:root[data-theme='light'] {
+  --bg-app: #f7f7f8;
+  --bg-sidebar: #f7f7f8;
+  --bg-surface: #ffffff;
+  --bg-elevated: #ffffff;
+  --bg-hover: #f0f1f3;
+  --bg-input: #ffffff;
+  --text-primary: #14161a;
+  --text-secondary: #4a505c;
+  --text-muted: #636a78;
+  --border-color: #d9dce1;
+  --border-subtle: rgba(20, 22, 26, 0.09);
+  --border-strong: #b9bec6;
+  --accent: #2457a6;
+  --accent-strong: #1c4787;
+  --accent-contrast: #ffffff;
+
+  --status-success: #15734b;
+  --status-warning: #8a5a00;
+  --status-error: #b42323;
+  --status-info: #1e5aa8;
+  --status-thinking: #5c6474;
+  --status-tool: #1e5aa8;
+
+  --color-bg-base: var(--bg-app);
+  --color-bg-deep: #eceef1;
+  --color-bg-panel: var(--bg-sidebar);
+  --color-bg-elevated: var(--bg-elevated);
+  --color-bg-hover: var(--bg-hover);
+  --color-bg-active: rgba(20, 22, 26, 0.055);
+  --color-bg-input: var(--bg-input);
+  --color-bg-inset: #f0f1f3;
+  --color-bg-subtle: var(--bg-hover);
+  --material-panel: var(--bg-sidebar);
+  --material-elevated: var(--bg-elevated);
+  --material-input: var(--bg-input);
+  --material-hover: var(--bg-hover);
+  --color-surface-1: var(--bg-surface);
+  --color-surface-2: rgba(20, 22, 26, 0.035);
+  --color-surface-3: rgba(20, 22, 26, 0.07);
+  --color-surface-raised: rgba(20, 22, 26, 0.035);
+
+  --color-text: var(--text-primary);
+  --color-text-primary: var(--text-primary);
+  --color-text-chat: #1e2126;
+  --color-text-secondary: var(--text-secondary);
+  --color-text-muted: var(--text-muted);
+  --color-text-tertiary: var(--text-muted);
+  --color-text-inverse: #ffffff;
+  --color-on-brand: #ffffff;
+
+  --color-border: var(--border-color);
+  --color-border-default: var(--border-subtle);
+  --color-border-subtle: rgba(20, 22, 26, 0.06);
+  --color-border-strong: var(--border-strong);
+
+  --brand-500: #2457a6;
+  --brand-600: #1c4787;
+  --brand-700: #16386a;
+  --color-accent: var(--accent);
+  --color-accent-strong: var(--accent-strong);
+  --color-accent-soft: rgba(36, 87, 166, 0.1);
+  --color-accent-border: rgba(36, 87, 166, 0.35);
+  --color-selection: rgba(36, 87, 166, 0.18);
+  --color-neon: var(--accent);
+  --color-plasma: var(--accent);
+  --color-quantum: #5c6474;
+  --color-ion: #1e5aa8;
+  --color-accent-2: #1e5aa8;
+  --color-accent-2-soft: rgba(30, 90, 168, 0.1);
+  --color-accent-3: #1e5aa8;
+  --color-accent-3-soft: rgba(30, 90, 168, 0.1);
+  --brand-gradient: var(--accent);
+  --brand-gradient-hover: var(--accent-strong);
+  --brand-gradient-aurora: var(--accent);
+
+  --color-success: #15734b;
+  --color-success-soft: rgba(21, 115, 75, 0.1);
+  --color-warning: #8a5a00;
+  --color-warning-soft: rgba(138, 90, 0, 0.1);
+  --color-warning-border: rgba(138, 90, 0, 0.3);
+  --color-text-warning: #8a5a00;
+  --color-danger: #b42323;
+  --color-danger-soft: rgba(180, 35, 35, 0.1);
+  --color-info: #1e5aa8;
+  --color-info-soft: rgba(30, 90, 168, 0.1);
+  --color-thinking: #5c6474;
+  --color-thinking-soft: rgba(92, 100, 116, 0.1);
+  --color-tool: #1e5aa8;
+  --color-tool-soft: rgba(30, 90, 168, 0.1);
+
+  --color-rise: var(--color-danger);
+  --color-rise-soft: var(--color-danger-soft);
+  --color-fall: var(--color-success);
+  --color-fall-soft: var(--color-success-soft);
+
+  --overlay: rgba(36, 38, 44, 0.32);
+  --scrim: rgba(36, 38, 44, 0.28);
+  --scrim-strong: rgba(36, 38, 44, 0.42);
+
+  --code-bg: #f7f7f8;
+  --code-bg-header: #eef0f2;
+  --syntax-keyword: #2457a6;
+  --syntax-string: #2f7d4f;
   --syntax-number: #9a5f0e;
-  --syntax-comment: #85858f;
-  --syntax-function: #1a5ddb;
-  --syntax-variable: #191920;
-  --syntax-type: #1f6bf5;
-  --syntax-operator: #55555f;
+  --syntax-comment: #7a808b;
+  --syntax-function: #3f6f9e;
+  --syntax-variable: #282b30;
+  --syntax-type: #2457a6;
+  --syntax-operator: #5a5e66;
 
-  --shadow-float: 0 40px 90px rgba(20, 22, 30, 0.20), 0 12px 30px rgba(20, 22, 30, 0.10);
-  --shadow-panel: 0 24px 56px rgba(20, 22, 30, 0.14), 0 4px 12px rgba(20, 22, 30, 0.07);
-  --shadow-card: 0 1px 2px rgba(20, 22, 30, 0.06), 0 10px 26px rgba(20, 22, 30, 0.07);
-  --shadow-ambient: 0 1px 2px rgba(20, 22, 30, 0.05), 0 6px 16px rgba(20, 22, 30, 0.05);
+  --shadow-float: 0 20px 44px rgba(30, 34, 42, 0.16), 0 4px 12px rgba(30, 34, 42, 0.08);
+  --shadow-panel: 0 12px 28px rgba(30, 34, 42, 0.12), 0 2px 6px rgba(30, 34, 42, 0.06);
+  --shadow-card: 0 1px 2px rgba(30, 34, 42, 0.05);
+  --shadow-ambient: 0 1px 2px rgba(30, 34, 42, 0.04);
   --shadow-inset: inset 0 1px 0 #ffffff;
-  --shadow-focus: 0 0 0 3px rgba(31, 107, 245, 0.18);
-  --shadow-glow: 0 14px 34px rgba(31, 107, 245, 0.22), 0 3px 8px rgba(31, 107, 245, 0.12);
-  --shadow-glow-sm: 0 6px 16px rgba(31, 107, 245, 0.16);
+  --shadow-focus: 0 0 0 2px rgba(36, 87, 166, 0.35);
+  --shadow-glow: 0 6px 18px rgba(36, 87, 166, 0.14);
+  --shadow-glow-sm: 0 3px 10px rgba(36, 87, 166, 0.1);
+
+  --control-bg: var(--bg-input);
+  --control-bg-hover: var(--bg-hover);
+  --control-border: var(--border-color);
+  --control-border-focus: var(--accent);
+  --focus-ring: 0 0 0 2px var(--bg-surface), 0 0 0 4px rgba(36, 87, 166, 0.4);
 
   color-scheme: light;
 }
 
-/* ============ 代码块配色方案 ============
-   只覆盖代码区背景与语法着色，不改变整体界面。
-   底色统一压到近黑、只保留极轻微色相，语法色才不会被底色「染色」发闷。
-   属性挂在 <html data-code-theme>；预览卡片同样带这个属性，所见即所得。 */
+/* Code block theme overrides of the base syntax layer (existing feature). */
 [data-code-theme='graphite'] {
-  --code-bg: #0d0e12;
-  --code-bg-header: #14161c;
-  --syntax-keyword: #7aa2f7;
-  --syntax-string: #9ece6a;
-  --syntax-number: #e0af68;
-  --syntax-comment: #565b6e;
-  --syntax-function: #7dcfff;
-  --syntax-variable: #c8ccd8;
-  --syntax-type: #bb9af7;
-  --syntax-operator: #a9b1c6;
+  --code-bg: #14161a;
+  --code-bg-header: #1b1e23;
+  --syntax-keyword: #8fb8f0;
+  --syntax-string: #9ec49a;
+  --syntax-number: #d9b06b;
+  --syntax-comment: #6f747d;
+  --syntax-function: #86b8d9;
+  --syntax-variable: #e6e3dc;
+  --syntax-type: #a9c6ee;
+  --syntax-operator: #b5b0a6;
 }
 
 [data-code-theme='midnight'] {
-  --code-bg: #0d1119;
-  --code-bg-header: #151b26;
-  --syntax-keyword: #61afef;
-  --syntax-string: #98c379;
-  --syntax-number: #d19a66;
-  --syntax-comment: #5c6370;
-  --syntax-function: #61afef;
-  --syntax-variable: #b4bcc8;
-  --syntax-type: #e5c07b;
-  --syntax-operator: #9aa4b2;
+  --code-bg: #0d1017;
+  --code-bg-header: #151a24;
+  --syntax-keyword: #7aa2c4;
+  --syntax-string: #8fb98a;
+  --syntax-number: #c9a06a;
+  --syntax-comment: #5a6070;
+  --syntax-function: #93b4cc;
+  --syntax-variable: #b8bec9;
+  --syntax-type: #c9b07e;
+  --syntax-operator: #98a0ae;
 }
 
 [data-code-theme='forest'] {
-  --code-bg: #0b1412;
-  --code-bg-header: #111c19;
-  --syntax-keyword: #88c0d0;
+  --code-bg: #0d1310;
+  --code-bg-header: #141c17;
+  --syntax-keyword: #8fbfa8;
   --syntax-string: #a3be8c;
-  --syntax-number: #d08770;
-  --syntax-comment: #5b6b74;
-  --syntax-function: #8fbcbb;
-  --syntax-variable: #d8dee9;
-  --syntax-type: #81a1c1;
-  --syntax-operator: #aebac6;
+  --syntax-number: #d0a070;
+  --syntax-comment: #5b6b60;
+  --syntax-function: #8fbcb4;
+  --syntax-variable: #d8ded6;
+  --syntax-type: #81a191;
+  --syntax-operator: #aebcb2;
 }
 
 [data-code-theme='sand'] {
-  --code-bg: #16120e;
-  --code-bg-header: #201a13;
-  --syntax-keyword: #fb4934;
+  --code-bg: #16120c;
+  --code-bg-header: #201a12;
+  --syntax-keyword: #e07a5f;
   --syntax-string: #b8bb26;
-  --syntax-number: #d3869b;
+  --syntax-number: #d3a69b;
   --syntax-comment: #928374;
-  --syntax-function: #fabd2f;
+  --syntax-function: #e0b45f;
   --syntax-variable: #ebdbb2;
-  --syntax-type: #83a598;
+  --syntax-type: #d3a583;
   --syntax-operator: #d5c4a1;
 }
 
 [data-code-theme='plum'] {
-  --code-bg: #120d1b;
-  --code-bg-header: #1a1228;
-  --syntax-keyword: #957fb8;
+  --code-bg: #130d17;
+  --code-bg-header: #1c1424;
+  --syntax-keyword: #b88fc4;
   --syntax-string: #98bb6c;
-  --syntax-number: #d27e99;
-  --syntax-comment: #6a6478;
+  --syntax-number: #d29bb9;
+  --syntax-comment: #6a6078;
   --syntax-function: #7e9cd8;
-  --syntax-variable: #dcd7ba;
-  --syntax-type: #7aa89f;
+  --syntax-variable: #dcd7e4;
+  --syntax-type: #7aa8a8;
   --syntax-operator: #c0bdd0;
 }
 
 [data-code-theme='frost'] {
-  --code-bg: #fbfcfd;
-  --code-bg-header: #f0f2f5;
-  --syntax-keyword: #cf222e;
-  --syntax-string: #0a3069;
-  --syntax-number: #0550ae;
-  --syntax-comment: #6e7781;
-  --syntax-function: #8250df;
-  --syntax-variable: #24292f;
-  --syntax-type: #953800;
-  --syntax-operator: #57606a;
+  --code-bg: #fbfaf7;
+  --code-bg-header: #efede6;
+  --syntax-keyword: #a9713f;
+  --syntax-string: #2f7d4f;
+  --syntax-number: #9a5f0e;
+  --syntax-comment: #8f897c;
+  --syntax-function: #96622f;
+  --syntax-variable: #26231d;
+  --syntax-type: #2457a6;
+  --syntax-operator: #57524a;
 }

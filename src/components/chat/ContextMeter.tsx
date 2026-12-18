@@ -7,6 +7,22 @@ import { useUiStore } from '../../stores/ui'
 import { BrainIcon, ChevronRightIcon, InfoIcon, RefreshIcon, SettingsIcon } from '../ui/icons'
 import { Popover } from '../ui/Popover'
 
+/** 后端预算分项的展示配色映射；未知来源按草稿色处理，不丢数据。 */
+function segmentPartKey(label: string): 'summary' | 'recent' | 'files' | 'draft' {
+  switch (label) {
+    case '系统提示':
+    case '工具定义':
+      return 'summary'
+    case '历史对话':
+      return 'recent'
+    case '工具结果':
+    case '图片':
+      return 'files'
+    default:
+      return 'draft'
+  }
+}
+
 /**
  * 上下文智能 HUD：工具栏里是一枚紧凑占用胶囊，点开是完整的「记忆面板」。
  *
@@ -39,8 +55,9 @@ export function ContextMeter() {
   const settings = useSettingsStore((s) => s.settings)
   const setView = useUiStore((s) => s.setView)
 
-  // 窗口取值优先级：软上限 > 后端实际采用值 > 会话覆盖 > 全局设置。
-  const configuredCtx = ctxLimit || activeCtx || sessionConfig?.numCtx || settings.numCtx || 0
+  // 窗口取值优先级：后端预算闸门解析出的真实窗口 > 软上限 > 引擎上报 > 会话/全局设置。
+  // 之前 llama.cpp 的软上限恒为 0，面板会按 8192 假设计算，现在用后端预检值校正。
+  const configuredCtx = contextUsage?.limit || ctxLimit || activeCtx || sessionConfig?.numCtx || settings.numCtx || 0
   const ctxAssumed = configuredCtx <= 0
   const ctx = configuredCtx || 8192
 
@@ -111,15 +128,9 @@ export function ContextMeter() {
     ? contextUsage.segments
         .filter((segment) => segment.tokens > 0)
         .map((segment) => ({
-          // 复用既有配色：系统→摘要色、历史→近期消息色、工具→资料色、输入→草稿色。
-          key:
-            segment.label === '工具结果'
-              ? 'files'
-              : segment.label === '系统提示'
-                ? 'summary'
-                : segment.label === '历史对话'
-                  ? 'recent'
-                  : 'draft',
+          // 复用既有配色：系统/工具定义→摘要色，历史→近期消息色，
+          // 工具结果/图片→资料色，本轮输入→草稿色。
+          key: segmentPartKey(segment.label),
           label: segment.label,
           value: segment.tokens,
         }))

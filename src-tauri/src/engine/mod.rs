@@ -1,6 +1,7 @@
 pub mod adapter;
 pub mod catalog;
 pub mod compat;
+pub mod context_budget;
 pub mod manager;
 pub mod ollama;
 pub mod openai_compat;

@@ -65,25 +65,54 @@ impl ServicePool {
         false
     }
 
-    /// 退出时的完整服务收尾：卸载 Ollama 驻留模型 + 停本应用 spawn 的服务进程
-    /// + 终止用户自己启动的外部 Ollama / LM Studio 服务。
+    /// 退出时的服务收尾：**只回收由本应用自己 spawn 的服务进程**。
     ///
-    /// 与 `stop()`（用户主动停止单个服务）的区别：退出时用户要的是「一个不留」，
-    /// 因此外部服务也一并终止，确保没有任何模型继续占用内存/显存。
+    /// 严格不终止用户独立启动的外部服务（Ollama / LM Studio / 其它 OpenAI
+    /// Compatible 服务）——这些进程不是 ForU 创建的，应用退出时无权杀掉它们。
+    /// 旧实现在此调用 terminate_external() 用 `pkill -x ollama` 杀掉所有 ollama
+    /// 进程，属于误杀用户外部服务，已移除。
+    ///
+    /// 区分口径：
+    /// - `children` 里是 ForU 自己 spawn 的服务进程 → 退出时必须回收；
+    /// - 外部服务不在 `children` 里 → 退出时完全不碰（既不 kill 也不卸载其模型）；
+    /// - 用户主动在设置页点「停止并卸载」时，才走 providers::stop() 那条显式
+    ///   授权路径去 terminate_external()，与本退出路径无关。
     pub fn stop_all_on_exit(&self, timeout: Duration) {
-        self.stop_all_with_timeout(timeout);
-        // 外部服务（GUI / 终端自行启动）不在 children 里，单独终止。
-        // 顺序：先卸载驻留模型再 kill 进程，避免直接 kill 时权重还留在显存里。
-        for kind in ["ollama", "lmstudio"] {
-            if terminate_external(kind) {
-                log::info!("退出时已终止外部服务: {kind}");
+        self.stop_owned_children_with_timeout(timeout);
+    }
+
+    /// 仅停止本应用自己 spawn 的子进程，不触碰任何外部服务状态。
+    ///
+    /// 优雅收尾：先请求正常退出（Unix SIGTERM），有界等待；超时后受控强制
+    /// 终止（SIGKILL / Windows TerminateProcess）；最后 wait() 回收避免僵尸。
+    pub fn stop_owned_children_with_timeout(&self, timeout: Duration) {
+        if let Ok(mut m) = self.children.lock() {
+            for (kind, mut child) in m.drain() {
+                #[cfg(unix)]
+                {
+                    // 先礼后兵：TERM 让服务有机会释放监听端口与显存。
+                    super::sidecar::send_signal(child.id(), "TERM");
+                }
+                let deadline = Instant::now() + timeout;
+                while Instant::now() < deadline {
+                    if child.try_wait().ok().flatten().is_some() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                // 超时仍在：强制终止并回收。对已退出的进程重复 kill 是安全的空操作。
+                if child.try_wait().ok().flatten().is_none() {
+                    let _ = child.kill();
+                }
+                let _ = child.wait();
+                log::info!("退出时已回收本应用服务进程: {kind}");
             }
         }
     }
 
+    /// 用户主动「停止并卸载」单个外部服务时使用：先卸载驻留模型释放显存，
+    /// 再停本应用 spawn 的同名服务。仅在显式授权路径调用，退出流程不得使用。
     pub fn stop_all_with_timeout(&self, timeout: Duration) {
-        // 先卸载 Ollama 驻留模型，再停进程：很多用户是从 GUI 启动 Ollama，
-        // 进程不属于本应用，单纯 kill 无法释放已经加载进内存/显存的模型。
         unload_ollama_models_sync_with_timeout(timeout);
         if let Ok(mut m) = self.children.lock() {
             for (_, mut child) in m.drain() {
@@ -516,6 +545,59 @@ mod tests {
         pool.stop_all_with_timeout(Duration::ZERO);
         assert!(started.elapsed() < Duration::from_millis(100));
         assert!(sync_http(OLLAMA_PORT, "/api/ps", None, Instant::now()).is_none());
+    }
+
+    /// 退出清理只回收本应用自己 spawn 的子进程。
+    /// 这是「外部服务保护」的核心回归：退出路径绝不能 pkill 用户的
+    /// Ollama / LM Studio。空 children 时 stop_all_on_exit 必须是纯空转，
+    /// 不访问任何外部服务端口（否则等于在干预外部进程）。
+    #[test]
+    fn exit_cleanup_empty_pool_never_touches_external_services() {
+        let pool = ServicePool::new();
+        let started = Instant::now();
+        pool.stop_all_on_exit(Duration::from_millis(200));
+        // 空池应在远小于超时时间内返回：没有任何 HTTP/kill 外部动作。
+        assert!(
+            started.elapsed() < Duration::from_millis(150),
+            "空池退出清理耗时过长，疑似访问了外部服务: {:?}",
+            started.elapsed()
+        );
+        // 确认 children 仍为空（没有被外部逻辑污染）。
+        assert!(pool.children.lock().unwrap().is_empty());
+    }
+
+    /// 退出清理必须真正杀掉本应用 spawn 的子进程，并清空池。
+    #[cfg(unix)]
+    #[test]
+    fn exit_cleanup_reaps_owned_child_process() {
+        use std::process::{Command, Stdio};
+
+        let pool = ServicePool::new();
+        // 无害的长睡进程，模拟本应用 spawn 的服务子进程。
+        let child = Command::new("/bin/sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id();
+        pool.insert("test-owned", child);
+        assert!(pool.has("test-owned"));
+
+        pool.stop_all_on_exit(Duration::from_secs(2));
+
+        // 池已清空；进程已被回收（kill -0 失败）。
+        assert!(!pool.has("test-owned"));
+        let alive = Command::new("/bin/kill")
+            .arg("-0")
+            .arg(pid.to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(!alive, "退出清理未回收本应用子进程 pid={pid}");
     }
 
     /// 未知服务类型的终止必须安全空转，不能误杀任何进程。

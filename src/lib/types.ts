@@ -42,6 +42,247 @@ export interface TaskContinueView {
   continuePrompt: string
 }
 
+/** P3.2 B2：任务活动事件类型。 */
+export type TaskActivityEventType =
+  | 'task_started'
+  | 'agent_phase'
+  | 'tool_call_started'
+  | 'tool_call_succeeded'
+  | 'tool_call_failed'
+  | 'approval_waiting'
+  | 'approval_resolved'
+  | 'approval_requested'
+  | 'approval_approved'
+  | 'approval_rejected'
+  | 'approval_expired'
+  | 'approval_cancelled'
+  | 'file_created'
+  | 'file_modified'
+  | 'file_deleted'
+  | 'file_moved'
+  | 'file_copied'
+  | 'restore_started'
+  | 'restore_file_restored'
+  | 'restore_file_already'
+  | 'restore_file_skipped'
+  | 'restore_file_conflict'
+  | 'restore_file_failed'
+  | 'restore_completed'
+  | 'restore_partial_failure'
+  | 'task_completed'
+  | 'task_failed'
+  | 'task_cancelled'
+
+/** P3.2 B2：活动状态（决定图标与配色）。 */
+export type TaskActivityStatus = 'info' | 'running' | 'success' | 'error' | 'pending'
+
+/** P3.2 B2：单条任务活动记录。追加写，不含模型逐 Token 输出。 */
+export interface TaskActivity {
+  id: string
+  sessionId: string
+  turnId: string | null
+  eventType: TaskActivityEventType
+  title: string
+  detail: string
+  status: TaskActivityStatus
+  metadata: Record<string, unknown>
+  createdAt: number
+}
+
+/** P3.2 B2：一页活动记录（游标分页）。items 按时间正序。 */
+export interface TaskActivityPage {
+  items: TaskActivity[]
+  hasMore: boolean
+  nextCursor: string | null
+}
+
+/** P3.2 B3：审批状态机。终态不可再被改写。 */
+export type ApprovalStatus = 'pending' | 'approved' | 'rejected' | 'cancelled' | 'expired'
+
+/** P3.2 B3：单条审批记录（后端持久化，task_id = session_id）。 */
+export interface ApprovalRecord {
+  approvalId: string
+  sessionId: string
+  turnId: string | null
+  toolName: string
+  requestPayload: AgentApprovalRequest
+  permissionScope: string
+  status: ApprovalStatus
+  decision: string | null
+  decisionReason: string | null
+  requestedAt: number
+  decidedAt: number | null
+  expiresAt: number
+}
+
+/** P3.2 B3：一页审批记录（游标分页）。items 按时间正序。 */
+export interface ApprovalPage {
+  items: ApprovalRecord[]
+  hasMore: boolean
+  nextCursor: string | null
+}
+
+/** P3.2 B4：文件变更操作类型。 */
+export type FileOperation = 'created' | 'modified' | 'deleted' | 'moved' | 'copied'
+
+/** P3.2 B4：采集可信度。exact = 文件工具精确采集；inferred = shell/MCP 快照推断。 */
+export type FileChangeConfidence = 'exact' | 'inferred'
+
+/**
+ * P3.2 B4：单条文件变更事实记录。
+ * beforeHash / afterHash 为内容 SHA-256；null 表示文件不存在（区别于空文件 hash）。
+ * hashError 非空表示当时无法读取/计算 hash（状态未知，不伪造为不存在）。
+ */
+export interface FileChangeRecord {
+  changeId: string
+  sessionId: string
+  turnId: string | null
+  activityId: string | null
+  filePath: string
+  oldPath: string | null
+  operation: FileOperation
+  sourceType: 'tool' | 'shell' | 'mcp'
+  sourceName: string
+  beforeHash: string | null
+  afterHash: string | null
+  confidence: FileChangeConfidence
+  hashError: string | null
+  createdAt: number
+}
+
+/** P3.2 B4：一页文件变更记录（游标分页）。items 按时间正序。 */
+export interface FileChangePage {
+  items: FileChangeRecord[]
+  hasMore: boolean
+  nextCursor: string | null
+}
+
+/** P3.2 B5：差异中的一行，与 CheckpointDiffLine 结构一致。 */
+export type FileDiffLine = CheckpointDiffLine
+
+/** P3.2 B5：差异中的改动块，复用 CheckpointDiffHunk 结构。 */
+export type FileDiffHunk = CheckpointDiffHunk
+
+/**
+ * P3.2 B5：差异摘要（列表用，不含 hunks）。
+ * status: ready=可展示差异 / empty=无行级变化 / binary / too_large / read_error /
+ * hash_mismatch=拒绝展示 / no_snapshot=推断或无历史内容。
+ */
+export interface FileDiffSummary {
+  changeId: string
+  turnId: string | null
+  filePath: string
+  oldPath: string | null
+  operation: FileOperation
+  confidence: FileChangeConfidence
+  sourceName: string
+  status: string
+  hasContent: boolean
+  added: number
+  removed: number
+  truncated: boolean
+  beforeHash: string | null
+  afterHash: string | null
+  note: string
+  createdAt: number
+}
+
+/** P3.2 B5：当前工作区文件与 Agent 最后一次写入 Hash 的一致性。 */
+export interface FileCurrentState {
+  /** matching / changed / missing / no_workspace / read_error */
+  state: string
+  currentHash: string | null
+  expectedHash: string | null
+  note: string
+}
+
+/** P3.2 B5：单条变更完整差异（hunks + 当前文件一致性）。 */
+export interface FileDiffDetail {
+  summary: FileDiffSummary
+  hunks: FileDiffHunk[]
+  current: FileCurrentState
+}
+
+// ---- P3.2 B6：安全恢复 ----
+
+/** 单文件恢复安全等级（服务端判定）。 */
+export type RestoreSafety = 'already_restored' | 'restorable' | 'conflict' | 'skip'
+
+/** 三方 Hash 比较的单文件判定。A=快照 / B=Agent 最近写入 / C=当前。 */
+export interface RestoreDecision {
+  filePath: string
+  operation: FileOperation
+  restoreTargetHash: string | null
+  afterHash: string | null
+  currentHash: string | null
+  safety: RestoreSafety
+  reason: string
+  confidence: FileChangeConfidence
+  canRestore: boolean
+}
+
+/** 恢复预览（只读）。 */
+export interface RestorePreview {
+  taskId: string
+  checkpointId: string
+  checkpointTruncated: boolean
+  createdAtMs: number
+  decisions: RestoreDecision[]
+  restorableCount: number
+  alreadyRestoredCount: number
+  conflictCount: number
+  skippedCount: number
+  note: string
+}
+
+/** 用户确认恢复时提交的单文件项。 */
+export interface RestoreExecuteItem {
+  filePath: string
+  previewCurrentHash: string | null
+}
+
+/** 单文件恢复结果。 */
+export interface RestoreFileResult {
+  filePath: string
+  restoreStatus: string
+  originalCurrentHash: string | null
+  targetHash: string | null
+  restoredHash: string | null
+  conflictReason: string
+  confidence: FileChangeConfidence
+  blocked: boolean
+}
+
+/** 一次恢复操作的完整结果。 */
+export interface RestoreExecution {
+  restoreId: string
+  taskId: string
+  checkpointId: string
+  createdAtMs: number
+  results: RestoreFileResult[]
+  restoredCount: number
+  skippedCount: number
+  conflictCount: number
+  failedCount: number
+  partialFailure: boolean
+}
+
+/** 持久化的单文件恢复记录。 */
+export interface RestoreRecord {
+  id: string
+  restoreId: string
+  sessionId: string
+  checkpointId: string
+  filePath: string
+  originalCurrentHash: string | null
+  targetHash: string | null
+  restoredHash: string | null
+  restoreStatus: string
+  conflictReason: string
+  confidence: FileChangeConfidence
+  createdAt: number
+}
+
 export interface SessionRecord {
   id: string
   title: string
@@ -65,6 +306,8 @@ export interface ChatSummaryRecord {
   cutoffAt: number
   compressedCount: number
   updatedAt: number
+  /** 摘要格式版本：1 = 旧版摘要；2 = 含工具轮次、按窗口预算截断的摘要。旧记录缺省为 1。 */
+  version?: number
 }
 
 export interface MessageRecord {

@@ -407,6 +407,8 @@ interface ChatState {
   toolCalls: ToolCallEntry[]
   /** 等待用户确认的工具操作；null = 当前没有待审批请求。 */
   pendingApproval: AgentApprovalRequest | null
+  /** 审批响应在途：防止用户连点导致同一请求被重复回应，且提交期间禁用按钮。 */
+  approvalResponding: boolean
   /** 工具轮次已耗尽的助手消息 id：该气泡展示「继续执行」入口。 */
   continueFor: string | null
   /** 回应审批：仅本次允许 / 本会话允许此类 / 拒绝。 */
@@ -701,6 +703,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   thinking: '',
   toolCalls: [],
   pendingApproval: null,
+  approvalResponding: false,
   continueFor: null,
   error: null,
   ttftMs: null,
@@ -2065,14 +2068,28 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   respondApproval: async (decision) => {
     const request = get().pendingApproval
-    if (!request) return
-    // 先本地关闭弹窗：后端收到决定后会推送 approvalResolved，
-    // 但用户连点两下时不能把同一个请求重复回应一次。
-    set({ pendingApproval: null })
+    if (!request || get().approvalResponding) return
+    // 提交期间禁用按钮 + 本地守卫，避免用户连点把同一请求重复回应两次。
+    // 关键：不能在 IPC 之前关闭弹窗。后端在决策真正落库后才唤醒等待中的工具；
+    // 若 IPC 失败就提前关窗，任务会一直停在 waiting_approval，用户却看不到
+    // 任何可重试的入口。只有收到后端确认（applied=true）或明确的终态反馈
+    // （applied=false：已过期/已决策）才关闭，失败则保留弹窗供用户重试。
+    set({ approvalResponding: true })
     try {
-      await ipc.agentApprovalRespond(request.id, decision)
+      const applied = await ipc.agentApprovalRespond(request.id, decision)
+      // 仅在弹窗仍是本请求时收尾：提交期间若已被 approvalResolved 事件或
+      // 上一轮取消清掉，就不要误关掉新出现的另一条审批。
+      if (get().pendingApproval?.id === request.id) {
+        set({ pendingApproval: null })
+      }
+      if (!applied) {
+        useUiStore.getState().toast('info', '该审批已被处理或已过期，无需再次操作')
+      }
     } catch (error) {
-      useUiStore.getState().toast('error', `审批失败：${errorMessage(error)}`)
+      // 保留弹窗，让用户能看到失败并重试；否则任务会静默卡在等待审批。
+      useUiStore.getState().toast('error', `审批失败：${errorMessage(error)}，请重试`)
+    } finally {
+      set({ approvalResponding: false })
     }
   },
 

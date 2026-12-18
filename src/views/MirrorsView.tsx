@@ -15,12 +15,15 @@ import { formatBytes } from '../lib/utils'
 import { useGithubAccelStore } from '../stores/githubAccel'
 import { useUiStore } from '../stores/ui'
 import {
+  ActivityIcon,
   AlertIcon,
+  BoxIcon,
   ChevronRightIcon,
   ClockIcon,
   CopyIcon,
   DownloadIcon,
   GlobeIcon,
+  ServerIcon,
   InfoIcon,
   RefreshIcon,
   SearchIcon,
@@ -29,6 +32,7 @@ import {
   ZapIcon,
 } from '../components/ui/icons'
 import { Badge, Button, EmptyState } from '../components/ui/primitives'
+import { PageFrame } from '../components/layout/PageFrame'
 import { Switch } from '../components/ui/Switch'
 import { ConfirmDialog } from '../components/ui/Dialog'
 
@@ -104,6 +108,7 @@ function MirrorsSkeleton() {
 
 export function MirrorsView() {
   const toast = useUiStore((s) => s.toast)
+  const setDockHealth = useUiStore((s) => s.setDockHealth)
   const [catalog, setCatalog] = useState<MirrorCatalog | null>(null)
   const [status, setStatus] = useState<MirrorStatus | null>(null)
   const [config, setConfig] = useState<MirrorConfig | null>(null)
@@ -126,6 +131,13 @@ export function MirrorsView() {
   const [planPending, setPlanPending] = useState(false)
   const loadedRef = useRef(false)
   const autoProbeRef = useRef('')
+
+  // 只有真实失败（加载/缓存错误、测速不可达、应用动作失败）才点亮 Dock 指示点；
+  // 待应用的配置改动不算异常，避免正常编辑时满屏红点。
+  const mirrorFault = !!loadError || !!cacheError
+    || Object.values(probes).some((probe) => !probe.ok)
+    || actions.some((action) => action.status === 'failed')
+  useEffect(() => { setDockHealth({ mirrors: mirrorFault }) }, [mirrorFault, setDockHealth])
 
   const refreshStatus = useCallback(async () => {
     const next = await ipc.mirrorStatus()
@@ -399,61 +411,63 @@ export function MirrorsView() {
 
   if (loading && !catalog) {
     return (
-      <div className="mx-view">
-        <div className="mx-col"><MirrorsSkeleton /></div>
-      </div>
+      <PageFrame title="网络与换源" desc="GitHub 加速与开发工具国内源统一管理，只写入托管区块，随时可回滚。">
+        <MirrorsSkeleton />
+      </PageFrame>
     )
   }
   if (loadError || !catalog || !status || !config) {
     return (
-      <div className="mx-view">
+      <PageFrame title="网络与换源" desc="GitHub 加速与开发工具国内源统一管理，只写入托管区块，随时可回滚。">
         <EmptyState
           icon={<GlobeIcon size={22} />}
           title="暂时无法读取网络配置"
           description={loadError || '请稍后重试。已有配置不会被修改。'}
           action={<Button variant="primary" loading={loading} onClick={() => void loadBootstrap()}><RefreshIcon size={14} /> 重新加载</Button>}
         />
-      </div>
+      </PageFrame>
     )
   }
 
   return (
-    <div className="mx-view" data-view="mirrors">
-      <div className="mx-col">
-        <header className="mx-head">
-          <div className="mx-head__text">
-            <h1 className="mx-head__title">网络与换源</h1>
-            <p className="mx-head__desc">GitHub 加速与开发工具国内源统一管理，只写入托管区块，随时可回滚。</p>
-          </div>
-          <div className="mx-head__actions">
-            <Button variant="primary" loading={busy === 'full'} disabled={blocked} onClick={() => void applyWith(recommendedConfig(config), '一键全量配置')}>
-              <ZapIcon size={14} /> 一键全量配置
-            </Button>
-            <Button variant="outline" disabled={blocked} onClick={() => setConfirm({ kind: 'official' })}>恢复官方源</Button>
-          </div>
-        </header>
+    <PageFrame
+      title="网络与换源"
+      desc="GitHub 加速与开发工具国内源统一管理，只写入托管区块，随时可回滚。"
+      actions={
+        <>
+          <Button variant="primary" loading={busy === 'full'} disabled={blocked} onClick={() => void applyWith(recommendedConfig(config), '一键全量配置')}>
+            <ZapIcon size={14} /> 一键全量配置
+          </Button>
+          <Button variant="outline" disabled={blocked} onClick={() => setConfirm({ kind: 'official' })}>恢复官方源</Button>
+        </>
+      }
+    >
 
-        <div className="mx-statebar" aria-label="当前状态">
-          <span className="mx-statebar__item">
-            <span className="mx-statebar__key">GitHub 加速</span>
+        <div className="mx-overview" aria-label="当前状态">
+          <div className="mx-overview__card">
+            <span className="mx-overview__ico"><GlobeIcon size={15} /></span>
+            <span className="mx-overview__key">GitHub 加速</span>
             <strong className={githubOn ? 'is-on' : ''}>{githubOn ? presetLabel('github') : '未启用'}</strong>
-          </span>
-          <span className="mx-statebar__item">
-            <span className="mx-statebar__key">国内源</span>
-            <strong>{configuredCount} / 7</strong>
-          </span>
-          <span className="mx-statebar__item">
-            <span className="mx-statebar__key">Homebrew</span>
+          </div>
+          <div className="mx-overview__card">
+            <span className="mx-overview__ico"><ServerIcon size={15} /></span>
+            <span className="mx-overview__key">国内源已配置</span>
+            <strong>{configuredCount} <small>/ 7</small></strong>
+          </div>
+          <div className="mx-overview__card">
+            <span className="mx-overview__ico"><BoxIcon size={15} /></span>
+            <span className="mx-overview__key">Homebrew</span>
             <strong>{status.brewInstalled ? (brewOn ? presetLabel('homebrew') : '官方源') : '未检测到'}</strong>
-          </span>
-          <span className="mx-statebar__item">
-            <span className="mx-statebar__key">最近应用</span>
+          </div>
+          <div className="mx-overview__card">
+            <span className="mx-overview__ico"><ClockIcon size={15} /></span>
+            <span className="mx-overview__key">最近应用</span>
             <strong>{formatApplied(status.appliedAt)}</strong>
-          </span>
-          <span className="mx-statebar__tail" title={`已保留 ${status.backupCount} 份备份${status.restoredAt ? ' · 最近已回滚' : ''}`}>
-            <ClockIcon size={12} /> {status.backupCount} 份备份
-          </span>
-          <Badge tone={dirty ? 'warning' : 'success'}>{dirty ? '有未应用更改' : '已应用'}</Badge>
+          </div>
+          <div className="mx-overview__status">
+            <Badge tone={dirty ? 'warning' : 'success'}>{dirty ? '有未应用更改' : '已应用'}</Badge>
+            <span title={`已保留 ${status.backupCount} 份备份${status.restoredAt ? ' · 最近已回滚' : ''}`}><ClockIcon size={12} /> {status.backupCount} 份备份</span>
+          </div>
         </div>
 
         {dirty ? (
@@ -468,9 +482,15 @@ export function MirrorsView() {
           </div>
         ) : null}
 
-        <section className="mx-panel">
+        <section className="mx-panel mx-panel--gh">
           <div className="mx-panel__head">
-            <h2>GitHub 加速</h2>
+            <div className="mx-panel__title">
+              <span className="mx-panel__ico"><GlobeIcon size={15} /></span>
+              <div>
+                <h2>GitHub 加速</h2>
+                <p>粘贴链接，走当前网关加速打开仓库、Release 与 Raw 文件。</p>
+              </div>
+            </div>
             <ProbeBadge result={ghProbe} loading={probing} />
           </div>
           <div className="mx-gh__input">
@@ -496,18 +516,22 @@ export function MirrorsView() {
             <div className="mx-gh__empty">支持仓库 / Release / Raw，也可输入 <code>octocat/Hello-World</code>。</div>
           )}
           <div className="mx-gh__gateway">
-            <label htmlFor="mx-github-source">网关</label>
-            <select id="mx-github-source" className="input input--sm" value={config.github} onChange={(event) => setSource('github', event.target.value)}>
-              {githubPresets.map((preset) => <option key={preset.id} value={preset.id}>{preset.label}</option>)}
-              <option value="custom">自定义地址</option>
-            </select>
-            {config.github === 'custom' ? (
-              <input className="input input--sm" value={config.custom.github ?? ''} placeholder="https://proxy.example.com"
-                aria-label="自定义 GitHub 网关" onChange={(event) => setConfig((prev) => prev ? { ...prev, custom: { ...prev.custom, github: event.target.value } } : prev)} />
-            ) : null}
-            <Button size="sm" variant="outline" loading={busy === 'probe'} disabled={blocked || !githubProbeUrl} onClick={() => void runProbe([githubProbeUrl])}>测速</Button>
-            <Button size="sm" variant="outline" loading={busy === 'autoGithub'} disabled={blocked} onClick={() => void autoPickGithub()}><ZapIcon size={13} /> 自动优选</Button>
-            {config.github !== status.config.github ? <Badge tone="warning">未应用</Badge> : null}
+            <div className="mx-gh__gateway-main">
+              <label htmlFor="mx-github-source">加速网关</label>
+              <select id="mx-github-source" className="input input--sm" value={config.github} onChange={(event) => setSource('github', event.target.value)}>
+                {githubPresets.map((preset) => <option key={preset.id} value={preset.id}>{preset.label}</option>)}
+                <option value="custom">自定义地址</option>
+              </select>
+              {config.github === 'custom' ? (
+                <input className="input input--sm" value={config.custom.github ?? ''} placeholder="https://proxy.example.com"
+                  aria-label="自定义 GitHub 网关" onChange={(event) => setConfig((prev) => prev ? { ...prev, custom: { ...prev.custom, github: event.target.value } } : prev)} />
+              ) : null}
+            </div>
+            <div className="mx-gh__gateway-actions">
+              <Button size="sm" variant="outline" loading={busy === 'probe'} disabled={blocked || !githubProbeUrl} onClick={() => void runProbe([githubProbeUrl])}><ActivityIcon size={13} /> 测速</Button>
+              <Button size="sm" variant="outline" loading={busy === 'autoGithub'} disabled={blocked} onClick={() => void autoPickGithub()}><ZapIcon size={13} /> 自动优选</Button>
+              {config.github !== status.config.github ? <Badge tone="warning">未应用</Badge> : null}
+            </div>
           </div>
           <div className="mx-gh__links">
             <span>常用</span>
@@ -518,10 +542,16 @@ export function MirrorsView() {
           </div>
         </section>
 
-        <section className="mx-panel">
+        <section className="mx-panel mx-panel--srcs">
           <div className="mx-panel__head">
-            <h2>国内源</h2>
-            <Button size="sm" variant="ghost" loading={busy === 'probe'} disabled={blocked} onClick={() => void runProbe(catalog.presets.map((preset) => preset.probe))}>测速全部候选</Button>
+            <div className="mx-panel__title">
+              <span className="mx-panel__ico"><ServerIcon size={15} /></span>
+              <div>
+                <h2>国内源</h2>
+                <p>为各开发工具选择国内镜像，配置只写入托管区块。</p>
+              </div>
+            </div>
+            <Button size="sm" variant="ghost" loading={busy === 'probe'} disabled={blocked} onClick={() => void runProbe(catalog.presets.map((preset) => preset.probe))}><ActivityIcon size={13} /> 测速全部</Button>
           </div>
           <div className="mx-srcs">
             {catalog.categories.filter((category) => category.id !== 'github').map((category) => {
@@ -530,19 +560,25 @@ export function MirrorsView() {
               const probe = preset ? probeOf(preset.probe) : undefined
               return (
                 <div className="mx-src" key={category.id}>
-                  <span className={`mx-src__dot ${id === 'official' ? '' : 'is-on'}`} />
-                  <span className="mx-src__name">{category.label}</span>
-                  <strong className="mx-src__value" title={preset?.home ?? '官方源'}>{presetLabel(category.id)}</strong>
-                  <span className={`mx-src__probe${probe ? probe.ok ? ' is-ok' : ' is-bad' : ''}`} title={probe ? probe.error || `${probe.url} · HTTP ${probe.status}` : undefined}>
-                    {probe ? (probe.ok ? `${probe.latencyMs}ms` : '不可达') : busy === 'probe' && probing && preset ? '…' : ''}
-                  </span>
-                  <select className="input input--sm mx-src__select" id={`mx-source-${category.id}`} aria-label={`${category.label}源`} value={id} onChange={(event) => setSource(category.id, event.target.value)}>
-                    {catalog.presets.filter((item) => item.category === category.id).map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}
-                    <option value="custom">自定义地址</option>
-                  </select>
-                  {preset ? (
-                    <button type="button" className="mx-icon-btn" title={`测速 ${category.label}`} aria-label={`测速 ${category.label}`} disabled={blocked} onClick={() => void runProbe([preset.probe])}><WrenchIcon size={13} /></button>
-                  ) : <span className="mx-src__slot" aria-hidden="true" />}
+                  <div className="mx-src__info">
+                    <span className={`mx-src__dot ${id === 'official' ? '' : 'is-on'}`} />
+                    <div className="mx-src__labels">
+                      <span className="mx-src__name">{category.label}</span>
+                      <span className="mx-src__desc">{category.desc}</span>
+                    </div>
+                  </div>
+                  <div className="mx-src__controls">
+                    <select className="input input--sm mx-src__select" id={`mx-source-${category.id}`} aria-label={`${category.label}源`} value={id} onChange={(event) => setSource(category.id, event.target.value)}>
+                      {catalog.presets.filter((item) => item.category === category.id).map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}
+                      <option value="custom">自定义地址</option>
+                    </select>
+                    <span className={`mx-src__probe${probe ? probe.ok ? ' is-ok' : ' is-bad' : ''}`} title={probe ? probe.error || `${probe.url} · HTTP ${probe.status}` : undefined}>
+                      {probe ? (probe.ok ? `${probe.latencyMs}ms` : '不可达') : busy === 'probe' && probing && preset ? '…' : ''}
+                    </span>
+                    {preset ? (
+                      <button type="button" className="mx-icon-btn" title={`测速 ${category.label}`} aria-label={`测速 ${category.label}`} disabled={blocked} onClick={() => void runProbe([preset.probe])}><WrenchIcon size={13} /></button>
+                    ) : <span className="mx-src__slot" aria-hidden="true" />}
+                  </div>
                   {id === 'custom' ? (
                     <input className="input input--sm mx-src__custom" value={config.custom[category.id] ?? ''} placeholder="https://mirror.example.com"
                       aria-label={`${category.label}自定义地址`} onChange={(event) => setConfig((prev) => prev ? { ...prev, custom: { ...prev.custom, [category.id]: event.target.value } } : prev)} />
@@ -553,9 +589,15 @@ export function MirrorsView() {
           </div>
         </section>
 
-        <section className="mx-panel">
+        <section className="mx-panel mx-panel--cache">
           <div className="mx-panel__head">
-            <h2>Homebrew 缓存</h2>
+            <div className="mx-panel__title">
+              <span className="mx-panel__ico"><TrashIcon size={15} /></span>
+              <div>
+                <h2>Homebrew 缓存</h2>
+                <p>清理过期缓存可释放磁盘空间，下载残留会先移到废纸篓。</p>
+              </div>
+            </div>
           </div>
           <div className="mx-cache">
             <strong className="mx-cache__size">{cache?.exists ? formatBytes(cache.bytes) : '—'}</strong>
@@ -647,7 +689,6 @@ export function MirrorsView() {
         ) : null}
 
         <div className="mx-footnote"><InfoIcon size={13} /> 配置只写入托管区块并自动备份；加速网关是第三方公益服务，请勿用于登录账号或传输敏感信息。</div>
-      </div>
 
       <ConfirmDialog open={confirm?.kind === 'official'} onOpenChange={(open) => { if (!open) setConfirm(null) }}
         title="恢复官方源" description="移除写入的 Shell / Git / Homebrew 配置，恢复直连。备份会保留，可随时重新应用。"
@@ -659,6 +700,6 @@ export function MirrorsView() {
         title="清理 Homebrew 缓存"
         description={cleanDownloads ? `执行 brew cleanup --prune=all，并把 ${cache?.path ?? '缓存目录'}/downloads 移到废纸篓（可恢复）。` : '执行 brew cleanup --prune=all，只清理过期缓存，不触碰下载缓存。'}
         confirmText="确认清理" destructive onConfirm={() => void doClean()} />
-    </div>
+    </PageFrame>
   )
 }

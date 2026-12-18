@@ -263,9 +263,30 @@ pub fn run() {
                 }
             }
 
+            // P3.2 B3：进程重启后内存 waiter 全部丢失，遗留的 pending 审批不可能
+            // 再被真实用户决策。统一标记为 expired（decision=restart），保留历史记录
+            // 供 UI 回放；绝不假装 waiter 仍存在，也绝不恢复任何受保护工具的执行。
+            match infra::approval::expire_stale_pending(&conn, infra::fsutil::now_ms()) {
+                Ok(expired) => {
+                    if expired > 0 {
+                        log::warn!("启动协调：已失效 {expired} 个上次遗留的待审批请求");
+                    }
+                }
+                Err(err) => {
+                    log::error!("审批失效协调失败：{}", err.message());
+                }
+            }
+
             // 回收上次残留的推理进程（不阻塞 UI 启动）。
+            // 必须同时做「按 pid 文件精确回收」和「全量扫描兜底」：engine.pid 是单一
+            // 共享文件，会被后续加载覆盖、被停止删除；多模型/切换/孤儿场景下它已无
+            // 法指向真正的残留进程（现场 PID 13963 mlx_vlm 跨会话占 6GB）。全量扫描
+            // 按数据目录 + 后端标记双条件识别，不误杀外部 Ollama / LM Studio。
             let pid_file = paths.engine_pid_file.clone();
-            std::thread::spawn(move || engine::reaper::reap_orphans(&pid_file));
+            let data_dir = paths.data_dir.clone();
+            std::thread::spawn(move || {
+                engine::reaper::reap_startup(&pid_file, &data_dir);
+            });
 
             let app_state = state::AppState::new(&app.handle(), conn, paths)?;
 
@@ -350,39 +371,13 @@ pub fn run() {
                 });
             }
 
-            // 启动预热：后台把上次使用的本地模型提前加载好（走 ensure_ready，
-            // 与手动切换共用同一把锁与状态机）。模型冷加载实测 12-20s，是
-            // 「发送后第一个字很慢」的主要来源；预热后首条消息直接命中就绪引擎。
-            // 只预热本地 sidecar 模型——Ollama / LM Studio 等外部服务保持
-            // 「用时拉起」，避免开机就拉起第三方进程。
-            {
-                let engine = app_state.engine.clone();
-                let db = app_state.db.clone();
-                tauri::async_runtime::spawn(async move {
-                    // 不再 sleep 1500ms：冷加载 12-20s，晚 1.5s 开始就等于窗口期
-                    // 用户发消息必然撞上 loading。预热与首屏扫描并行，磁盘 IO
-                    // 竞争只影响首屏列表刷新速度，不影响对话可用性。
-                    let raw = infra::db::call(&db, |conn| infra::db::kv_get(conn, "active_target"))
-                        .await
-                        .ok()
-                        .flatten();
-                    let Some(raw) = raw else { return };
-                    let Ok(target) = serde_json::from_str::<engine::manager::SwitchTarget>(&raw)
-                    else {
-                        return;
-                    };
-                    let is_local = matches!(
-                        target.format.as_deref(),
-                        Some("gguf") | Some("mlx") | Some("safetensors") | Some("onnx")
-                    );
-                    if !is_local {
-                        return;
-                    }
-                    if let Err(err) = engine.ensure_ready().await {
-                        log::warn!("启动预热未完成: {}", err.message());
-                    }
-                });
-            }
+            // 启动不自动加载模型：active_model_id / active_target 只用于恢复
+            // 「上次选择」，绝不据此拉起推理进程。模型服务占用 GB 级内存/显存，
+            // 开机自动加载会导致启动后长期驻留、电脑卡顿。
+            // 加载时机只保留两处用户主动行为：
+            //   1) 用户在模型库/选择器主动点击加载或切换；
+            //   2) 用户首次发送消息时由 chat 链路按需 ensure_ready()。
+            // 前端 App.tsx 启动时仅调用 engineStatus() 同步展示状态（idle 即未加载）。
 
             // 按设置恢复对外 API 服务（开关/端口/Key 变更由 settings_set 实时重启）。
             {
@@ -467,6 +462,23 @@ pub fn run() {
             commands::task::task_status,
             commands::task::task_continue,
             commands::task::task_cancel,
+            // P3.2 B2：任务活动记录
+            commands::task::task_activity_list,
+            // P3.2 B3：任务审批持久化记录
+            commands::task::task_approval_list,
+            commands::task::task_approval_has_pending,
+            // P3.2 B4：任务文件变更记录（含 B6 预留查询）
+            commands::task::task_file_change_list,
+            commands::task::task_file_change_has_changes,
+            commands::task::task_file_change_latest_hash,
+            commands::task::task_file_change_history,
+            // P3.2 B5：任务文件差异（只读 Diff，不实现恢复）
+            commands::task::task_file_diff_list,
+            commands::task::task_file_diff_detail,
+            commands::task::task_file_diff_current,
+            commands::task::task_restore_preview,
+            commands::task::task_restore_execute,
+            commands::task::task_restore_history,
             commands::chat::chat_compress,
             commands::chat::chat_summary_get,
             commands::chat::chat_plan_get,

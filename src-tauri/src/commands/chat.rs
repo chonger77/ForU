@@ -1,5 +1,9 @@
 //! M1.7 流式聊天链路：Channel 推送、16ms 节流、断开即取消、落库。
 
+// P5.3 上下文管理体验验收：真实模型 + 真实 SQLite，跑 production 压缩/预算路径。
+#[cfg(test)]
+mod p53_acceptance_tests;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::{
     atomic::Ordering,
@@ -20,6 +24,9 @@ use crate::engine::adapter::{
     cancellable, stream_is_corrupted, CancelToken, ChatDone, ChatMessage, ChatReq, Delta,
     EngineAdapter, ImageData,
 };
+use crate::engine::context_budget::{
+    self as context_budget, BudgetAction, BudgetSegment, WindowInfo,
+};
 use crate::error::{AppError, AppResult};
 use crate::infra::db;
 use crate::infra::diagnostics::{self, DiagnosticReport};
@@ -32,6 +39,40 @@ use crate::types::{ChatSummaryRecord, MessageRecord};
 /// 单个工具的总时限。web_search 内部最多顺序探 5 个来源、每次 15s，
 /// 断网时最坏要卡 75 秒；外层必须有硬上限，不能只靠用户手动取消。
 const TOOL_TIMEOUT_SECS: u64 = 20;
+
+/// 没有加载模型时发消息的统一提示。持久化的模型选择不是运行状态，
+/// 必须用户主动加载，绝不隐式恢复上一次的模型。
+const NO_MODEL_LOADED_HINT: &str =
+    "尚未加载模型，请先在模型库/右栏主动加载模型后再发送消息";
+
+/// 发消息前的引擎门禁判定：严格区分「已加载」「正在主动加载」「失败」「未加载」。
+///
+/// 这是 P5.2 隐式恢复修复的核心：**从不读取 active_target**。
+/// - ready + adapter 就位 → Ready，正常发；
+/// - loading → WaitUserLoading，等待用户主动发起的加载完成（保留早到取消）；
+/// - error → Failed；
+/// - idle/stopped（含刚启动、空闲卸载、用户卸载、ready 但 adapter 缺失）→
+///   NeedManualLoad，要求用户先加载，绝不隐式启动/恢复。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChatLoadGate {
+    Ready,
+    WaitUserLoading,
+    Failed,
+    NeedManualLoad,
+}
+
+fn chat_load_gate(state: &str, adapter_present: bool) -> ChatLoadGate {
+    if state == "ready" && adapter_present {
+        ChatLoadGate::Ready
+    } else if state == "loading" {
+        ChatLoadGate::WaitUserLoading
+    } else if state == "error" {
+        ChatLoadGate::Failed
+    } else {
+        // idle / stopped / stopped-like / ready-but-no-adapter：一律要求主动加载。
+        ChatLoadGate::NeedManualLoad
+    }
+}
 
 /// 一轮对话结束时自动从 turn→取消令牌表中注销，避免长期运行后累积。
 struct TurnCancelRegistration<'a> {
@@ -127,7 +168,20 @@ impl TaskTurnGuard {
                 reason: Some("early_exit_before_terminal_event".into()),
             },
         )
-        .map(|_| ())
+        .map(|_| ())?;
+        // P3.2 B2：早退也是一次真实的任务失败，必须留下记录（这里已在阻塞线程内，
+        // 直接同步追加，不再绕一次 spawn_blocking）。
+        crate::infra::activity::append(
+            &conn,
+            session_id,
+            Some(turn_id),
+            crate::infra::activity::event_type::TASK_FAILED,
+            "任务失败",
+            "执行提前结束，未收到正常结束事件",
+            crate::infra::activity::status::ERROR,
+            &serde_json::json!({ "reason": "early_exit_before_terminal_event" }),
+        )?;
+        Ok(())
     }
 }
 
@@ -446,6 +500,19 @@ fn trim_history_to_soft_limit_with_reserve(
         keep_from -= 1;
     }
     history.into_iter().skip(keep_from).collect()
+}
+
+/// 把预算报告的分段转换成前端 `ContextUsage` 事件的分段。
+/// 统计口径由 `context_budget` 统一维护，这里只做结构转换，避免两处各写一份中文标签。
+fn budget_segments_to_context(segments: &[BudgetSegment]) -> Vec<ContextSegment> {
+    segments
+        .iter()
+        .filter(|s| s.tokens > 0)
+        .map(|s| ContextSegment {
+            label: s.label.clone(),
+            tokens: s.tokens,
+        })
+        .collect()
 }
 
 /// 把 settings 里的可拓展采样参数装配为 ChatReq 的 Option 字段——供 custom 模式使用。
@@ -1655,6 +1722,13 @@ pub struct ApprovalContext<'a> {
     /// P3.2 B1：任务场景下用于写 waiting_approval / 恢复 running 的数据库连接。
     /// None = 普通会话，不写任务状态。Some = Agent Task。
     pub task_db: Option<crate::infra::db::Db>,
+    /// P3.2 B3：审批请求/决策持久化数据库连接（所有会话共用主库）。
+    /// 审批是安全关键操作，任何会话的审批都先落库再等待/放行；写入失败一律不放行。
+    pub approval_db: crate::infra::db::Db,
+    /// P3.2 B2：任务活动记录器。None = 普通会话，不产生 Activity 记录。
+    pub activity: Option<&'a crate::infra::activity::ActivityRecorder>,
+    /// P3.2 B4：文件变更记录器。None = 普通会话，不产生 file_changes 记录。
+    pub file_changes: Option<&'a crate::infra::file_changes::FileChangeRecorder>,
     /// 会话级「自动批准工具操作」开关。
     pub auto_approve: bool,
     pub timeout_secs: u64,
@@ -1704,53 +1778,35 @@ pub struct ContextSegment {
     pub tokens: u64,
 }
 
-/// 把本轮 prompt 的分段体积推给前端：用户要能看出「历史 / 工具结果 / 系统提示」
-/// 各占多少，才知道模型为什么忘了某段内容、以及是不是该压缩会话了。
+/// 把本轮 prompt 的完整分段体积推给前端。
+///
+/// 历史上这里只遍历 messages，漏掉 tools 字段、图片，而且 llama.cpp 传入的
+/// soft_ctx_limit 恒为 0，导致面板显示「上限 0 / 占用不全」。现在统一复用
+/// 预算管理器的账本：窗口、分项、计数方法与预检闸门完全一致。
 fn emit_context_usage(
     channel: &Channel<ChatEvent>,
     meta: &ChatEventMeta,
     messages: &[ChatMessage],
-    limit: u64,
+    tools: Option<&Value>,
+    window: WindowInfo,
+    max_output: u32,
+    thinking: bool,
+    calibration: f64,
 ) {
-    let mut system = 0u64;
-    let mut history = 0u64;
-    let mut tools = 0u64;
-    let mut current = 0u64;
-    for message in messages {
-        let mut tokens = estimate_text_tokens(&message.content);
-        if let Some(calls) = message.tool_calls.as_ref() {
-            tokens += estimate_text_tokens(&calls.to_string());
-        }
-        match message.role.as_str() {
-            "system" => system += tokens,
-            "tool" => tools += tokens,
-            "user" => current += tokens,
-            _ => history += tokens,
-        }
-    }
-    let segments = vec![
-        ContextSegment {
-            label: "系统提示".into(),
-            tokens: system,
-        },
-        ContextSegment {
-            label: "历史对话".into(),
-            tokens: history,
-        },
-        ContextSegment {
-            label: "工具结果".into(),
-            tokens: tools,
-        },
-        ContextSegment {
-            label: "本轮输入".into(),
-            tokens: current,
-        },
-    ];
+    let report = context_budget::budget_from_assembled(
+        messages,
+        tools,
+        window,
+        max_output,
+        thinking,
+        calibration,
+    );
     let _ = channel.send(ChatEvent::ContextUsage {
         meta: meta.clone(),
-        segments,
-        total: system + history + tools + current,
-        limit,
+        segments: budget_segments_to_context(&report.segments),
+        total: report.total,
+        // 真实窗口，而不是软裁剪上限；未知时保持 0，前端会显示「未上报」。
+        limit: report.window,
     });
 }
 
@@ -2141,9 +2197,46 @@ async fn await_approval(
     args: &Value,
     cancel: &CancelToken,
 ) -> AppResult<Option<String>> {
+    use crate::infra::approval as approval_repo;
+    use crate::types::ApprovalStatus;
+
     let category = approval_category(tool).unwrap_or("write");
     let id = uuid::Uuid::new_v4().to_string();
-    let rx = ctx.approvals.register(&id)?;
+    let limit = ctx.timeout_secs.clamp(30, 900);
+    let requested_at = now_ms();
+    let expires_at = requested_at.saturating_add((limit as i64).saturating_mul(1000));
+    let payload = approval_payload(&id, tool, category, args);
+
+    // P3.2 B3 ①：先持久化审批请求，落库成功后才登记 waiter 并通知前端。
+    // 任何会话的审批都落库（安全关键操作留痕），写入失败一律不放行、不等待。
+    {
+        let db = ctx.approval_db.clone();
+        let sid = ctx.session_id.to_string();
+        let tid = ctx.meta.turn_id.clone();
+        let tool_name = tool.to_string();
+        let scope = category.to_string();
+        let aid = id.clone();
+        let payload_snapshot = payload.clone();
+        if let Err(err) = db::call(&db, move |conn| {
+            approval_repo::request(
+                conn,
+                &aid,
+                &sid,
+                Some(&tid),
+                &tool_name,
+                &payload_snapshot,
+                &scope,
+                requested_at,
+                expires_at,
+            )
+        })
+        .await
+        {
+            log::error!("审批请求持久化失败（id={id} tool={tool}）：{}", err.message());
+            return Err(err);
+        }
+    }
+
     // P3.2 B1：发出审批请求前写 waiting_approval（仅任务场景）。
     // 使用 metadata 中的 session_id / turn_id 精确定位，状态写入失败不假装成功。
     if let Some(db) = ctx.task_db.clone() {
@@ -2159,16 +2252,49 @@ async fn await_approval(
         })
         .await
         {
-            // 状态写入失败则审批守卫不可靠：清理登记并返回错误，绝不继续。
+            // 状态写入失败则审批守卫不可靠：把已落库的请求标记为 cancelled，
+            // 清理登记并返回错误，绝不继续。
+            let db2 = ctx.approval_db.clone();
+            let aid = id.clone();
+            let _ = db::call(&db2, move |conn| approval_repo::decide(
+                conn,
+                &aid,
+                ApprovalStatus::Cancelled,
+                approval_repo::decision::CANCEL,
+                Some("任务状态写入失败"),
+                now_ms(),
+            ))
+            .await;
             ctx.approvals.forget(&id);
             return Err(err);
         }
     }
+
+    // 持久化成功后才登记内存 waiter：保证前端看到的审批卡一定能被回应。
+    let rx = ctx.approvals.register(&id)?;
     let _ = ctx.channel.send(ChatEvent::ApprovalRequest {
         meta: ctx.meta.clone(),
-        request: approval_payload(&id, tool, category, args),
+        request: payload,
     });
-    let limit = ctx.timeout_secs.clamp(30, 900);
+    // P3.2 B2 / B3：记录「审批请求已发出」。这是真实等待用户决策的时刻。
+    // 用 approval_requested 事件并把 approvalId 写入 metadata，与持久化记录一一对应。
+    if let Some(activity) = ctx.activity {
+        activity
+            .record(
+                crate::infra::activity::event_type::APPROVAL_REQUESTED,
+                &format!("等待审批：{}", tool_display_label(tool)),
+                &tool_call_target(tool, args),
+                crate::infra::activity::status::PENDING,
+                json!({
+                    "tool": tool,
+                    "category": category,
+                    "approvalId": id,
+                    "requestId": id,
+                    "timeoutSecs": ctx.timeout_secs.clamp(30, 900),
+                }),
+            )
+            .await;
+    }
     let mut timed_out = false;
     let outcome = match tokio::time::timeout(
         Duration::from_secs(limit),
@@ -2177,7 +2303,7 @@ async fn await_approval(
     .await
     {
         Ok(Ok(Ok(decision))) => Ok(decision),
-        // 发送端被丢弃（登记被清理）：按拒绝处理，绝不默认放行。
+        // 发送端被丢弃（登记被清理/任务取消）：按拒绝处理，绝不默认放行。
         Ok(Ok(Err(_))) => Ok(crate::state::ApprovalDecision::Deny(None)),
         Ok(Err(error)) => Err(error),
         Err(_) => {
@@ -2187,6 +2313,116 @@ async fn await_approval(
     };
     // 无论结果如何都要清理登记并关闭前端审批卡，避免残留弹窗。
     ctx.approvals.forget(&id);
+
+    // P3.2 B3 ②：决策完成后先持久化终态，再向等待中的 Agent 返回。
+    // 用户主动决策时 IPC 层已原子写入（此处 decide 返回 false 是正常的幂等）；
+    // 超时 / 取消 / 通道丢弃由本层兜底写入。DB 写入失败一律按拒绝处理，绝不放行。
+    let (resolved_status, resolved_decision, resolved_reason): (
+        ApprovalStatus,
+        &str,
+        Option<String>,
+    ) = match &outcome {
+        Ok(crate::state::ApprovalDecision::Allow) => (
+            ApprovalStatus::Approved,
+            approval_repo::decision::ALLOW,
+            None,
+        ),
+        Ok(crate::state::ApprovalDecision::AllowSession) => (
+            ApprovalStatus::Approved,
+            approval_repo::decision::ALLOW_SESSION,
+            None,
+        ),
+        Ok(crate::state::ApprovalDecision::Deny(_)) if timed_out => (
+            ApprovalStatus::Expired,
+            approval_repo::decision::TIMEOUT,
+            Some(format!("等待用户确认超时（{limit} 秒）")),
+        ),
+        Ok(crate::state::ApprovalDecision::Deny(reason)) => (
+            ApprovalStatus::Rejected,
+            approval_repo::decision::DENY,
+            reason.clone(),
+        ),
+        Err(_) => (
+            ApprovalStatus::Cancelled,
+            approval_repo::decision::CANCEL,
+            Some("任务已取消或通道关闭".to_string()),
+        ),
+    };
+    let decided_at = now_ms();
+    let resolved_ok = {
+        let db = ctx.approval_db.clone();
+        let aid = id.clone();
+        let reason = resolved_reason.clone();
+        let status = resolved_status;
+        let decision_s = resolved_decision.to_string();
+        match db::call(&db, move |conn| {
+            approval_repo::decide(
+                conn,
+                &aid,
+                status,
+                &decision_s,
+                reason.as_deref(),
+                decided_at,
+            )
+        })
+        .await
+        {
+            Ok(_) => true,
+            Err(err) => {
+                log::error!("审批决策持久化失败（id={id}）：{}", err.message());
+                false
+            }
+        }
+    };
+
+    // P3.2 B2 / B3：记录审批终态事件（通过 / 拒绝 / 超时 / 取消），与审批表状态对应。
+    if let Some(activity) = ctx.activity {
+        let event_type = match resolved_status {
+            ApprovalStatus::Approved => crate::infra::activity::event_type::APPROVAL_APPROVED,
+            ApprovalStatus::Rejected => crate::infra::activity::event_type::APPROVAL_REJECTED,
+            ApprovalStatus::Expired => crate::infra::activity::event_type::APPROVAL_EXPIRED,
+            ApprovalStatus::Cancelled => crate::infra::activity::event_type::APPROVAL_CANCELLED,
+            ApprovalStatus::Pending => crate::infra::activity::event_type::APPROVAL_REJECTED,
+        };
+        let (decision_label, decision_status) = match resolved_status {
+            ApprovalStatus::Approved => (
+                "审批通过",
+                crate::infra::activity::status::SUCCESS,
+            ),
+            ApprovalStatus::Rejected => (
+                "审批未通过",
+                crate::infra::activity::status::ERROR,
+            ),
+            ApprovalStatus::Expired => (
+                "审批等待超时",
+                crate::infra::activity::status::ERROR,
+            ),
+            ApprovalStatus::Cancelled => (
+                "审批已取消",
+                crate::infra::activity::status::INFO,
+            ),
+            ApprovalStatus::Pending => (
+                "审批中断",
+                crate::infra::activity::status::ERROR,
+            ),
+        };
+        activity
+            .record(
+                event_type,
+                &format!("{decision_label}：{}", tool_display_label(tool)),
+                resolved_reason.as_deref().unwrap_or(""),
+                decision_status,
+                json!({
+                    "tool": tool,
+                    "category": category,
+                    "approvalId": id,
+                    "requestId": id,
+                    "status": resolved_status.as_str(),
+                    "timedOut": timed_out,
+                }),
+            )
+            .await;
+    }
     // P3.2 B1：审批决策完成、继续执行前写回 running（仅任务场景）。
     // Deny / 超时也是"回灌模型换方案、继续本轮"，同样回 running（B1 §4.1）。
     if let Some(db) = ctx.task_db.clone() {
@@ -2209,6 +2445,12 @@ async fn await_approval(
         meta: ctx.meta.clone(),
         request_id: id,
     });
+    // 持久化失败：即便内存决策是"允许"，也绝不放行工具执行。
+    if !resolved_ok && matches!(outcome, Ok(crate::state::ApprovalDecision::Allow | crate::state::ApprovalDecision::AllowSession)) {
+        return Ok(Some(
+            "审批结果持久化失败，为安全起见已拒绝该操作，请重试".to_string(),
+        ));
+    }
     match outcome {
         Ok(crate::state::ApprovalDecision::Allow) => Ok(None),
         Ok(crate::state::ApprovalDecision::AllowSession) => {
@@ -3314,14 +3556,470 @@ async fn run_round_diagnostics(
     Ok(Some((report, block)))
 }
 
+/// P3.2 B2：工具的展示名。内置工具用统一注册表的中文名，MCP/未知工具回退原始名。
+fn tool_display_label(name: &str) -> String {
+    let name = name.trim();
+    if name.is_empty() {
+        return "未知工具".to_string();
+    }
+    crate::infra::tool_metadata::get(name)
+        .map(|meta| meta.display_name.to_string())
+        .unwrap_or_else(|| name.to_string())
+}
+
+/// P3.2 B2：记录一次工具调用开始。
+///
+/// 只记「工具名 + 目标 + 类别」，不记参数原文：参数可能包含凭据或大段内容。
+async fn record_tool_started(
+    activity: Option<&crate::infra::activity::ActivityRecorder>,
+    name: &str,
+    call_id: &str,
+    args: &Value,
+) {
+    let Some(activity) = activity else { return };
+    let target = tool_call_target(name, args);
+    let title = if target.is_empty() {
+        format!("调用工具：{}", tool_display_label(name))
+    } else {
+        format!("调用工具：{} {}", tool_display_label(name), target)
+    };
+    activity
+        .record(
+            crate::infra::activity::event_type::TOOL_STARTED,
+            &title,
+            "",
+            crate::infra::activity::status::RUNNING,
+            json!({
+                "tool": name,
+                "callId": call_id,
+                "category": approval_category(name),
+                "target": target,
+            }),
+        )
+        .await;
+}
+
+/// P3.2 B2：记录一次工具调用的结束（成功 / 失败）。
+///
+/// 摘要取自真实执行结果，控制在几百字以内，不搬运完整输出。
+async fn record_tool_finished(
+    activity: Option<&crate::infra::activity::ActivityRecorder>,
+    name: &str,
+    call_id: &str,
+    result: &Value,
+    duration_ms: u64,
+) {
+    let Some(activity) = activity else { return };
+    let failed = crate::infra::activity::tool_result_failed(result);
+    let summary = crate::infra::activity::summarize_tool_result(result);
+    let (event_type, status, title) = if failed {
+        (
+            crate::infra::activity::event_type::TOOL_FAILED,
+            crate::infra::activity::status::ERROR,
+            format!("工具失败：{}", tool_display_label(name)),
+        )
+    } else {
+        (
+            crate::infra::activity::event_type::TOOL_SUCCEEDED,
+            crate::infra::activity::status::SUCCESS,
+            format!("工具完成：{}", tool_display_label(name)),
+        )
+    };
+    activity
+        .record(
+            event_type,
+            &title,
+            &summary,
+            status,
+            json!({
+                "tool": name,
+                "callId": call_id,
+                "durationMs": duration_ms,
+                "summary": summary,
+                "failed": failed,
+            }),
+        )
+        .await;
+}
+
+// ── P3.2 B4：文件变更采集 ──────────────────────────────────────────────
+//
+// 精确采集：文件工具执行前后对目标文件做内容 hash，生成 exact 记录；
+// 推断采集：shell / MCP 工具执行前后对工作区文本文件做快照差异，生成 inferred 记录。
+// 两类记录都只追加到 file_changes 表，Activity 只记时间线事件，职责分离。
+
+use crate::infra::file_changes as fc;
+use crate::infra::file_diff as fd;
+
+/// 精确采集计划：一个写工具目标文件的前/后采样路径与操作类型。
+#[derive(Debug, Clone)]
+struct PreciseTarget {
+    /// 变更后落库的文件路径（move/copy 用 to）。
+    file_path: String,
+    /// 源路径（move/copy 用 from）。
+    old_path: Option<String>,
+    /// 操作前采样路径（move 用 from，其余用目标）。
+    before_path: String,
+    /// 操作后采样路径（move/copy 用 to，其余用目标）。
+    after_path: String,
+    /// 固定操作类型；None 表示按「操作前是否存在」推断 created/modified。
+    operation: Option<&'static str>,
+}
+
+fn single_path_arg(args: &Value, key: &str) -> Option<String> {
+    args.get(key)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// 从工具名与参数解析精确采集目标。仅文件写工具返回非空。
+fn precise_targets(name: &str, args: &Value) -> Vec<PreciseTarget> {
+    let path = |key| single_path_arg(args, key);
+    match name {
+        "write_file" | "edit_file" => path("path")
+            .map(|p| PreciseTarget {
+                file_path: p.clone(),
+                old_path: None,
+                before_path: p.clone(),
+                after_path: p,
+                operation: None, // 由操作前是否存在决定 created / modified
+            })
+            .into_iter()
+            .collect(),
+        "delete_file" => path("path")
+            .map(|p| PreciseTarget {
+                file_path: p.clone(),
+                old_path: None,
+                before_path: p.clone(),
+                after_path: p,
+                operation: Some(fc::operation::DELETED),
+            })
+            .into_iter()
+            .collect(),
+        "move_file" | "copy_file" => match (path("from"), path("to")) {
+            (Some(from), Some(to)) => {
+                let op = if name == "move_file" {
+                    fc::operation::MOVED
+                } else {
+                    fc::operation::COPIED
+                };
+                vec![PreciseTarget {
+                    file_path: to.clone(),
+                    old_path: Some(from.clone()),
+                    // 移动/复制的「操作前」看源文件内容；「操作后」看目标文件。
+                    before_path: if name == "move_file" { from } else { to.clone() },
+                    after_path: to,
+                    operation: Some(op),
+                }]
+            }
+            _ => Vec::new(),
+        },
+        "apply_patch" => args
+            .get("patches")
+            .and_then(|v| v.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        let p = item
+                            .get("path")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())?
+                            .to_string();
+                        Some(PreciseTarget {
+                            file_path: p.clone(),
+                            old_path: None,
+                            before_path: p.clone(),
+                            after_path: p,
+                            operation: None,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+/// 是否需要 shell / MCP 工作区快照推断。
+fn needs_inference(name: &str) -> bool {
+    name == "run_command" || name.starts_with("mcp__")
+}
+
+/// 在操作前同步采集一组目标路径的内容状态。
+/// 在阻塞线程池调用，避免 hash 阻塞 Tokio poll 线程。
+fn capture_states_sync(workspace: Option<&Workspace>, paths: &[String]) -> Vec<fc::FileHashState> {
+    paths
+        .iter()
+        .map(|rel| match workspace {
+            None => fc::FileHashState::Missing,
+            Some(ws) => match ws.resolve(rel) {
+                Ok(abs) => fc::FileHashState::from_path(&abs),
+                Err(error) => fc::FileHashState::ReadError(format!("路径解析失败: {}", error.message())),
+            },
+        })
+        .collect()
+}
+
+/// P3.2 B5：从文件变更记录器取会话 id（差异落库与 file_changes 对齐）。
+fn recorder_session(approval: Option<&ApprovalContext<'_>>) -> String {
+    approval
+        .and_then(|ctx| ctx.file_changes)
+        .map(|rec| rec.session_id().to_string())
+        .unwrap_or_default()
+}
+
+/// P3.2 B5：从文件变更记录器取 turn id。
+fn recorder_turn(approval: Option<&ApprovalContext<'_>>) -> Option<String> {
+    approval
+        .and_then(|ctx| ctx.file_changes)
+        .map(|rec| rec.turn_id().to_string())
+}
+
+/// P3.2 B5：在操作前同步采集一组目标路径的「受限文本」用于差异计算。
+/// 与 hash 采集同一时刻、同一路径，保证 before/after 文本与 hash 一一对应。
+/// 读取在阻塞线程池完成，且受体积/行数/二进制保护。
+fn capture_texts_sync(workspace: Option<&Workspace>, paths: &[String]) -> Vec<fd::TextSnapshot> {
+    use crate::infra::file_diff::TextSnapshot;
+    paths
+        .iter()
+        .map(|rel| match workspace {
+            None => TextSnapshot::ReadError("无工作区，无法读取文本".into()),
+            Some(ws) => match ws.resolve(rel) {
+                Ok(abs) => TextSnapshot::from_path(&abs),
+                Err(error) => TextSnapshot::ReadError(format!("路径解析失败: {}", error.message())),
+            },
+        })
+        .collect()
+}
+
+/// 把文件变更事实写入 file_changes 表，并在 Activity 时间线记一条对应事件。
+/// 二者职责分离：表存完整 hash 事实，Activity 只做展示且不重复制造事件。
+/// P3.2 B5：同时把对应的差异载荷写入 file_diffs（仅精确记录有真实内容）。
+async fn commit_file_changes(
+    approval: Option<&ApprovalContext<'_>>,
+    records: Vec<fc::RecordInput>,
+    diffs: Vec<fd::DiffInput>,
+) {
+    let Some(approval) = approval else { return };
+    let Some(recorder) = approval.file_changes else { return };
+    if records.is_empty() {
+        return;
+    }
+    // 构造 Activity 事件所需的轻量信息（hash 视为元数据，不是文件内容）。
+    let events: Vec<(&'static str, String, String, String)> = records
+        .iter()
+        .map(|r| {
+            (
+                file_activity_event(r.operation),
+                r.file_path.clone(),
+                r.source_name.clone(),
+                r.confidence.to_string(),
+            )
+        })
+        .collect();
+
+    let written = recorder.commit(records).await;
+    if written == 0 {
+        return;
+    }
+    // B5：差异与 file_changes 同批次落库，失败只记日志，不影响主流程。
+    recorder.commit_diffs(diffs).await;
+    if let Some(activity) = approval.activity {
+        for (event_type, path, source, confidence) in events {
+            let op_label = match event_type {
+                x if x == fc_activity::CREATED => "新建",
+                x if x == fc_activity::MODIFIED => "修改",
+                x if x == fc_activity::DELETED => "删除",
+                x if x == fc_activity::MOVED => "移动",
+                x if x == fc_activity::COPIED => "复制",
+                _ => "变更",
+            };
+            activity
+                .record(
+                    event_type,
+                    &format!("文件{op_label}：{path}"),
+                    &format!("来源 {source} · {confidence}"),
+                    crate::infra::activity::status::INFO,
+                    json!({
+                        "filePath": path,
+                        "sourceName": source,
+                        "confidence": confidence,
+                    }),
+                )
+                .await;
+        }
+    }
+}
+
+/// file_activity_event 使用的事件字符串常量别名（与 activity::event_type 同源）。
+mod fc_activity {
+    pub const CREATED: &str = "file_created";
+    pub const MODIFIED: &str = "file_modified";
+    pub const DELETED: &str = "file_deleted";
+    pub const MOVED: &str = "file_moved";
+    pub const COPIED: &str = "file_copied";
+}
+
+fn file_activity_event(operation: &str) -> &'static str {
+    match operation {
+        fc::operation::CREATED => crate::infra::activity::event_type::FILE_CREATED,
+        fc::operation::MODIFIED => crate::infra::activity::event_type::FILE_MODIFIED,
+        fc::operation::DELETED => crate::infra::activity::event_type::FILE_DELETED,
+        fc::operation::MOVED => crate::infra::activity::event_type::FILE_MOVED,
+        fc::operation::COPIED => crate::infra::activity::event_type::FILE_COPIED,
+        _ => crate::infra::activity::event_type::AGENT_PHASE,
+    }
+}
+
+/// 由精确采集的前后状态构造一条 file_changes 记录输入。
+/// before / after 的 hash_error 合并进 hash_error 字段，hash 取有值者。
+fn build_precise_record(
+    target: &PreciseTarget,
+    before: fc::FileHashState,
+    after: fc::FileHashState,
+    tool: &str,
+    now: i64,
+) -> Option<fc::RecordInput> {
+    let operation = match target.operation {
+        Some(op) => op,
+        None => {
+            // 写文件：操作前不存在 → created，否则 modified。
+            if before.is_present() {
+                fc::operation::MODIFIED
+            } else {
+                fc::operation::CREATED
+            }
+        }
+    };
+    let (before_hash, before_error) = before.into_columns();
+    let (after_hash, after_error) = after.into_columns();
+    let hash_error = before_error.or(after_error);
+    // 操作后文件必须存在（删除除外）：否则视为工具未真正产生变更，不伪造记录。
+    if operation != fc::operation::DELETED && after_hash.is_none() && hash_error.is_none() {
+        return None;
+    }
+    Some(fc::RecordInput {
+        change_id: fc::new_change_id(),
+        session_id: String::new(),
+        turn_id: None,
+        activity_id: None,
+        file_path: target.file_path.clone(),
+        old_path: target.old_path.clone(),
+        operation,
+        source_type: fc::source_type::TOOL,
+        source_name: tool.to_string(),
+        before_hash,
+        after_hash,
+        confidence: fc::confidence::EXACT,
+        hash_error,
+        created_at: now,
+    })
+}
+
+/// 由工作区快照差异构造推断记录输入（shell / MCP）。
+fn build_inferred_records(
+    changes: Vec<fc::InferredChange>,
+    tool: &str,
+    now: i64,
+) -> Vec<fc::RecordInput> {
+    let source_type = fc::source_type_for_tool(tool);
+    changes
+        .into_iter()
+        .map(|change| fc::RecordInput {
+            change_id: fc::new_change_id(),
+            session_id: String::new(),
+            turn_id: None,
+            activity_id: None,
+            file_path: change.file_path,
+            old_path: None,
+            operation: change.operation,
+            source_type,
+            source_name: tool.to_string(),
+            before_hash: change.before_hash,
+            after_hash: change.after_hash,
+            confidence: fc::confidence::INFERRED,
+            hash_error: None,
+            created_at: now,
+        })
+        .collect()
+}
+
+/// P3.2 B2：从工具参数里取出「这条记录最值得展示的目标」。
+/// 只取路径/命令/查询等定位信息，不取全文内容；URL 去掉查询串（可能带令牌）。
+fn tool_call_target(name: &str, args: &Value) -> String {
+    let text = |key: &str| {
+        args.get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("")
+            .to_string()
+    };
+    let raw = match name {
+        "run_command" => text("command"),
+        "web_fetch" | "web_search" => {
+            let url = text("url");
+            // 查询串可能带令牌，只保留 origin + path。
+            url.split('?').next().unwrap_or("").to_string()
+        }
+        "read_many_files" => {
+            let count = args.get("paths").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+            if count > 0 {
+                format!("{count} 个文件")
+            } else {
+                String::new()
+            }
+        }
+        "apply_patch" => {
+            let count = args
+                .get("patches")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            if count > 0 {
+                format!("{count} 个文件")
+            } else {
+                String::new()
+            }
+        }
+        "move_file" | "copy_file" => {
+            let from = text("from");
+            let to = text("to");
+            if from.is_empty() && to.is_empty() {
+                String::new()
+            } else {
+                format!("{from} → {to}")
+            }
+        }
+        _ => {
+            let path = text("path");
+            if !path.is_empty() {
+                path
+            } else {
+                let query = text("query");
+                if !query.is_empty() {
+                    query.chars().take(60).collect()
+                } else {
+                    String::new()
+                }
+            }
+        }
+    };
+    // 目标同样要脱敏：命令尾巴里可能带 KEY=value 形式的凭据。
+    crate::infra::activity::scrub(&raw, 160)
+}
+
 /// 组装一条工具结果卡片（UI 展示 + 落库结构共用）。
 fn tool_entry(
     call: &(String, String, Value),
     result: Value,
     context: Option<String>,
     duration_ms: u64,
-) -> Value {
-    let (id, name, args) = call;
+) -> Value {    let (id, name, args) = call;
     let mut entry = json!({
         "id": id,
         "name": name,
@@ -3443,6 +4141,18 @@ async fn execute_tools_with_context(
         } else {
             validate_tool_args(&name, &args).map(|missing| format!("{missing}"))
         };
+        // P3.2 B2：预检未通过的调用（工具名未知 / 参数非法）从未真正执行，
+        // 只记一条失败，不伪造「工具开始」。
+        if let Some(message) = denial.as_ref() {
+            record_tool_finished(
+                approval.and_then(|ctx| ctx.activity),
+                &name,
+                &id,
+                &json!({ "error": message }),
+                0,
+            )
+            .await;
+        }
         let blocked_entry = denial.map(|message| {
             tool_entry(
                 &(id.clone(), name.clone(), args.clone()),
@@ -3481,6 +4191,14 @@ async fn execute_tools_with_context(
                 let name = name.clone();
                 let args = args.clone();
                 let started = Instant::now();
+                // P3.2 B2：记录工具开始（真实派发时刻，不是模型声称的时刻）。
+                record_tool_started(
+                    approval.and_then(|ctx| ctx.activity),
+                    &name,
+                    &parsed[index].0,
+                    &args,
+                )
+                .await;
                 fs_handles.push((
                     index,
                     tokio::task::spawn_blocking(move || {
@@ -3499,9 +4217,12 @@ async fn execute_tools_with_context(
         }
         let name = name.clone();
         let args = args.clone();
+        let call_id = parsed[index].0.clone();
         let ws = workspace.cloned();
         parallel.push(async move {
             let started = Instant::now();
+            // P3.2 B2：记录工具开始。
+            record_tool_started(approval.and_then(|ctx| ctx.activity), &name, &call_id, &args).await;
             let (mut result, mut context) =
                 exec_tool(
                     &name,
@@ -3543,6 +4264,15 @@ async fn execute_tools_with_context(
     // 先 await 异步工具（联网搜索）：阻塞线程池里的文件读取从 spawn 起就在并行跑，
     // 因此两组任务的实际执行是重叠的，不存在「先读完文件再联网」。
     for (index, result, context, duration_ms) in futures_util::future::join_all(parallel).await {
+        // P3.2 B2：记录工具结束（成功 / 失败）。
+        record_tool_finished(
+            approval.and_then(|ctx| ctx.activity),
+            &parsed[index].1,
+            &parsed[index].0,
+            &result,
+            duration_ms,
+        )
+        .await;
         let entry = tool_entry(&parsed[index], result, context, duration_ms);
         results[index] = Some(attach_params_note(entry, &notes[index]));
     }
@@ -3554,12 +4284,17 @@ async fn execute_tools_with_context(
                 None,
             ),
         };
-        let entry = tool_entry(
-            &parsed[index],
-            result,
-            context,
-            started.elapsed().as_millis() as u64,
-        );
+        let duration_ms = started.elapsed().as_millis() as u64;
+        // P3.2 B2：记录工具结束（成功 / 失败）。
+        record_tool_finished(
+            approval.and_then(|ctx| ctx.activity),
+            &parsed[index].1,
+            &parsed[index].0,
+            &result,
+            duration_ms,
+        )
+        .await;
+        let entry = tool_entry(&parsed[index], result, context, duration_ms);
         results[index] = Some(attach_params_note(entry, &notes[index]));
     }
     if cancel.is_cancelled() {
@@ -3582,6 +4317,8 @@ async fn execute_tools_with_context(
             async move {
                 let (call_id, name, args) = call;
                 let started = Instant::now();
+                // P3.2 B2：记录工具开始。
+                record_tool_started(approval.and_then(|ctx| ctx.activity), name, call_id, args).await;
                 // 子智能体优先用独立配置的模型，未配置时跟主对话共用引擎。
                 let engine = approval.and_then(|ctx| ctx.subagent_engine.or(ctx.engine));
                 let progress =
@@ -3603,6 +4340,15 @@ async fn execute_tools_with_context(
             }
         });
         for (index, result, context, duration_ms) in futures_util::future::join_all(tasks).await {
+            // P3.2 B2：记录工具结束（成功 / 失败）。
+            record_tool_finished(
+                approval.and_then(|ctx| ctx.activity),
+                &parsed[index].1,
+                &parsed[index].0,
+                &result,
+                duration_ms,
+            )
+            .await;
             results[index] = Some(attach_params_note(
                 tool_entry(&parsed[index], result, context, duration_ms),
                 &notes[index],
@@ -3657,12 +4403,59 @@ async fn execute_tools_with_context(
                 None,
             ),
             None => {
+                // P3.2 B2：审批通过后才记录工具开始——真实执行时刻，不含等待审批的时间。
+                record_tool_started(
+                    approval.and_then(|ctx| ctx.activity),
+                    name,
+                    &parsed[index].0,
+                    args,
+                )
+                .await;
+
+                // P3.2 B4：执行前采集。精确文件工具记录目标文件前置状态；
+                // shell / MCP 记录工作区前置快照（受文件数/大小上限与排除规则约束）。
+                let capture_enabled = approval
+                    .and_then(|ctx| ctx.file_changes)
+                    .map(|rec| rec.enabled())
+                    .unwrap_or(false);
+                let targets = if capture_enabled { precise_targets(name, args) } else { Vec::new() };
+                let want_inference = capture_enabled && needs_inference(name);
+                let before_paths: Vec<String> =
+                    targets.iter().map(|t| t.before_path.clone()).collect();
+                let before_len = before_paths.len();
+                let ws_before = workspace.cloned();
+                let before_text_paths = before_paths.clone();
+                let (before_states, before_texts, snapshot_before) =
+                    tokio::task::spawn_blocking(move || {
+                        let states = capture_states_sync(ws_before.as_ref(), &before_paths);
+                        // P3.2 B5：精确文件工具同时采集受限文本，供差异计算。
+                        let texts = if want_inference {
+                            Vec::new()
+                        } else {
+                            capture_texts_sync(ws_before.as_ref(), &before_text_paths)
+                        };
+                        let snapshot = if want_inference {
+                            ws_before.as_ref().map(|ws| fc::snapshot_workspace(&ws.root, &ws.extra_excludes).0)
+                        } else {
+                            None
+                        };
+                        (states, texts, snapshot)
+                    })
+                    .await
+                    .unwrap_or_else(|_| {
+                        (
+                            vec![fc::FileHashState::ReadError("采集任务失败".into()); before_len],
+                            vec![fd::TextSnapshot::ReadError("采集任务失败".into()); before_len],
+                            None,
+                        )
+                    });
+
                 // 子智能体优先用独立配置的模型，未配置时跟主对话共用引擎。
                 let engine = approval.and_then(|ctx| ctx.subagent_engine.or(ctx.engine));
                 let progress = approval.map(|ctx| {
                     ToolProgressSink::new(ctx.channel, ctx.meta, &parsed[index].0)
                 });
-                exec_tool(
+                let exec_result = exec_tool(
                     name,
                     args,
                     workspace,
@@ -3674,9 +4467,115 @@ async fn execute_tools_with_context(
                     state,
                     session_id,
                 )
-                .await
+                .await;
+
+                // P3.2 B4：执行后采集 + 落库。
+                // - 精确工具：仅工具成功（无 error）才落事实，失败不伪造记录。
+                // - shell / MCP：即使命令失败也做最终差异采集（安全边界内）。
+                if capture_enabled {
+                    let succeeded = exec_result.0.get("error").is_none();
+                    let after_paths: Vec<String> =
+                        targets.iter().map(|t| t.after_path.clone()).collect();
+                    let after_len = after_paths.len();
+                    let ws_after = workspace.cloned();
+                    let after_text_paths = after_paths.clone();
+                    let (after_states, after_texts, snapshot_after) =
+                        tokio::task::spawn_blocking(move || {
+                            let states = capture_states_sync(ws_after.as_ref(), &after_paths);
+                            let texts = if want_inference {
+                                Vec::new()
+                            } else {
+                                capture_texts_sync(ws_after.as_ref(), &after_text_paths)
+                            };
+                            let snapshot = if want_inference {
+                                ws_after.as_ref().map(|ws| fc::snapshot_workspace(&ws.root, &ws.extra_excludes).0)
+                            } else {
+                                None
+                            };
+                            (states, texts, snapshot)
+                        })
+                        .await
+                        .unwrap_or_else(|_| {
+                            (
+                                vec![fc::FileHashState::ReadError("采集任务失败".into()); after_len],
+                                vec![fd::TextSnapshot::ReadError("采集任务失败".into()); after_len],
+                                None,
+                            )
+                        });
+
+                    let now = crate::infra::fsutil::now_ms();
+                    let mut records: Vec<fc::RecordInput> = Vec::new();
+                    let mut diffs: Vec<fd::DiffInput> = Vec::new();
+                    if succeeded {
+                        for (index, target) in targets.iter().enumerate() {
+                            let before = before_states.get(index).cloned().unwrap_or_else(|| {
+                                fc::FileHashState::ReadError("采集缺失".into())
+                            });
+                            let after = after_states.get(index).cloned().unwrap_or_else(|| {
+                                fc::FileHashState::ReadError("采集缺失".into())
+                            });
+                            if let Some(record) =
+                                build_precise_record(target, before, after, name, now)
+                            {
+                                // P3.2 B5：精确记录携带真实前后文本 → 计算并校验差异。
+                                let before_text = before_texts.get(index).cloned();
+                                let after_text = after_texts.get(index).cloned();
+                                let session = recorder_session(approval);
+                                let turn = recorder_turn(approval);
+                                let diff = match (before_text, after_text) {
+                                    (Some(bt), Some(at)) => fd::precise_input(
+                                        record.change_id.clone(),
+                                        session,
+                                        turn,
+                                        &record,
+                                        &bt,
+                                        &at,
+                                    ),
+                                    _ => fd::no_snapshot_input(
+                                        record.change_id.clone(),
+                                        session,
+                                        turn,
+                                        &record,
+                                    ),
+                                };
+                                diffs.push(diff);
+                                records.push(record);
+                            }
+                        }
+                    }
+                    if let (Some(before_snap), Some(after_snap)) =
+                        (snapshot_before, snapshot_after)
+                    {
+                        let changes = fc::diff_snapshots(&before_snap, &after_snap);
+                        let session = recorder_session(approval);
+                        let turn = recorder_turn(approval);
+                        // 推断记录没有历史文本，逐条标记 no_snapshot 以与精确记录区分。
+                        for record in build_inferred_records(changes, name, now) {
+                            diffs.push(fd::no_snapshot_input(
+                                record.change_id.clone(),
+                                session.clone(),
+                                turn.clone(),
+                                &record,
+                            ));
+                            records.push(record);
+                        }
+                    }
+                    commit_file_changes(approval, records, diffs).await;
+                }
+
+                exec_result
             }
         };
+        let tool_duration_ms = tool_started.elapsed().as_millis() as u64;
+        // P3.2 B2：记录工具结束（成功 / 失败；被拒绝也算失败并带上原因）。
+        record_tool_finished(
+            approval.and_then(|ctx| ctx.activity),
+            name,
+            &parsed[index].0,
+            &result,
+            tool_duration_ms,
+        )
+        .await;
         // 写入成功后重新记指纹：同轮后续补丁与下一轮写入都可正常继续。
         if executed && result.get("error").is_none() {
             if let Some(ws) = workspace {
@@ -3692,7 +4591,7 @@ async fn execute_tools_with_context(
                 &parsed[index],
                 result,
                 context,
-                tool_started.elapsed().as_millis() as u64,
+                tool_duration_ms,
             ),
             &notes[index],
         ));
@@ -5081,6 +5980,7 @@ fn plan_block(steps: &[Value]) -> Option<String> {
 
 #[tauri::command]
 pub async fn chat_send(
+    app: AppHandle,
     state: State<'_, AppState>,
     session_id: String,
     content: String,
@@ -5202,16 +6102,45 @@ pub async fn chat_send(
         })
         .await?;
     }
+    // P3.2 B2：活动记录器。只有 Agent Task 会产生活动；普通会话全程空操作，
+    // 因此普通会话与任务的数据天然隔离。
+    let activity = crate::infra::activity::ActivityRecorder::new(
+        if is_task { Some(state.db.clone()) } else { None },
+        session_id.clone(),
+        turn_id.clone(),
+        Some(app.clone()),
+    );
+    // P3.2 B4：文件变更记录器。与 Activity 同款语义：仅任务落库，普通会话空操作。
+    let file_changes_recorder = crate::infra::file_changes::FileChangeRecorder::new(
+        if is_task { Some(state.db.clone()) } else { None },
+        session_id.clone(),
+        turn_id.clone(),
+        Some(app.clone()),
+    );
+    // P3.2 B2：任务开始。记录在 BeginTurn 成功之后——状态没进 running 就不算开始。
+    if is_task {
+        let goal_line = content.lines().find(|line| !line.trim().is_empty()).unwrap_or("");
+        activity
+            .record(
+                crate::infra::activity::event_type::TASK_STARTED,
+                "任务开始执行",
+                goal_line,
+                crate::infra::activity::status::RUNNING,
+                json!({ "turnId": turn_id }),
+            )
+            .await;
+    }
 
-    // 区分「正在加载」与「空闲卸载」两种 adapter 缺失：
-    // - loading：切换/加载尚未完成，adapter 暂时为 none 属正常。此刻绝不能
-    //   ensure_ready()——它会拿上次成功的 active_target 抢占重载，把用户正在
-    //   加载的新模型悄悄切走（表现为「没加载完发消息就切到另一个模型」）。
-    // - idle/stopped：空闲卸载后确实没有适配器，才用上次目标按需恢复。
-    // loading：不再直接报错，也不抢 ensure_ready（会切走正在加载的目标）。
-    // 有界等待 ready/error，期间响应 chat_cancel 早到登记；前端通常已在
-    // load→ready 窗口把输入排队，这里是给绕过 UI 守卫的入口（编辑/重发/
-    // 外部 API / CLI）兜底，避免「发消息必失败」。
+    // 发送前的引擎门禁：只有「用户已主动加载、当前确实就绪」才放行。
+    // P5.2 补充修复：旧实现在 idle/stopped 且无 adapter 时会调用 ensure_ready()，
+    // 后者读取持久化的 active_target 并 switch()——于是「重启后界面显示未加载，
+    // 发一条消息却自动把上次的模型拉起来」，属于把「上次选择」误当成「已加载」。
+    // 现在严格区分：
+    // - ready + adapter：用户已加载，直接发；
+    // - loading：用户正在主动加载（加载中发消息应排队等待，保留早到取消）；
+    // - error：加载失败，报真实原因；
+    // - idle/stopped（含刚启动、空闲卸载、用户卸载）：无模型，明确要求先加载，
+    //   绝不隐式启动/恢复上一次的模型。
     // 事件元信息与诊断记录共用同一个 requestId，便于把 UI 现象和后端 trace 对齐。
     // 必须在加载等待之前构造：等待窗口也要推 Waiting 事件，否则「加载 → 首字」
     // 之间界面上没有任何反馈，用户只看到一个无解释的计时。
@@ -5227,48 +6156,26 @@ pub async fn chat_send(
     const LOAD_HARD_WAIT: Duration = Duration::from_secs(600);
     let load_hard_deadline = Instant::now() + LOAD_HARD_WAIT;
     let mut waiting_marker = String::new();
-    // 订阅引擎状态变化：模型一就绪就立刻继续发请求。
-    // 此前这里固定 sleep 60ms 轮询，模型就绪后最多还要白等 60ms 才发请求，
-    // 这段空转直接算进首字延迟。改成订阅状态版本号后，状态一变就立刻继续；
-    // 下面的超时只是「通知万一没来」的保险，正常路径不参与时延。
+    // 订阅引擎状态变化：加载中时状态一变就立刻复查，不必固定轮询空等。
     let mut engine_state_rx = state.engine.state_watch();
-    // 空闲/停止态的按需恢复：ensure_ready() 内部要等整次冷加载（几十秒），
-    // 直接 await 会让「发消息 → 首字」中间没有任何反馈；这里把它放进后台
-    // 任务，由等待循环统一轮询状态并推送加载阶段，同时保留早到取消。
-    let mut restore_task: Option<tokio::task::JoinHandle<AppResult<()>>> = None;
     loop {
         let status = state.engine.status();
-        if status.state == "ready" && state.engine.adapter().await.is_some() {
-            break;
-        }
-        if status.state == "error" {
-            return Err(AppError::Engine(
-                status
-                    .message
-                    .unwrap_or_else(|| "模型加载失败，请重新选择模型".into()),
-            ));
-        }
-        // 空闲/停止：发起一次后台恢复，之后按 loading 分支轮询其进度。
-        if status.state != "loading" && restore_task.is_none() {
-            let engine = state.engine.clone();
-            restore_task = Some(tokio::spawn(async move { engine.ensure_ready().await }));
-            // 给后台任务一个调度机会，立即进入 loading 状态再检查取消/进度。
-            tokio::task::yield_now().await;
-        }
-        // 后台恢复任务已失败（如没有保存过模型）：直报它的错误。
-        if let Some(task) = restore_task.as_ref() {
-            if task.is_finished() {
-                let task = restore_task.take().expect("just checked is_finished");
-                task.await
-                    .map_err(|e| AppError::Engine(format!("恢复引擎任务失败：{e}")))??;
-                // 恢复成功：回到循环顶部复核 ready 状态。
-                continue;
+        let adapter_present = state.engine.adapter().await.is_some();
+        match chat_load_gate(&status.state, adapter_present) {
+            ChatLoadGate::Ready => break,
+            ChatLoadGate::Failed => {
+                return Err(AppError::Engine(
+                    status
+                        .message
+                        .unwrap_or_else(|| "模型加载失败，请重新选择模型".into()),
+                ));
             }
-        }
-        if status.state == "ready" {
-            // adapter 还没就位（可能 ready 写入与 inner 有极小窗口），等后台/下轮。
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            continue;
+            ChatLoadGate::NeedManualLoad => {
+                // 绝不隐式加载：持久化选择不是运行状态，必须用户主动点加载。
+                return Err(AppError::Engine(NO_MODEL_LOADED_HINT.into()));
+            }
+            // loading：用户正在主动加载，落到下方等待/取消/超时逻辑。
+            ChatLoadGate::WaitUserLoading => {}
         }
         // 早到取消：turn 级写入集合、全局停止递增代次，60ms 轮询即可响应。
         // 之前全局停止在冷加载窗口完全无效（全局令牌此时没有任何消费者）。
@@ -5279,9 +6186,6 @@ pub async fn chat_send(
                 .map(|mut turns| turns.remove(&turn_id))
                 .unwrap_or(false)
         {
-            // 注意：不要 abort 后台 restore_task。switch() 内部可能已经 spawn 了
-            // sidecar，丢弃它的 future 会让已启动的进程脱离 inner 管理而泄漏。
-            // 让它自然完成即可：本轮已返回 Cancelled，模型加载完成也不会被误用。
             // P3.2 B1：加载窗口的早到取消是用户主动取消，应落 cancelled 而非
             // 由守卫兜底成 failed；显式写状态并置位 terminal。
             let _ = write_task_terminal(
@@ -5296,6 +6200,16 @@ pub async fn chat_send(
                 &task_terminal,
             )
             .await;
+            // P3.2 B2：加载窗口被取消也要留下活动记录。
+            activity
+                .record(
+                    crate::infra::activity::event_type::TASK_CANCELLED,
+                    "任务已取消",
+                    "模型加载期间被用户停止",
+                    crate::infra::activity::status::INFO,
+                    json!({ "turnId": turn_id, "reason": "user_cancelled_during_load" }),
+                )
+                .await;
             return Err(AppError::Cancelled);
         }
         // 加载超时只在引擎**不再推进**时才算数。
@@ -5343,9 +6257,8 @@ pub async fn chat_send(
         stage: "waiting".into(),
         message: "模型已就绪，正在生成回复…".into(),
     });
-    if state.engine.adapter().await.is_none() {
-        state.engine.ensure_ready().await?;
-    }
+    // 到这里引擎必定 ready 且 adapter 已就位（见上方门禁 + 等待循环）。
+    // 不再调用 ensure_ready()：那会把持久化的 active_target 隐式加载回来。
     let adapter = state
         .engine
         .adapter()
@@ -6028,7 +6941,8 @@ pub async fn chat_send(
         id: event_meta.request_id.clone(),
         session_id: session_id.clone(),
         model_id: model_id.clone(),
-        backend,
+        // 预算闸门后续还要用 backend 生成友好提示与结构化日志，这里不能移走。
+        backend: backend.clone(),
         behavior_mode: settings.behavior_mode.clone(),
         options_summary,
         has_system: messages.iter().any(|m| m.role == "system"),
@@ -6072,6 +6986,9 @@ pub async fn chat_send(
         meta: &event_meta,
         session_id: &session_id,
         task_db: if is_task { Some(state.db.clone()) } else { None },
+        approval_db: state.db.clone(),
+        activity: if is_task { Some(&activity) } else { None },
+        file_changes: if is_task { Some(&file_changes_recorder) } else { None },
         auto_approve: session_cfg.agent_auto_approve,
         timeout_secs: settings.agent_approval_timeout_secs.clamp(30, 900) as u64,
         engine: Some(&adapter),
@@ -6264,9 +7181,10 @@ pub async fn chat_send(
     let mut total_completion_tokens: Option<i64> = None;
     // 提示缓存命中的 token 同样按轮累加；运行时不上报则保持 None。
     let mut total_cached_tokens: Option<i64> = None;
+
+    // @ 引用必须先注入再预算：@文件会把最多 120KB 代码/文本拼进当前输入，
+    // 若在预算闸门之后注入，这部分真实开销就会漏统计（正是 53,493 token 的常见来源）。
     let mut current_messages = messages;
-    // @ 引用统一注入（去重合并前端传来的 workspace_refs 与正文中的 @token，避免双重注入）：
-    // 支持 @文件、@文件:起始-结束、@git:diff、@git:status；同时支持 @diag 注入最近检查状态。
     let merged_refs = merge_workspace_refs(workspace_refs.as_deref().unwrap_or(&[]), &content);
     let mut ref_blocks: Vec<String> = Vec::new();
     if let Some(ws) = workspace.as_ref() {
@@ -6321,6 +7239,173 @@ pub async fn chat_send(
             last_user.content = format!("{}\n\n{}", ref_blocks.join("\n\n"), last_user.content);
         }
     }
+
+    // ================= P1 上下文预算闸门 =================
+    // 请求进入引擎之前的最后一道检查：统计完整请求 token（含工具定义、工具结果、
+    // 图片、system、当前输入），超预算就先压缩/安全裁剪，绝不让引擎收到超限请求。
+    let budget_window = context_budget::resolve_window(&engine_status, settings.num_ctx);
+    let budget_model_id = engine_status.model_id.clone().unwrap_or_default();
+    let budget_calibration =
+        context_budget::calibration_for(&state.token_calibration, &budget_model_id);
+    let thinking_for_budget = {
+        let effort = settings.reasoning_effort.trim();
+        settings.thinking_enabled
+            && !effort.is_empty()
+            && effort != "off"
+            && effort != "auto"
+    };
+    let mut budget_report = context_budget::budget_from_assembled(
+        &current_messages,
+        tools.as_ref(),
+        budget_window,
+        settings.max_tokens,
+        thinking_for_budget,
+        budget_calibration,
+    );
+    context_budget::log_report(&budget_report, &session_id, &backend);
+    // 预检分段推给前端：让「窗口构成」显示工具定义等请求后才可见的来源。
+    emit_context_usage(
+        &on_event,
+        &event_meta,
+        &current_messages,
+        tools.as_ref(),
+        budget_window,
+        settings.max_tokens,
+        thinking_for_budget,
+        budget_calibration,
+    );
+    let mut preflight_total_estimate = budget_report.total;
+
+    let budget_action = context_budget::decide(&budget_report);
+    match budget_action {
+        BudgetAction::Send => {}
+        BudgetAction::Compact { reason } => {
+            let _ = on_event.send(ChatEvent::Notice {
+                meta: event_meta.clone(),
+                message: format!("{reason}，正在自动整理历史上下文…"),
+            });
+            // 压缩作用于「请求上下文视图」：DB 原始消息不删，摘要落 kv（P3）。
+            // 前台执行（background=false）：本轮还没进入推理，拿得到槽位。
+            let compacted = compact_session_context(&state, &session_id, 8, false).await;
+            let summary_text = match compacted {
+                Ok(Some(record)) => Some(record.summary),
+                Ok(None) => None,
+                Err(error) => {
+                    log::warn!(
+                        "预检压缩失败，启用安全裁剪兜底：session={session_id} error={}",
+                        error.message()
+                    );
+                    None
+                }
+            };
+            let dropped = context_budget::safe_trim_messages(
+                &mut current_messages,
+                summary_text.as_deref(),
+                budget_report.ceiling,
+            );
+            budget_report = context_budget::budget_from_assembled(
+                &current_messages,
+                tools.as_ref(),
+                budget_window,
+                settings.max_tokens,
+                thinking_for_budget,
+                budget_calibration,
+            );
+            // 校准基准必须是实际发出去的请求，不能用裁剪前的旧估值。
+            preflight_total_estimate = budget_report.total;
+            let _ = on_event.send(ChatEvent::Notice {
+                meta: event_meta.clone(),
+                message: if dropped > 0 {
+                    format!("已整理上下文：本轮少发送 {dropped} 条早期消息，继续生成。")
+                } else {
+                    "已完成上下文整理，继续生成。".to_string()
+                },
+            });
+            // 安全裁剪后仍超限：说明不可压缩部分本身就塞不下，友好拒绝，绝不发送。
+            if matches!(context_budget::decide(&budget_report), BudgetAction::CannotFit { .. })
+                || budget_report.total > budget_report.ceiling
+            {
+                let friendly = context_budget::friendly_context_error(
+                    Some(&budget_report),
+                    &backend,
+                );
+                let _ = on_event.send(ChatEvent::Error {
+                    meta: event_meta.clone(),
+                    message: friendly.clone(),
+                    partial: String::new(),
+                });
+                let _ = write_task_terminal(
+                    is_task,
+                    &state.db,
+                    &session_id,
+                    &turn_id,
+                    crate::infra::task::Transition::Fail {
+                        turn_id: turn_id.clone(),
+                        reason: Some("context_budget_cannot_fit".into()),
+                    },
+                    &task_terminal,
+                )
+                .await;
+                activity
+                    .record(
+                        crate::infra::activity::event_type::TASK_FAILED,
+                        "上下文超出预算",
+                        &friendly,
+                        crate::infra::activity::status::ERROR,
+                        json!({ "turnId": turn_id, "estimatedTokens": budget_report.total, "window": budget_report.window }),
+                    )
+                    .await;
+                let mut trace = trace_base.clone();
+                trace.finished = "error".into();
+                trace.error = Some("context_budget_cannot_fit".into());
+                state.traces.push(trace);
+                return Ok(());
+            }
+        }
+        BudgetAction::CannotFit { reason } => {
+            // 单条输入/系统提示本身就超过窗口——删历史救不了，直接给可理解提示。
+            let friendly = context_budget::friendly_context_error(Some(&budget_report), &backend);
+            log::warn!(
+                "请求超出上下文预算，已拦截：session={session_id} reason={reason} \
+                 estimated={} window={}",
+                budget_report.total,
+                budget_report.window
+            );
+            let _ = on_event.send(ChatEvent::Error {
+                meta: event_meta.clone(),
+                message: friendly.clone(),
+                partial: String::new(),
+            });
+            let _ = write_task_terminal(
+                is_task,
+                &state.db,
+                &session_id,
+                &turn_id,
+                crate::infra::task::Transition::Fail {
+                    turn_id: turn_id.clone(),
+                    reason: Some("context_budget_cannot_fit".into()),
+                },
+                &task_terminal,
+            )
+            .await;
+            activity
+                .record(
+                    crate::infra::activity::event_type::TASK_FAILED,
+                    "上下文超出预算",
+                    &friendly,
+                    crate::infra::activity::status::ERROR,
+                    json!({ "turnId": turn_id, "estimatedTokens": budget_report.total, "window": budget_report.window }),
+                )
+                .await;
+            let mut trace = trace_base.clone();
+            trace.finished = "error".into();
+            trace.error = Some("context_budget_cannot_fit".into());
+            state.traces.push(trace);
+            return Ok(());
+        }
+    }
+    // ================= /P1 上下文预算闸门 =================
+
     // 工作区检查点：本回合第一次出现写操作时，先对整个工作区做一次快照，
     // 覆盖 shell / MCP 等拿不到单文件 backup 的写入。一个回合只建一次。
     let mut checkpoint_created = false;
@@ -6417,8 +7502,6 @@ pub async fn chat_send(
         } else {
             runtime_max_tokens
         };
-        // 上下文预算与溯源：每轮请求前推一次，前端据此显示各段占用。
-        emit_context_usage(&on_event, &event_meta, &current_messages, soft_ctx_limit);
         for round in 0..=max_tool_rounds {
             // 最后一轮收回工具，强制模型基于已有结果输出正文；Agent 模式在
             // 中间的每一轮都保留工具，支持「读 → 搜 → 改 → 验证」的连续操作。
@@ -6429,6 +7512,65 @@ pub async fn chat_send(
             } else {
                 tools.as_ref()
             };
+            // 每轮请求前刷新占用账本：工具轮次会往 messages 追加结果，
+            // 同时工具定义在首轮后会被收回，只有按实际请求重算才不会误导用户。
+            // Agent 多轮执行时，工具结果会不断回灌进 current_messages。
+            // 单轮预检只能覆盖发送前，必须在每一轮推理前再查一次；
+            // 裁剪只丢最旧的完整工具轮次，不碰 system/最新工具结果/在途调用。
+            let round_max_tokens = runtime_max_tokens.unwrap_or(settings.max_tokens);
+            let mut round_report = context_budget::budget_from_assembled(
+                &current_messages,
+                active_tools,
+                budget_window,
+                round_max_tokens,
+                thinking_for_budget,
+                budget_calibration,
+            );
+            if budget_window.tokens > 0 && round_report.total > round_report.ceiling {
+                let dropped = context_budget::safe_trim_messages(
+                    &mut current_messages,
+                    None,
+                    round_report.ceiling,
+                );
+                if dropped > 0 {
+                    log::warn!(
+                        "Agent 第 {} 轮上下文超限，裁剪 {} 条早期消息：session={session_id}",
+                        round + 1,
+                        dropped
+                    );
+                    let _ = on_event.send(ChatEvent::Notice {
+                        meta: event_meta.clone(),
+                        message: format!(
+                            "工具结果使上下文接近窗口，已自动整理 {dropped} 条早期记录，任务继续。"
+                        ),
+                    });
+                    round_report = context_budget::budget_from_assembled(
+                        &current_messages,
+                        active_tools,
+                        budget_window,
+                        round_max_tokens,
+                        thinking_for_budget,
+                        budget_calibration,
+                    );
+                }
+            }
+            if budget_window.tokens > 0 && round_report.total > round_report.ceiling {
+                // 最新一轮工具结果本身就装不下：不能靠删历史掩盖，也不能发裸 400。
+                return Err(AppError::Engine(context_budget::friendly_context_error(
+                    Some(&round_report),
+                    &backend,
+                )));
+            }
+            emit_context_usage(
+                &on_event,
+                &event_meta,
+                &current_messages,
+                active_tools,
+                budget_window,
+                round_max_tokens,
+                thinking_for_budget,
+                budget_calibration,
+            );
             // 原生默认模式：采样参数保持 None，让模型用自己的默认值。
             // 自定义模式：把用户显式配置写入请求（Option::Some）。
             let request = if native {
@@ -6468,6 +7610,16 @@ pub async fn chat_send(
                 }
             };
             let streamed = {
+                // P3.2 B2：记录 Agent 执行阶段（模型推理）。
+                activity
+                    .record(
+                        crate::infra::activity::event_type::AGENT_PHASE,
+                        if round == 0 { "开始推理" } else { "继续推理" },
+                        &format!("第 {} 轮", round + 1),
+                        crate::infra::activity::status::RUNNING,
+                        json!({ "phase": "reasoning", "round": round + 1 }),
+                    )
+                    .await;
                 // 全流程反馈补全：引擎已就绪但唯一推理槽被占用（另一会话生成、
                 // 后台标题归纳等）时，acquire_chat() 会在此挂起等待。此前界面仍
                 // 停留在「模型已就绪，正在生成回复…」，与真实状态不符。检测到
@@ -6679,6 +7831,18 @@ pub async fn chat_send(
                 (Some(prev), _) if !prev.is_empty() => Some(prev),
                 (_, cur) => cur,
             };
+            // 首轮拿到模型 tokenizer 的精确 prompt_tokens 后回填校准系数：
+            // 后续请求用「实测/估算」比值修正启发式，避免长期低估导致漏拦截。
+            if round == 0 {
+                if let Some(actual) = done.prompt_tokens.filter(|n| *n > 0) {
+                    context_budget::observe_calibration(
+                        &state.token_calibration,
+                        &budget_model_id,
+                        preflight_total_estimate,
+                        actual as u64,
+                    );
+                }
+            }
             total_prompt_tokens = add_usage(total_prompt_tokens, done.prompt_tokens);
             total_completion_tokens = add_usage(total_completion_tokens, done.completion_tokens);
             total_cached_tokens = add_usage(total_cached_tokens, done.cached_tokens);
@@ -6916,6 +8080,19 @@ pub async fn chat_send(
                 meta: event_meta.clone(),
                 calls: calls.clone(),
             });
+            // P3.2 B2：记录 Agent 执行阶段（工具执行）。
+            {
+                let tool_count = calls.as_array().map(|items| items.len()).unwrap_or(0);
+                activity
+                    .record(
+                        crate::infra::activity::event_type::AGENT_PHASE,
+                        "执行工具",
+                        &format!("本轮 {tool_count} 个工具"),
+                        crate::infra::activity::status::RUNNING,
+                        json!({ "phase": "tools", "round": round + 1, "toolCount": tool_count }),
+                    )
+                    .await;
+            }
             let mut results = execute_tools_with_context(
                 &calls,
                 &state.http,
@@ -7335,6 +8512,21 @@ pub async fn chat_send(
                 );
                 return Ok(());
             }
+            // P3.2 B2：任务完成事件（状态已落库为 completed）。
+            activity
+                .record(
+                    crate::infra::activity::event_type::TASK_COMPLETED,
+                    "任务已完成",
+                    "",
+                    crate::infra::activity::status::SUCCESS,
+                    json!({
+                        "turnId": turn_id,
+                        "durationMs": turn_started.elapsed().as_millis() as i64,
+                        "promptTokens": done.prompt_tokens,
+                        "completionTokens": done.completion_tokens,
+                    }),
+                )
+                .await;
             let _ = on_event.send(ChatEvent::Done {
                 meta: event_meta.clone(),
                 message: record,
@@ -7398,6 +8590,19 @@ pub async fn chat_send(
                 &task_terminal,
             )
             .await;
+            // P3.2 B2：任务取消事件。
+            activity
+                .record(
+                    crate::infra::activity::event_type::TASK_CANCELLED,
+                    "任务已取消",
+                    "",
+                    crate::infra::activity::status::INFO,
+                    json!({
+                        "turnId": turn_id,
+                        "durationMs": turn_started.elapsed().as_millis() as i64,
+                    }),
+                )
+                .await;
             let _ = on_event.send(ChatEvent::Cancelled {
                 meta: event_meta.clone(),
                 message: record,
@@ -7453,6 +8658,17 @@ pub async fn chat_send(
             } else {
                 display_message
             };
+            // 兜底：预检估算可能低估某些后端的 tokenizer，错误仍穿透到引擎时
+            // 必须翻译成可行动提示，绝不能把 llama.cpp 的裸 HTTP 400 展示给用户。
+            let display_message = if context_budget::is_context_overflow_error(&error_message) {
+                log::warn!(
+                    "引擎回报上下文超限（预检未拦住）：session={session_id} backend={backend} error={}",
+                    error_message.chars().take(300).collect::<String>()
+                );
+                context_budget::friendly_context_error(Some(&budget_report), &backend)
+            } else {
+                display_message
+            };
             let display_message = match save_failed {
                 Some(reason) => format!("{display_message}\n\n（回答未保存：{reason}，刷新会话后可能丢失）"),
                 None => display_message,
@@ -7470,6 +8686,20 @@ pub async fn chat_send(
                 &task_terminal,
             )
             .await;
+            // P3.2 B2：任务失败事件（带可理解的错误摘要）。
+            activity
+                .record(
+                    crate::infra::activity::event_type::TASK_FAILED,
+                    "任务失败",
+                    &display_message,
+                    crate::infra::activity::status::ERROR,
+                    json!({
+                        "turnId": turn_id,
+                        "durationMs": turn_started.elapsed().as_millis() as i64,
+                        "error": error_message,
+                    }),
+                )
+                .await;
             let _ = on_event.send(ChatEvent::Error {
                 meta: event_meta.clone(),
                 message: display_message,
@@ -7512,21 +8742,78 @@ const SUMMARY_MESSAGE_LIMIT: usize = 40;
 /// 摘要输出上限：结构化六节需要更多预算，1024 token 常常装不下路径与错误原文。
 const SUMMARY_MAX_TOKENS: u32 = 2048;
 
-/// 压缩会话上下文：把「最近 keep_recent 条」之前的消息交给当前模型生成摘要。
+/// 把待压缩的旧消息拼成摘要转录。
+///
+/// 从新到旧填充预算：窗口吃紧时优先保住最近发生过的事（Agent 当前进度、
+/// 最近一次工具结果与错误原文），再按时间正序拼回，保证摘要读起来连贯。
+/// 工具轮次会额外写成 `[工具:名称 → 结果摘要]`，让六节摘要能记录「做过什么」。
+fn build_compression_transcript(older: &[MessageRecord], budget: u64) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let mut used_tokens = 0u64;
+    for message in older.iter().rev() {
+        let text = sanitize_history_text(&message.content);
+        let text = text.trim();
+        let role = if message.role == "user" { "用户" } else { "助手" };
+        let mut line = if text.is_empty() {
+            String::new()
+        } else {
+            format!("{role}：{}\n\n", truncate_chars(text, SUMMARY_MESSAGE_CHARS))
+        };
+        if let Some(raw) = message.tool_calls_json.as_deref() {
+            if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(raw) {
+                for item in items {
+                    let name = item
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| {
+                            item.get("function").and_then(|f| f.get("name")).and_then(|v| v.as_str())
+                        })
+                        .unwrap_or("");
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let result = item.get("result").and_then(|v| v.as_str()).unwrap_or("");
+                    let detail = if result.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" → {}", truncate_chars(result, 200))
+                    };
+                    line.push_str(&format!("[工具:{name}{detail}]\n"));
+                }
+            }
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+        let cost = context_budget::estimate_text_tokens(&line);
+        if used_tokens.saturating_add(cost) > budget {
+            break;
+        }
+        used_tokens += cost;
+        lines.push(line);
+    }
+    lines.reverse();
+    lines.concat()
+}
+
+/// 压缩会话上下文的核心实现，供手动压缩命令与「请求前自动压缩」共用。
 ///
 /// 非破坏性：原始消息完整保留在数据库；摘要写入 kv（session.summary:<id>），
 /// 由 chat_send 在组装上下文时用它替换 cutoff 之前的消息。
+///
+/// P1 加固：
+/// - 转录按当前模型窗口预留输出与安全余量后截断，避免「压缩请求本身」再次溢出；
+/// - 转录纳入工具轮次（调用名 + 结果摘要），保住 Agent 执行状态；
+/// - 转录从新到旧填充、再按时间正序拼回，窗口紧张时保留最近的旧消息。
 /// 返回 None 表示消息太少或没有新增可压缩内容（不是错误）。
-#[tauri::command]
-pub async fn chat_compress(
-    state: State<'_, AppState>,
-    session_id: String,
-    keep_recent: Option<u32>,
-    background: Option<bool>,
+async fn compact_session_context(
+    state: &AppState,
+    session_id: &str,
+    keep_recent: usize,
+    background: bool,
 ) -> AppResult<Option<ChatSummaryRecord>> {
-    // 至少保留最近 4 条，避免把正在进行的问答也摘要掉。
-    let keep = keep_recent.unwrap_or(12).clamp(4, 200) as usize;
-    let sid = session_id.clone();
+    let keep = keep_recent.clamp(4, 200);
+    let sid = session_id.to_string();
     let db = state.db.clone();
     // 只读压缩需要的旧消息（不带图片 base64），长会话也不会整段加载。
     let (input, previous) = db::call(&db, move |conn| {
@@ -7550,19 +8837,25 @@ pub async fn chat_compress(
         return Ok(None);
     }
 
-    let mut transcript = String::new();
-    for message in &input.older {
-        let text = sanitize_history_text(&message.content);
-        let text = text.trim();
-        if text.is_empty() {
-            continue;
-        }
-        let role = if message.role == "user" { "用户" } else { "助手" };
-        transcript.push_str(&format!(
-            "{role}：{}\n\n",
-            truncate_chars(text, SUMMARY_MESSAGE_CHARS)
-        ));
-    }
+    // 转录预算：窗口 - 摘要输出预留 - 安全余量 - 提示词自身 - 少量余量。
+    // 窗口未知时退化为旧的固定上限（40 条 × 2000 字符）。
+    let status = state.engine.status();
+    let window = context_budget::resolve_window(&status, 0);
+    let (reserve, safety) =
+        context_budget::reserve_for_output(window.tokens, SUMMARY_MAX_TOKENS, false);
+    let prompt_overhead = context_budget::estimate_text_tokens(SUMMARY_PROMPT) + 256;
+    let transcript_budget = if window.tokens > 0 {
+        window
+            .tokens
+            .saturating_sub(reserve)
+            .saturating_sub(safety)
+            .saturating_sub(prompt_overhead)
+            .min(SUMMARY_MESSAGE_LIMIT as u64 * SUMMARY_MESSAGE_CHARS as u64)
+    } else {
+        SUMMARY_MESSAGE_LIMIT as u64 * SUMMARY_MESSAGE_CHARS as u64
+    };
+
+    let transcript = build_compression_transcript(&input.older, transcript_budget);
     if transcript.trim().is_empty() {
         return Ok(None);
     }
@@ -7576,7 +8869,8 @@ pub async fn chat_compress(
     let previous_summary = previous
         .as_ref()
         .map(|record| record.summary.trim())
-        .filter(|text| !text.is_empty());
+        .filter(|text| !text.is_empty())
+        .map(|text| truncate_chars(text, SUMMARY_MESSAGE_CHARS));
     let prompt = match previous_summary {
         Some(prev) => format!(
             "{SUMMARY_PROMPT}\n\n此前摘要：\n{prev}\n\n需要合并压缩的新对话：\n{transcript}"
@@ -7586,7 +8880,7 @@ pub async fn chat_compress(
 
     // 后台自动压缩绝不能排在下一条用户消息前面抢推理槽：拿不到就跳过，
     // 下次水位检查再试。用户手动点压缩（background=false）才排队等待。
-    let _guard = if background.unwrap_or(false) {
+    let _guard = if background {
         match state.engine.acquire_chat_try() {
             Some(guard) => guard,
             None => {
@@ -7624,12 +8918,31 @@ pub async fn chat_compress(
         // 被摘要覆盖的累计消息数 = 总条数 - 仍按原文发送的最近 keep 条。
         compressed_count: (input.total - keep as i64).max(0),
         updated_at: now_ms(),
+        version: crate::types::CHAT_SUMMARY_VERSION,
     };
     let record_for_db = record.clone();
-    let sid = session_id.clone();
+    // session_id 是 &str，clone() 仍是借用；闭环必须拥有 String 才能穿过 'static 边界。
+    let sid = session_id.to_string();
     let db = state.db.clone();
     db::call(&db, move |conn| store::set_chat_summary(conn, &sid, &record_for_db)).await?;
     Ok(Some(record))
+}
+
+/// 压缩会话上下文（手动入口）：把「最近 keep_recent 条」之前的消息交给当前模型生成摘要。
+///
+/// 非破坏性：原始消息完整保留在数据库；摘要写入 kv（session.summary:<id>），
+/// 由 chat_send 在组装上下文时用它替换 cutoff 之前的消息。
+/// 返回 None 表示消息太少或没有新增可压缩内容（不是错误）。
+#[tauri::command]
+pub async fn chat_compress(
+    state: State<'_, AppState>,
+    session_id: String,
+    keep_recent: Option<u32>,
+    background: Option<bool>,
+) -> AppResult<Option<ChatSummaryRecord>> {
+    // 至少保留最近 4 条，避免把正在进行的问答也摘要掉。
+    let keep = keep_recent.unwrap_or(12).clamp(4, 200) as usize;
+    compact_session_context(&state, &session_id, keep, background.unwrap_or(false)).await
 }
 
 /// 读取会话的上下文压缩摘要（前端在切换会话时加载，用于展示摘要卡片）。
@@ -7934,10 +9247,651 @@ async fn save_assistant(
 
 #[cfg(test)]
 mod tests {
-    use super::{add_usage, agent_tool_defs, calls_mutate_workspace, allowed_tool_names, approval_category, approval_payload, builtin_allowed_names, builtin_results_payload, builtin_tool_prompt, build_rag_block, build_system_prompt, build_workspace_refs_block, clean_generated_title, count_round_failures, detect_tool_stall, eval_arithmetic, exec_tool, execute_tools, failure_streak_hint, format_number, has_tool_calls, history_images_for_message, is_fs_tool, is_read_only_tool, merge_workspace_refs, needs_tool_intent_nudge, normalize_json_for_signature, normalize_tool_name, parse_builtin_tool_calls, parse_ref_range, parse_tool_arguments, plan_block, repair_json_loose, response_is_corrupted, restore_tool_context, restore_tool_rounds, sanitize_history_text, select_history_images, subagent_tool_defs, tool_defs, tool_args_example, tool_results_for_storage, tool_round_signature, trim_history_to_soft_limit, validate_tool_args, vision_input_error, web_search_tool_def, AgentPermission, ChatEvent, ChatEventMeta, FAILURE_STREAK_HARD_LIMIT, FAILURE_STREAK_LIMIT, HistoryImageBudget, Workspace, HISTORY_IMAGE_MAX_BYTES};
+    use super::{add_usage, agent_tool_defs, build_compression_transcript, calls_mutate_workspace, allowed_tool_names, approval_category, approval_payload, builtin_allowed_names, builtin_results_payload, builtin_tool_prompt, build_rag_block, build_system_prompt, build_workspace_refs_block, clean_generated_title, count_round_failures, detect_tool_stall, eval_arithmetic, exec_tool, execute_tools, failure_streak_hint, format_number, has_tool_calls, history_images_for_message, is_fs_tool, is_read_only_tool, merge_workspace_refs,
+    build_inferred_records, build_precise_record, capture_states_sync, needs_inference, precise_targets, PreciseTarget, needs_tool_intent_nudge, normalize_json_for_signature, normalize_tool_name, parse_builtin_tool_calls, parse_ref_range, parse_tool_arguments, plan_block, record_tool_finished, record_tool_started, repair_json_loose, response_is_corrupted, restore_tool_context, restore_tool_rounds, sanitize_history_text, select_history_images, subagent_tool_defs, tool_call_target, tool_defs, tool_args_example, tool_display_label, tool_results_for_storage, tool_round_signature, trim_history_to_soft_limit, validate_tool_args, vision_input_error, web_search_tool_def, AgentPermission, ChatEvent, ChatEventMeta, FAILURE_STREAK_HARD_LIMIT, FAILURE_STREAK_LIMIT, HistoryImageBudget, Workspace, HISTORY_IMAGE_MAX_BYTES};
     use crate::engine::adapter::{CancelToken, ChatDone, ChatMessage, ChatReq, EngineAdapter};
+    use crate::engine::context_budget::{self, BudgetAction, WindowInfo};
+    use crate::infra::file_changes as fc;
     use crate::types::{ChatSummaryRecord, MessageRecord};
     use serde_json::json;
+
+    // ===== P3.2 B2：Activity 事件采集 =====
+
+    /// 造一个已迁移的内存库 + 一个任务会话，返回 (Db, session_id)。
+    fn activity_env() -> (crate::infra::db::Db, String) {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        crate::infra::migrations::run(&mut conn).unwrap();
+        conn.execute(
+            "INSERT INTO sessions(id, title, created_at, updated_at, meta_json, is_task, goal, status, \
+             status_updated_at) VALUES('task-1','任务',1,1,'{}',1,'做点什么','pending',1)",
+            [],
+        )
+        .unwrap();
+        (std::sync::Arc::new(std::sync::Mutex::new(conn)), "task-1".to_string())
+    }
+
+    fn recorder(db: &crate::infra::db::Db) -> crate::infra::activity::ActivityRecorder {
+        crate::infra::activity::ActivityRecorder::new(
+            Some(db.clone()),
+            "task-1".to_string(),
+            "turn-1".to_string(),
+            None,
+        )
+    }
+
+    fn file_recorder(db: &crate::infra::db::Db) -> crate::infra::file_changes::FileChangeRecorder {
+        crate::infra::file_changes::FileChangeRecorder::new(
+            Some(db.clone()),
+            "task-1".to_string(),
+            "turn-1".to_string(),
+            None,
+        )
+    }
+
+    fn file_change_rows(db: &crate::infra::db::Db) -> Vec<(String, String, String, Option<String>, Option<String>, String)> {
+        let conn = db.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT file_path, operation, confidence, before_hash, after_hash, source_name \
+                      FROM file_changes WHERE session_id='task-1' ORDER BY rowid")
+            .unwrap();
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            })
+            .unwrap();
+        rows.filter_map(|r| r.ok()).collect()
+    }
+
+    fn read_events(db: &crate::infra::db::Db) -> Vec<(String, String, String)> {
+        let conn = db.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT event_type, title, status FROM task_activities WHERE session_id='task-1' ORDER BY rowid")
+            .unwrap();
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .unwrap();
+        rows.map(|r| r.unwrap()).collect()
+    }
+
+    /// 构造一个带自动批准关闭的审批上下文，用于测试 await_approval 的持久化行为。
+    fn approval_ctx<'a>(
+        db: &'a crate::infra::db::Db,
+        approvals: &'a crate::state::ApprovalBroker,
+        channel: &'a tauri::ipc::Channel<ChatEvent>,
+        meta: &'a ChatEventMeta,
+        activity: &'a crate::infra::activity::ActivityRecorder,
+        timeout_secs: u64,
+    ) -> super::ApprovalContext<'a> {
+        super::ApprovalContext {
+            approvals,
+            channel,
+            meta,
+            session_id: "task-1",
+            // 审批持久化测试不耦合 B1 任务状态机（状态写入需 active_turn_id）。
+            task_db: None,
+            approval_db: db.clone(),
+            activity: Some(activity),
+            file_changes: None,
+            auto_approve: false,
+            timeout_secs,
+            engine: None,
+            subagent_engine: None,
+        }
+    }
+
+    fn approval_rows(db: &crate::infra::db::Db) -> Vec<(String, String, Option<String>)> {
+        let conn = db.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT tool_name, status, decision FROM approvals ORDER BY rowid")
+            .unwrap();
+        stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect()
+    }
+
+    #[tokio::test]
+    async fn approval_request_is_persisted_before_waiting_and_decision_after() {
+        let (db, _session) = activity_env();
+        let activity = recorder(&db);
+        let approvals = crate::state::ApprovalBroker::new();
+        let meta = ChatEventMeta {
+            request_id: "req-1".into(),
+            session_id: "task-1".into(),
+            turn_id: "turn-1".into(),
+        };
+        let channel: tauri::ipc::Channel<ChatEvent> =
+            tauri::ipc::Channel::new(|_| Ok(()));
+        let args = json!({ "path": "src/main.rs", "content": "x" });
+        let ctx = approval_ctx(&db, &approvals, &channel, &meta, &activity, 30);
+
+        // 一边等待审批，一边轮询审批请求是否已落库（证明"先持久化再等待"），
+        // 落库后模拟用户批准（IPC 会先持久化决策再 respond）。
+        let cancel = CancelToken::new();
+        let waiting = super::await_approval(&ctx, "write_file", &args, &cancel);
+        let responder = async {
+            let mut found = false;
+            for _ in 0..100 {
+                let rows = approval_rows(&db);
+                if rows.iter().any(|r| r.0 == "write_file" && r.1 == "pending") {
+                    found = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            assert!(found, "等待期间审批请求必须先持久化");
+
+            let aid: String = {
+                let conn = db.lock().unwrap();
+                conn.query_row("SELECT approval_id FROM approvals WHERE status='pending'", [], |r| r.get(0))
+                    .unwrap()
+            };
+            {
+                let conn = db.lock().unwrap();
+                assert!(crate::infra::approval::decide(
+                    &conn,
+                    &aid,
+                    crate::types::ApprovalStatus::Approved,
+                    crate::infra::approval::decision::ALLOW,
+                    None,
+                    crate::infra::fsutil::now_ms(),
+                )
+                .unwrap());
+            }
+            assert!(approvals.respond(&aid, crate::state::ApprovalDecision::Allow));
+        };
+        let (outcome, ()) = tokio::join!(waiting, responder);
+        let outcome = outcome.unwrap();
+        assert!(outcome.is_none(), "批准应放行工具");
+
+        // 决策后终态落库：approved + allow。
+        let rows = approval_rows(&db);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1, "approved");
+        assert_eq!(rows[0].2.as_deref(), Some("allow"));
+    }
+
+    #[tokio::test]
+    async fn approval_cancel_is_persisted_as_cancelled_and_denies() {
+        let (db, _session) = activity_env();
+        let activity = recorder(&db);
+        let approvals = crate::state::ApprovalBroker::new();
+        let meta = ChatEventMeta {
+            request_id: "req-2".into(),
+            session_id: "task-1".into(),
+            turn_id: "turn-2".into(),
+        };
+        let channel: tauri::ipc::Channel<ChatEvent> =
+            tauri::ipc::Channel::new(|_| Ok(()));
+        let ctx = approval_ctx(&db, &approvals, &channel, &meta, &activity, 30);
+        // timeout_secs clamp 下限 30，无法在测试里等 30 秒；直接用已取消的 token 模拟"结束等待"。
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let result = super::await_approval(&ctx, "run_command", &json!({"command":"ls"}), &cancel).await;
+        assert!(result.is_err(), "任务取消应返回 Cancelled，绝不放行");
+        let rows = approval_rows(&db);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1, "cancelled", "取消的审批应落库为 cancelled");
+        assert_eq!(rows[0].2.as_deref(), Some("cancel"));
+    }
+
+    #[tokio::test]
+    async fn approval_request_persist_failure_never_allows() {
+        // approval_db 指向一个 approvals 表被删除的库 → 持久化必然失败。
+        let (db, _session) = activity_env();
+        {
+            let conn = db.lock().unwrap();
+            conn.execute("DROP TABLE approvals", []).unwrap();
+        }
+        let activity = recorder(&db);
+        let approvals = crate::state::ApprovalBroker::new();
+        let meta = ChatEventMeta {
+            request_id: "req-3".into(),
+            session_id: "task-1".into(),
+            turn_id: "turn-3".into(),
+        };
+        let channel: tauri::ipc::Channel<ChatEvent> =
+            tauri::ipc::Channel::new(|_| Ok(()));
+        let ctx = approval_ctx(&db, &approvals, &channel, &meta, &activity, 30);
+        let cancel = CancelToken::new();
+        let result = super::await_approval(&ctx, "write_file", &json!({"path":"a"}), &cancel).await;
+        assert!(result.is_err(), "审批请求持久化失败必须返回错误，绝不放行");
+    }
+
+    #[test]
+    fn precise_targets_cover_all_file_write_tools() {
+        // 覆盖 write/edit/delete/move/copy/apply_patch 的路径语义。
+        let targets = precise_targets("write_file", &json!({"path": "a.rs"}));
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].file_path, "a.rs");
+        assert_eq!(targets[0].operation, None); // created/modified 由前置状态决定
+
+        let targets = precise_targets("delete_file", &json!({"path": "a.rs"}));
+        assert_eq!(targets[0].operation, Some(fc::operation::DELETED));
+
+        let mv = precise_targets("move_file", &json!({"from": "a.rs", "to": "b.rs"}));
+        assert_eq!(mv[0].file_path, "b.rs");
+        assert_eq!(mv[0].old_path.as_deref(), Some("a.rs"));
+        assert_eq!(mv[0].before_path, "a.rs"); // 移动前看源
+        assert_eq!(mv[0].operation, Some(fc::operation::MOVED));
+
+        let cp = precise_targets("copy_file", &json!({"from": "a.rs", "to": "b.rs"}));
+        assert_eq!(cp[0].before_path, "b.rs"); // 复制前看目标
+        assert_eq!(cp[0].operation, Some(fc::operation::COPIED));
+
+        let patch = precise_targets(
+            "apply_patch",
+            &json!({"patches": [
+                {"path": "x.rs", "edits": []},
+                {"path": "y.rs", "content": "new"}
+            ]}),
+        );
+        assert_eq!(patch.len(), 2);
+        assert_eq!(patch[0].file_path, "x.rs");
+        assert_eq!(patch[1].file_path, "y.rs");
+
+        assert!(precise_targets("read_file", &json!({"path": "a.rs"})).is_empty());
+        assert!(needs_inference("run_command"));
+        assert!(needs_inference("mcp__fs__write"));
+        assert!(!needs_inference("write_file"));
+    }
+
+    #[test]
+    fn precise_record_distinguishes_created_modified_and_failed_ops() {
+        let dir = std::env::temp_dir().join(format!("b4-precise-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = PreciseTarget {
+            file_path: "a.txt".into(),
+            old_path: None,
+            before_path: "a.txt".into(),
+            after_path: "a.txt".into(),
+            operation: None,
+        };
+        let before = capture_states_sync(None, &[target.before_path.clone()]);
+        assert_eq!(before[0], fc::FileHashState::Missing);
+        let created = build_precise_record(&target, before[0].clone(), fc::FileHashState::Hashed("h1".into()), "write_file", 1).unwrap();
+        assert_eq!(created.operation, fc::operation::CREATED);
+        assert!(created.before_hash.is_none());
+        assert_eq!(created.after_hash.as_deref(), Some("h1"));
+
+        let modified = build_precise_record(&target, fc::FileHashState::Hashed("h1".into()), fc::FileHashState::Hashed("h2".into()), "write_file", 2).unwrap();
+        assert_eq!(modified.operation, fc::operation::MODIFIED);
+        assert_eq!(modified.before_hash.as_deref(), Some("h1"));
+        assert_eq!(modified.after_hash.as_deref(), Some("h2"));
+
+        // 操作后不存在且无读取错误 → 不伪造记录（操作失败）。
+        let failed = build_precise_record(&target, fc::FileHashState::Missing, fc::FileHashState::Missing, "write_file", 3);
+        assert!(failed.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn write_file_precise_change_is_persisted_with_real_content_hash() {
+        let (db, _session) = activity_env();
+        let dir = std::env::temp_dir().join(format!("b4-e2e-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ws = test_workspace(&dir, AgentPermission::Full);
+        let channel: tauri::ipc::Channel<ChatEvent> = tauri::ipc::Channel::new(|_| Ok(()));
+        let approvals = crate::state::ApprovalBroker::new();
+        let activity = recorder(&db);
+        let file_rec = file_recorder(&db);
+        let meta = ChatEventMeta {
+            request_id: "r1".into(),
+            session_id: "task-1".into(),
+            turn_id: "turn-1".into(),
+        };
+        let ctx = super::ApprovalContext {
+            approvals: &approvals,
+            channel: &channel,
+            meta: &meta,
+            session_id: "task-1",
+            task_db: None,
+            approval_db: db.clone(),
+            activity: Some(&activity),
+            file_changes: Some(&file_rec),
+            auto_approve: true,
+            timeout_secs: 30,
+            engine: None,
+            subagent_engine: None,
+        };
+        let calls = json!([{
+            "id": "w1",
+            "function": { "name": "write_file", "arguments": "{\"path\":\"a.txt\",\"content\":\"hello\"}" }
+        }]);
+        let allowed = allowed_tool_names(&Some(json!([{"function":{"name":"write_file"}}])));
+        let results = super::execute_tools_with_context(
+            &calls, &reqwest::Client::new(), &crate::types::AppSettings::default(),
+            &allowed, Some(&ws), &CancelToken::new(), Some(&ctx), None, Some("task-1"),
+        ).await.unwrap();
+        assert!(results[0]["result"]["error"].is_null(), "写入应成功: {}", results[0]);
+
+        let rows = file_change_rows(&db);
+        assert_eq!(rows.len(), 1, "应落一条精确变更");
+        assert_eq!(rows[0].0, "a.txt");
+        assert_eq!(rows[0].1, fc::operation::CREATED);
+        assert_eq!(rows[0].2, fc::confidence::EXACT);
+        assert!(rows[0].3.is_none(), "创建前文件不存在");
+        // hello 的内容 hash
+        assert_eq!(rows[0].4.as_deref(), Some("2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"));
+
+        // Activity 时间线也应有 file_created 事件，且不重复制造。
+        let events = read_events(&db);
+        assert_eq!(events.iter().filter(|e| e.0 == "file_created").count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn failed_file_tool_produces_no_fake_change_record() {
+        let (db, _session) = activity_env();
+        let dir = std::env::temp_dir().join(format!("b4-fail-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ws = test_workspace(&dir, AgentPermission::Full);
+        let channel: tauri::ipc::Channel<ChatEvent> = tauri::ipc::Channel::new(|_| Ok(()));
+        let approvals = crate::state::ApprovalBroker::new();
+        let activity = recorder(&db);
+        let file_rec = file_recorder(&db);
+        let meta = ChatEventMeta { request_id: "r2".into(), session_id: "task-1".into(), turn_id: "turn-1".into() };
+        let ctx = super::ApprovalContext {
+            approvals: &approvals, channel: &channel, meta: &meta, session_id: "task-1",
+            task_db: None, approval_db: db.clone(), activity: Some(&activity), file_changes: Some(&file_rec),
+            auto_approve: true, timeout_secs: 30, engine: None, subagent_engine: None,
+        };
+        // 越界路径 .. → workspace.resolve 失败 → write_file 返回 error，不应落变更记录。
+        let calls = json!([{
+            "id": "w1", "function": { "name": "write_file", "arguments": "{\"path\":\"../escape.txt\",\"content\":\"x\"}" }
+        }]);
+        let allowed = allowed_tool_names(&Some(json!([{"function":{"name":"write_file"}}])));
+        let results = super::execute_tools_with_context(
+            &calls, &reqwest::Client::new(), &crate::types::AppSettings::default(),
+            &allowed, Some(&ws), &CancelToken::new(), Some(&ctx), None, Some("task-1"),
+        ).await.unwrap();
+        assert!(!results[0]["result"]["error"].is_null(), "越界写入应失败");
+        let rows = file_change_rows(&db);
+        assert!(rows.is_empty(), "失败操作不得伪造成功变更记录，实际 {} 条", rows.len());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn tool_start_and_finish_events_are_paired() {
+        let (db, _session) = activity_env();
+        let activity = recorder(&db);
+        let args = json!({ "path": "src/main.rs" });
+        record_tool_started(Some(&activity), "read_file", "call-1", &args).await;
+        record_tool_finished(
+            Some(&activity),
+            "read_file",
+            "call-1",
+            &json!({ "path": "src/main.rs" }),
+            12,
+        )
+        .await;
+
+        let events = read_events(&db);
+        assert_eq!(events.len(), 2, "工具开始与结束必须成对出现");
+        assert_eq!(events[0].0, "tool_call_started");
+        assert_eq!(events[1].0, "tool_call_succeeded");
+        assert!(events[0].1.contains("读取文件"), "标题应使用工具显示名：{}", events[0].1);
+
+        // callId 必须一致，配对关系可被校验。
+        let conn = db.lock().unwrap();
+        let ids: Vec<String> = {
+            let mut stmt = conn
+                .prepare("SELECT metadata_json FROM task_activities ORDER BY rowid")
+                .unwrap();
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .unwrap();
+            rows.map(|r| {
+                let value: serde_json::Value = serde_json::from_str(&r.unwrap()).unwrap();
+                value["callId"].as_str().unwrap_or_default().to_string()
+            })
+            .collect()
+        };
+        assert_eq!(ids, vec!["call-1".to_string(), "call-1".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn tool_failure_event_is_recorded_with_error_summary() {
+        let (db, _session) = activity_env();
+        let activity = recorder(&db);
+        record_tool_started(Some(&activity), "write_file", "call-2", &json!({})).await;
+        record_tool_finished(
+            Some(&activity),
+            "write_file",
+            "call-2",
+            &json!({ "error": "工作区未设置" }),
+            3,
+        )
+        .await;
+
+        let events = read_events(&db);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].0, "tool_call_failed");
+        assert_eq!(events[1].2, "error");
+
+        let conn = db.lock().unwrap();
+        let detail: String = conn
+            .query_row(
+                "SELECT detail FROM task_activities WHERE event_type='tool_call_failed'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(detail.contains("工作区未设置"), "失败事件必须带可读错误摘要：{detail}");
+    }
+
+    #[tokio::test]
+    async fn task_terminal_events_are_recorded_for_all_three_outcomes() {
+        for (event_type, status) in [
+            ("task_completed", "success"),
+            ("task_failed", "error"),
+            ("task_cancelled", "info"),
+        ] {
+            let (db, _session) = activity_env();
+            let activity = recorder(&db);
+            activity
+                .record(
+                    event_type,
+                    "终态",
+                    "",
+                    status,
+                    json!({ "turnId": "turn-1" }),
+                )
+                .await;
+            let events = read_events(&db);
+            assert_eq!(events.len(), 1, "{event_type} 必须被记录");
+            assert_eq!(events[0].0, event_type);
+            assert_eq!(events[0].2, status);
+
+            // turn_id 必须关联到正确的执行轮次。
+            let conn = db.lock().unwrap();
+            let turn: Option<String> = conn
+                .query_row(
+                    "SELECT turn_id FROM task_activities WHERE event_type=?1",
+                    [event_type],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(turn.as_deref(), Some("turn-1"));
+        }
+    }
+
+    #[tokio::test]
+    async fn activity_is_not_written_for_normal_session() {
+        let (db, _session) = activity_env();
+        // 普通会话：记录器没有 db —— 写入全程空操作。
+        let activity = crate::infra::activity::ActivityRecorder::new(
+            None,
+            "normal-session".to_string(),
+            "turn-1".to_string(),
+            None,
+        );
+        assert!(!activity.enabled());
+        activity
+            .record("task_started", "任务开始执行", "", "running", json!({}))
+            .await;
+        let conn = db.lock().unwrap();
+        let count: i64 = conn
+            .query_row("SELECT count(*) FROM task_activities", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0, "普通会话不得产生 Activity 记录");
+    }
+
+    #[tokio::test]
+    async fn real_tool_execution_records_start_and_finish_activity() {
+        let (db, _session) = activity_env();
+        let activity = recorder(&db);
+        let meta = ChatEventMeta {
+            request_id: "req-1".into(),
+            session_id: "task-1".into(),
+            turn_id: "turn-1".into(),
+        };
+        // 真实执行链路需要一个事件通道；测试里用空实现即可（不关心前端推送）。
+        let channel: tauri::ipc::Channel<ChatEvent> = tauri::ipc::Channel::new(|_| Ok(()));
+        let approvals = crate::state::ApprovalBroker::new();
+        let ctx = super::ApprovalContext {
+            approvals: &approvals,
+            channel: &channel,
+            meta: &meta,
+            session_id: "task-1",
+            task_db: Some(db.clone()),
+            approval_db: db.clone(),
+            activity: Some(&activity),
+            file_changes: None,
+            auto_approve: true,
+            timeout_secs: 30,
+            engine: None,
+            subagent_engine: None,
+        };
+
+        // 一次成功（get_time）+ 一次失败（calculate 表达式非法）。
+        let calls = json!([
+            { "id": "ok", "function": { "name": "get_time", "arguments": "{}" } },
+            { "id": "bad", "function": { "name": "calculate", "arguments": "{\"expression\":\"1+\"}" } },
+        ]);
+        let allowed = allowed_tool_names(&Some(json!([
+            { "function": { "name": "get_time" } },
+            { "function": { "name": "calculate" } },
+        ])));
+        let results = super::execute_tools_with_context(
+            &calls,
+            &reqwest::Client::new(),
+            &crate::types::AppSettings::default(),
+            &allowed,
+            None,
+            &CancelToken::new(),
+            Some(&ctx),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(results.as_array().unwrap().len(), 2);
+
+        let events = read_events(&db);
+        // 成功的工具：开始 + 成功结束；失败的工具：开始 + 失败结束。
+        // 只读工具是并发执行的，因此开始事件会先成批出现，断言按类型配对而非固定顺序。
+        assert_eq!(events.len(), 4, "两个工具各应有一对开始/结束事件：{events:?}");
+        assert_eq!(
+            events.iter().filter(|e| e.0 == "tool_call_started").count(),
+            2,
+            "每个工具都应有开始事件"
+        );
+        assert_eq!(
+            events.iter().filter(|e| e.0 == "tool_call_succeeded").count(),
+            1,
+            "成功工具应有成功结束事件"
+        );
+        assert_eq!(
+            events.iter().filter(|e| e.0 == "tool_call_failed").count(),
+            1,
+            "失败工具应有失败结束事件"
+        );
+        let failed = events.iter().find(|e| e.0 == "tool_call_failed").unwrap();
+        assert_eq!(failed.2, "error");
+
+        // 配对关系：每个 callId 恰好一个开始 + 一个结束。
+        let conn = db.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT event_type, metadata_json FROM task_activities ORDER BY rowid")
+            .unwrap();
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .unwrap();
+        let mut pairs: std::collections::HashMap<String, (u32, u32)> = Default::default();
+        for row in rows {
+            let (event_type, metadata_json) = row.unwrap();
+            let value: serde_json::Value = serde_json::from_str(&metadata_json).unwrap();
+            let call_id = value["callId"].as_str().unwrap_or_default().to_string();
+            let entry = pairs.entry(call_id).or_insert((0, 0));
+            if event_type == "tool_call_started" {
+                entry.0 += 1;
+            } else {
+                entry.1 += 1;
+            }
+        }
+        assert_eq!(pairs.len(), 2, "两个工具各有一个 callId：{pairs:?}");
+        for (call_id, (starts, ends)) in &pairs {
+            assert_eq!(*starts, 1, "callId {call_id} 应恰好有一个开始事件");
+            assert_eq!(*ends, 1, "callId {call_id} 应恰好有一个结束事件");
+        }
+    }
+
+    #[test]
+    fn tool_target_summary_only_shows_locator_info() {
+        assert_eq!(tool_call_target("read_file", &json!({ "path": "a.rs" })), "a.rs");
+        assert_eq!(
+            tool_call_target("run_command", &json!({ "command": "cargo test" })),
+            "cargo test"
+        );
+        assert_eq!(
+            tool_call_target("read_many_files", &json!({ "paths": ["a", "b"] })),
+            "2 个文件"
+        );
+        assert_eq!(tool_call_target("read_file", &json!({})), "");
+        assert_eq!(tool_display_label(""), "未知工具");
+        assert_eq!(tool_display_label("read_file"), "读取文件");
+        assert_eq!(tool_display_label("mcp__x__y"), "mcp__x__y");
+    }
+
+    #[test]
+    fn tool_target_drops_url_query_and_scrubs_credentials() {
+        // URL 查询串可能带令牌：只保留 origin + path。
+        let target = tool_call_target(
+            "web_fetch",
+            &json!({ "url": "https://example.com/docs?token=secret123" }),
+        );
+        assert_eq!(target, "https://example.com/docs");
+        assert!(!target.contains("secret123"));
+        // 命令里的 KEY=value 形式的凭据必须被抹掉。
+        let cmd = tool_call_target(
+            "run_command",
+            &json!({ "command": "export API_TOKEN=sk-live-abcdef123456" }),
+        );
+        assert!(!cmd.contains("sk-live-abcdef123456"), "命令目标不得保留凭据：{cmd}");
+    }
 
     #[test]
     fn usage_accumulates_across_tool_rounds() {
@@ -9799,6 +11753,7 @@ done
             cutoff_at: 500,
             compressed_count: 2,
             updated_at: 0,
+            ..Default::default()
         };
         let (head_out, window_out) =
             super::apply_summary_cutoff(head.clone(), window.clone(), Some(&summary));
@@ -9817,6 +11772,7 @@ done
             cutoff_at: 0,
             compressed_count: 0,
             updated_at: 0,
+            ..Default::default()
         };
         let (head_out, window_out) =
             super::apply_summary_cutoff(head.clone(), window.clone(), Some(&empty));
@@ -9858,4 +11814,867 @@ done
         assert!(state.next_flush_in().is_none());
     }
 
+    // =====================================================================
+    // P3.2 B7：完整工作流端到端集成测试（确定性 Mock Engine）
+    // ---------------------------------------------------------------------
+    // 真实运行（全部走生产代码）：
+    //   SQLite 迁移 / create_task / 状态机 / ActivityRecorder / ApprovalBroker +
+    //   审批持久化 / execute_tools_with_context 的 write_file 真实落盘 / File Changes
+    //   采集 / Diff 计算与校验 / Checkpoint 快照 / 三方 Hash 恢复 / 原子写回 /
+    //   恢复记录 + Activity 落库 / 各类历史查询 / 关闭重开数据库模拟重启。
+    // Mock（确定性地替代真实模型推理）：
+    //   模型本应「自行决定调用 write_file」，这里用一段固定的 tool-call JSON 代替
+    //   模型输出（无模型进程、无网络）。审批人点击「批准」由测试内的 responder
+    //   模拟，但仍经过真实 ApprovalBroker + approval::decide 持久化链路。
+    // =====================================================================
+    #[tokio::test]
+    async fn p3_2_b7_full_workflow_e2e_with_mock_engine() {
+        use crate::infra::file_diff as fd;
+        use crate::infra::task as task_repo;
+        use crate::types::ApprovalStatus;
+
+        let tmp = std::env::temp_dir().join(format!("b7-e2e-{}", uuid::Uuid::new_v4()));
+        let root = tmp.join("ws");
+        let data_dir = tmp.join("data");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let db_path = tmp.join("app.db");
+
+        // ---- 0. 真实 DB + 迁移 ----
+        let mut conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        crate::infra::migrations::run(&mut conn).unwrap();
+
+        // ---- 1. 创建 Agent Task（真实 create_task）----
+        let mut cfg = crate::types::SessionConfig::default();
+        cfg.workspace_path = root.to_string_lossy().to_string();
+        cfg.agent_mode = true;
+        cfg.agent_permission = "full".to_string();
+        let task = task_repo::create_task(&conn, "e2e：更新 note.txt", Some("mock-model"), &cfg).unwrap();
+        let task_id = task.id.clone();
+        let turn_id = "turn-e2e".to_string();
+        assert_eq!(task.status, crate::types::TaskStatus::Pending);
+        drop(conn);
+        let db: crate::infra::db::Db = std::sync::Arc::new(std::sync::Mutex::new(
+            rusqlite::Connection::open(&db_path).unwrap(),
+        ));
+        { db.lock().unwrap().pragma_update(None, "foreign_keys", "ON").unwrap(); }
+
+        // ---- 2. Agent 执行：BeginTurn → running（真实状态机）----
+        {
+            let c = db.lock().unwrap();
+            task_repo::transition(&c, &task_id, &task_repo::Transition::BeginTurn { turn_id: turn_id.clone() }).unwrap();
+            assert_eq!(
+                task_repo::task_state(&c, &task_id).unwrap().unwrap().status,
+                Some(crate::types::TaskStatus::Running)
+            );
+        }
+
+        // ---- 3. Activity：任务开始（真实记录器）----
+        let activity = crate::infra::activity::ActivityRecorder::new(
+            Some(db.clone()), task_id.clone(), turn_id.clone(), None,
+        );
+        activity.record(
+            crate::infra::activity::event_type::TASK_STARTED,
+            "任务开始执行", "e2e", crate::infra::activity::status::RUNNING,
+            json!({ "turnId": turn_id }),
+        ).await;
+
+        // ---- 4. Checkpoint A：快照原始内容（真实快照）----
+        let original = "original line\nsecond line\n";
+        std::fs::write(root.join("note.txt"), original).unwrap();
+        let cp = crate::infra::checkpoint::create(&data_dir, &task_id, &root, "", "e2e-before")
+            .unwrap().unwrap();
+        let cp_id = cp.meta.id.clone();
+        let a_hash = crate::infra::restore::hash_text(original);
+
+        // ---- 5. 审批 + 工具写文件（Mock 模型工具调用，真实审批/落盘/采集）----
+        let approvals = crate::state::ApprovalBroker::new();
+        let channel: tauri::ipc::Channel<ChatEvent> = tauri::ipc::Channel::new(|_| Ok(()));
+        let meta = ChatEventMeta {
+            request_id: "e2e".into(), session_id: task_id.clone(), turn_id: turn_id.clone(),
+        };
+        let file_rec = crate::infra::file_changes::FileChangeRecorder::new(
+            Some(db.clone()), task_id.clone(), turn_id.clone(), None,
+        );
+        let ctx = super::ApprovalContext {
+            approvals: &approvals,
+            channel: &channel,
+            meta: &meta,
+            session_id: &task_id,
+            task_db: Some(db.clone()),
+            approval_db: db.clone(),
+            activity: Some(&activity),
+            file_changes: Some(&file_rec),
+            auto_approve: false,
+            timeout_secs: 30,
+            engine: None,
+            subagent_engine: None,
+        };
+        let ws = test_workspace(&root, AgentPermission::Full);
+        let updated = "updated line\nsecond line\n";
+        // 下面这段 tool-call JSON 是「Mock Engine 的输出」：确定性地替代模型推理。
+        let calls = json!([{
+            "id": "w1",
+            "function": {
+                "name": "write_file",
+                "arguments": format!("{{\"path\":\"note.txt\",\"content\":{}}}", serde_json::to_string(updated).unwrap())
+            }
+        }]);
+        let allowed = allowed_tool_names(&Some(json!([{"function":{"name":"write_file"}}])));
+
+        // Mock 审批人：等审批落库后批准（仍走真实 decide 持久化 + Broker 唤醒）。
+        let db_r = db.clone();
+        let approvals_r = &approvals;
+        let responder = async {
+            let mut aid: Option<String> = None;
+            for _ in 0..2000 {
+                // 只在首次从 DB 找到 pending 审批；此后 decide 已把状态改为 approved，
+                // 必须用记住的 id 继续重试 respond（waiter 落库后才登记）。
+                if aid.is_none() {
+                    aid = {
+                        let c = db_r.lock().unwrap();
+                        c.query_row("SELECT approval_id FROM approvals WHERE status='pending' ORDER BY rowid LIMIT 1", [], |r| r.get(0)).ok()
+                    };
+                }
+                if let Some(ref id) = aid {
+                    {
+                        let c = db_r.lock().unwrap();
+                        // 幂等：重复 decide 返回 false 属正常。
+                        let _ = crate::infra::approval::decide(
+                            &c, id, ApprovalStatus::Approved,
+                            crate::infra::approval::decision::ALLOW, None,
+                            crate::infra::fsutil::now_ms(),
+                        );
+                    }
+                    // 决策已在 DB 落库即安全放行；Broker waiter 落库后才登记，重试到出现。
+                    if approvals_r.respond(id, crate::state::ApprovalDecision::Allow) {
+                        return;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            panic!("E2E：审批请求未在预期时间内落库或被唤醒");
+        };
+        let http_client = reqwest::Client::new();
+        let app_settings = crate::types::AppSettings::default();
+        let tool_cancel = CancelToken::new();
+        let (results, ()) = tokio::join!(
+            super::execute_tools_with_context(
+                &calls, &http_client, &app_settings,
+                &allowed, Some(&ws), &tool_cancel, Some(&ctx), None, Some(&task_id),
+            ),
+            responder,
+        );
+        let results = results.unwrap();
+        assert!(results[0]["result"]["error"].is_null(), "写文件应成功: {}", results[0]);
+        assert_eq!(std::fs::read_to_string(root.join("note.txt")).unwrap(), updated);
+
+        // ---- 6. 审批一致性：approved + allow，任务回到 running ----
+        {
+            let c = db.lock().unwrap();
+            let (status, decision): (String, Option<String>) = c.query_row(
+                "SELECT status, decision FROM approvals WHERE session_id=?1", [&task_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            ).unwrap();
+            assert_eq!(status, "approved");
+            assert_eq!(decision.as_deref(), Some("allow"));
+            assert_eq!(
+                task_repo::task_state(&c, &task_id).unwrap().unwrap().status,
+                Some(crate::types::TaskStatus::Running)
+            );
+        }
+
+        // ---- 7. File Changes + Diff：精确记录、hash 一致、差异 ready ----
+        let (change, diff_summary) = {
+            let c = db.lock().unwrap();
+            let page = fc::list_for_session(&c, &task_id, None, None, 50, None).unwrap().unwrap();
+            assert_eq!(page.items.len(), 1, "应落一条精确文件变更");
+            let change = page.items[0].clone();
+            assert_eq!(change.operation, crate::types::FileOperation::Modified);
+            assert_eq!(change.confidence, crate::types::FileChangeConfidence::Exact);
+            assert_eq!(change.after_hash.as_deref(), Some(crate::infra::restore::hash_text(updated).as_str()));
+            let detail = fd::get_detail(&c, &change).unwrap();
+            (change, detail.summary)
+        };
+        assert_eq!(diff_summary.status, fd::status::READY, "差异应可验证");
+
+        // ---- 8. 任务终态：complete → completed（真实状态机）----
+        {
+            let c = db.lock().unwrap();
+            task_repo::transition(&c, &task_id, &task_repo::Transition::Complete { turn_id: turn_id.clone() }).unwrap();
+        }
+        activity.record(
+            crate::infra::activity::event_type::TASK_COMPLETED,
+            "任务完成", "e2e", crate::infra::activity::status::SUCCESS, json!({}),
+        ).await;
+
+        // ---- 9. 恢复预览：三方 Hash（C==B≠A → 可恢复）----
+        let (exec, records) = {
+            let c = db.lock().unwrap();
+            let baselines = crate::infra::restore::gather_baselines(&c, &task_id).unwrap();
+            let cp = crate::infra::checkpoint::load(&data_dir, &task_id, &cp_id).unwrap();
+            let preview = crate::infra::restore::build_preview(&task_id, &cp, &baselines, Some(&root));
+            let d = preview.decisions.iter().find(|d| d.file_path == "note.txt").unwrap();
+            assert_eq!(d.safety, crate::types::RestoreSafety::Restorable, "C==B≠A 应可恢复");
+            assert!(d.can_restore);
+            assert_eq!(d.restore_target_hash.as_deref(), Some(a_hash.as_str()));
+            let items = [crate::infra::restore::RestoreExecuteItem {
+                file_path: "note.txt".into(),
+                preview_current_hash: d.current_hash.clone(),
+            }];
+            crate::infra::restore::execute(&task_id, &cp, &baselines, Some(&root), &items).unwrap()
+        };
+        assert_eq!(exec.restored_count, 1);
+        assert_eq!(std::fs::read_to_string(root.join("note.txt")).unwrap(), original, "应恢复到快照内容");
+
+        // ---- 10. 恢复记录 + Activity 落库（真实）----
+        {
+            let c = db.lock().unwrap();
+            crate::infra::restore::persist_execution(&c, &exec, &records).unwrap();
+        }
+
+        // ---- 11. 历史记录查询 + 关闭重开数据库模拟重启 ----
+        drop(db);
+        {
+            let mut conn2 = rusqlite::Connection::open(&db_path).unwrap();
+            conn2.pragma_update(None, "foreign_keys", "ON").unwrap();
+            crate::infra::migrations::run(&mut conn2).unwrap(); // 幂等
+            // Task 终态持久化。
+            assert_eq!(
+                task_repo::task_detail(&conn2, &task_id).unwrap().unwrap().summary.status,
+                crate::types::TaskStatus::Completed,
+            );
+            // File Changes 持久化。
+            assert_eq!(fc::list_for_session(&conn2, &task_id, None, None, 50, None).unwrap().unwrap().items.len(), 1);
+            // Diff 持久化。
+            assert_eq!(fd::get_detail(&conn2, &change).unwrap().summary.status, fd::status::READY);
+            // 恢复历史持久化。
+            let hist = crate::infra::restore::list_for_task(&conn2, &task_id, 50, None).unwrap();
+            assert_eq!(hist.len(), 1);
+            assert_eq!(hist[0].restore_status, crate::infra::restore::status::RESTORED);
+            assert_eq!(hist[0].restored_hash.as_deref(), Some(a_hash.as_str()));
+            // Activity 关联：任务开始 / 审批 / 文件变更 / 恢复 都在同一 task 下。
+            let acts = crate::infra::activity::list_for_session(&conn2, &task_id, 200, None).unwrap().unwrap();
+            let types: Vec<&str> = acts.items.iter().map(|a| a.event_type.as_str()).collect();
+            assert!(types.contains(&"task_started"));
+            assert!(types.contains(&"approval_requested"));
+            assert!(types.contains(&"approval_approved"));
+            assert!(types.contains(&"file_modified"));
+            assert!(types.contains(&"restore_started"));
+            assert!(types.contains(&"restore_file_restored"));
+            assert!(types.contains(&"restore_completed"));
+            assert!(acts.items.iter().all(|a| a.session_id == task_id));
+            // 不同 Task 严格隔离。
+            assert!(crate::infra::restore::list_for_task(&conn2, "task-other", 50, None).unwrap().is_empty());
+            assert!(fc::list_for_session(&conn2, "task-other", None, None, 50, None).unwrap().is_none());
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    // =====================================================================
+    // P3.2 第四阶段：真实本地模型驱动的完整链路验收（需外部模型服务，故 #[ignore]）
+    // ---------------------------------------------------------------------
+    // 与 B7 Mock E2E 的唯一区别：write_file 的 tool-call 由**真实本地模型**
+    // （OpenAI 兼容端点 127.0.0.1:13300，可用 FORU_REAL_MODEL_BASE 覆盖）产出，
+    // 而非测试内写死的 JSON。其余链路全部复用同一批生产代码：
+    //   create_task / 状态机 / ActivityRecorder / ApprovalBroker + approval::decide /
+    //   execute_tools_with_context 真实落盘 / File Changes 采集 / Diff 计算与校验 /
+    //   Checkpoint 快照 / 三方 Hash 恢复 / 原子写回 / 记录落库 / 关闭重开数据库。
+    //
+    // 运行方式（先启动真实模型服务）：
+    //   cargo test --lib p3_2_real_model_full_workflow -- --ignored --nocapture
+    // 未设置 FORU_REAL_MODEL_BASE 或服务不可用时直接跳过，不影响常规测试套件。
+    // =====================================================================
+    #[tokio::test]
+    #[ignore = "需要真实本地模型 OpenAI 兼容服务（默认 127.0.0.1:13300）"]
+    async fn p3_2_real_model_full_workflow() {
+        use crate::engine::openai_compat::OpenAiCompat;
+        use crate::infra::file_diff as fd;
+        use crate::infra::task as task_repo;
+        use crate::types::ApprovalStatus;
+
+        // 未显式开启真机验收则跳过（避免常规 CI/本地缺少服务时误失败）。
+        let Ok(base) = std::env::var("FORU_REAL_MODEL_BASE") else {
+            eprintln!("[real-e2e] 未设置 FORU_REAL_MODEL_BASE，跳过真机验收");
+            return;
+        };
+
+        // ---- 0. 真实模型：先验证服务健康 + 产出 write_file tool-call ----
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(120))
+            .build()
+            .unwrap();
+        let health = format!("{}/health", base.trim_end_matches('/'));
+        match http.get(&health).send().await {
+            Ok(r) if r.status().is_success() => {}
+            other => {
+                eprintln!("[real-e2e] 真实模型服务不可用（{health}）：{other:?}，跳过");
+                return;
+            }
+        }
+        let model_tag = std::env::var("FORU_REAL_MODEL_TAG").unwrap_or_else(|_| "local".into());
+        // OpenAiCompat 内部会自行拼接 /v1/chat/completions，base 只到根。
+        let engine = OpenAiCompat::new(
+            http.clone(),
+            base.trim_end_matches('/').to_string(),
+            None::<String>,
+            model_tag.clone(),
+            "real-e2e",
+        );
+        let system = "你是一个文件编辑助手。必须用 write_file 工具完成用户的修改请求。";
+        let user = "请把 note.txt 的内容改成如下两行（保留末尾换行）：\n---\nreal model line\nsecond line\n---";
+        let msgs = [
+            ChatMessage::text("system", system),
+            ChatMessage::text("user", user),
+        ];
+        let tools = json!([{
+            "type":"function",
+            "function":{
+                "name":"write_file",
+                "description":"写入文件内容",
+                "parameters":{"type":"object","properties":{
+                    "path":{"type":"string"},"content":{"type":"string"}
+                },"required":["path","content"]}
+            }
+        }]);
+        let req = ChatReq {
+            model: model_tag.clone(),
+            messages: &msgs,
+            temperature: Some(0.0),
+            max_tokens: Some(200),
+            tools: Some(&tools),
+            tool_choice: Some(json!("auto")),
+            ..Default::default()
+        };
+        let done = engine
+            .chat_once(&req, &CancelToken::new())
+            .await
+            .expect("[real-e2e] 真实模型推理失败");
+        let calls = done.tool_calls.clone().expect("[real-e2e] 真实模型未产出 tool_call");
+        let calls = if calls.is_string() {
+            serde_json::from_str::<serde_json::Value>(calls.as_str().unwrap()).unwrap()
+        } else {
+            calls
+        };
+        let arr = calls.as_array().expect("[real-e2e] tool_calls 不是数组");
+        assert!(!arr.is_empty(), "[real-e2e] 真实模型未调用任何工具");
+        let first = &arr[0];
+        let name = first["function"]["name"].as_str()
+            .or_else(|| first["name"].as_str()).unwrap_or("");
+        assert_eq!(name, "write_file", "[real-e2e] 真实模型未选择 write_file，实际: {name}");
+        let args: serde_json::Value = {
+            let a = &first["function"]["arguments"];
+            if a.is_string() { serde_json::from_str(a.as_str().unwrap()).unwrap() } else { a.clone() }
+        };
+        let rel_path = args["path"].as_str().expect("[real-e2e] 缺 path").to_string();
+        // 屏蔽模型可能写的目录前缀，只取文件名，工作区根目录即 note.txt。
+        let file_name = std::path::Path::new(&rel_path)
+            .file_name().and_then(|s| s.to_str()).unwrap_or("note.txt").to_string();
+        let model_content = args["content"].as_str().expect("[real-e2e] 缺 content").to_string();
+        assert!(model_content.contains("real model line"), "[real-e2e] 真实模型写入内容不符: {model_content:?}");
+        eprintln!("[real-e2e] 真实模型工具调用: {name}({rel_path}) content={model_content:?}");
+
+        // ---- 1~4. 复用 B7 真实链路：DB / Task / 状态机 / Activity / Checkpoint ----
+        let tmp = std::env::temp_dir().join(format!("real-e2e-{}", uuid::Uuid::new_v4()));
+        let root = tmp.join("ws");
+        let data_dir = tmp.join("data");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let db_path = tmp.join("app.db");
+        let mut conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        crate::infra::migrations::run(&mut conn).unwrap();
+
+        let mut cfg = crate::types::SessionConfig::default();
+        cfg.workspace_path = root.to_string_lossy().to_string();
+        cfg.agent_mode = true;
+        cfg.agent_permission = "full".to_string();
+        let task = task_repo::create_task(&conn, "real-e2e：真实模型改文件", Some(&model_tag), &cfg).unwrap();
+        let task_id = task.id.clone();
+        let turn_id = "turn-real".to_string();
+        drop(conn);
+        let db: crate::infra::db::Db = std::sync::Arc::new(std::sync::Mutex::new(
+            rusqlite::Connection::open(&db_path).unwrap(),
+        ));
+        { db.lock().unwrap().pragma_update(None, "foreign_keys", "ON").unwrap(); }
+        {
+            let c = db.lock().unwrap();
+            task_repo::transition(&c, &task_id, &task_repo::Transition::BeginTurn { turn_id: turn_id.clone() }).unwrap();
+        }
+        let activity = crate::infra::activity::ActivityRecorder::new(
+            Some(db.clone()), task_id.clone(), turn_id.clone(), None,
+        );
+        activity.record(
+            crate::infra::activity::event_type::TASK_STARTED,
+            "真实模型任务开始", "real-e2e", crate::infra::activity::status::RUNNING,
+            json!({ "turnId": turn_id }),
+        ).await;
+
+        // Checkpoint A：快照原始内容。
+        let original = "original line\nsecond line\n";
+        let target = root.join(&file_name);
+        std::fs::write(&target, original).unwrap();
+        let cp = crate::infra::checkpoint::create(&data_dir, &task_id, &root, "", "real-before")
+            .unwrap().unwrap();
+        let cp_id = cp.meta.id.clone();
+        let a_hash = crate::infra::restore::hash_text(original);
+
+        // ---- 5. 真实审批 Broker + 真实工具落盘（tool-call 来自真实模型）----
+        let approvals = crate::state::ApprovalBroker::new();
+        let channel: tauri::ipc::Channel<ChatEvent> = tauri::ipc::Channel::new(|_| Ok(()));
+        let meta = ChatEventMeta {
+            request_id: "real-e2e".into(), session_id: task_id.clone(), turn_id: turn_id.clone(),
+        };
+        let file_rec = crate::infra::file_changes::FileChangeRecorder::new(
+            Some(db.clone()), task_id.clone(), turn_id.clone(), None,
+        );
+        let ctx = super::ApprovalContext {
+            approvals: &approvals,
+            channel: &channel,
+            meta: &meta,
+            session_id: &task_id,
+            task_db: Some(db.clone()),
+            approval_db: db.clone(),
+            activity: Some(&activity),
+            file_changes: Some(&file_rec),
+            auto_approve: false,
+            timeout_secs: 30,
+            engine: None,
+            subagent_engine: None,
+        };
+        let ws = test_workspace(&root, AgentPermission::Full);
+        let allowed = allowed_tool_names(&Some(json!([{"function":{"name":"write_file"}}])));
+        let db_r = db.clone();
+        let approvals_r = &approvals;
+        let responder = async {
+            let mut aid: Option<String> = None;
+            for _ in 0..2000 {
+                if aid.is_none() {
+                    aid = {
+                        let c = db_r.lock().unwrap();
+                        c.query_row("SELECT approval_id FROM approvals WHERE status='pending' ORDER BY rowid LIMIT 1", [], |r| r.get(0)).ok()
+                    };
+                }
+                if let Some(ref id) = aid {
+                    {
+                        let c = db_r.lock().unwrap();
+                        let _ = crate::infra::approval::decide(
+                            &c, id, ApprovalStatus::Approved,
+                            crate::infra::approval::decision::ALLOW, None,
+                            crate::infra::fsutil::now_ms(),
+                        );
+                    }
+                    if approvals_r.respond(id, crate::state::ApprovalDecision::Allow) { return; }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            panic!("[real-e2e] 审批请求未落库或未被唤醒");
+        };
+        let app_settings = crate::types::AppSettings::default();
+        let tool_cancel = CancelToken::new();
+        let (results, ()) = tokio::join!(
+            super::execute_tools_with_context(
+                &calls, &http, &app_settings,
+                &allowed, Some(&ws), &tool_cancel, Some(&ctx), None, Some(&task_id),
+            ),
+            responder,
+        );
+        let results = results.unwrap();
+        assert!(results[0]["result"]["error"].is_null(), "[real-e2e] 写文件失败: {}", results[0]);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), model_content, "[real-e2e] 落盘内容与真实模型输出不一致");
+
+        // ---- 6. 审批一致性 ----
+        {
+            let c = db.lock().unwrap();
+            let (status, decision): (String, Option<String>) = c.query_row(
+                "SELECT status, decision FROM approvals WHERE session_id=?1", [&task_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            ).unwrap();
+            assert_eq!(status, "approved");
+            assert_eq!(decision.as_deref(), Some("allow"));
+        }
+
+        // ---- 7. File Changes + Diff（真实采集 + hash 校验）----
+        let change = {
+            let c = db.lock().unwrap();
+            let page = fc::list_for_session(&c, &task_id, None, None, 50, None).unwrap().unwrap();
+            assert_eq!(page.items.len(), 1, "[real-e2e] 应落一条精确文件变更");
+            let change = page.items[0].clone();
+            assert_eq!(change.confidence, crate::types::FileChangeConfidence::Exact);
+            assert_eq!(change.after_hash.as_deref(), Some(crate::infra::restore::hash_text(&model_content).as_str()));
+            let detail = fd::get_detail(&c, &change).unwrap();
+            assert_eq!(detail.summary.status, fd::status::READY, "[real-e2e] 差异应可验证");
+            change
+        };
+
+        // ---- 8. 终态 ----
+        {
+            let c = db.lock().unwrap();
+            task_repo::transition(&c, &task_id, &task_repo::Transition::Complete { turn_id: turn_id.clone() }).unwrap();
+        }
+        activity.record(
+            crate::infra::activity::event_type::TASK_COMPLETED,
+            "真实模型任务完成", "real-e2e", crate::infra::activity::status::SUCCESS, json!({}),
+        ).await;
+
+        // ---- 9~10. 三方 Hash 恢复 + 记录落库 ----
+        {
+            let c = db.lock().unwrap();
+            let baselines = crate::infra::restore::gather_baselines(&c, &task_id).unwrap();
+            let cp = crate::infra::checkpoint::load(&data_dir, &task_id, &cp_id).unwrap();
+            let preview = crate::infra::restore::build_preview(&task_id, &cp, &baselines, Some(&root));
+            let d = preview.decisions.iter().find(|d| d.file_path == file_name).unwrap();
+            assert_eq!(d.safety, crate::types::RestoreSafety::Restorable, "[real-e2e] C==B≠A 应可恢复");
+            let items = [crate::infra::restore::RestoreExecuteItem {
+                file_path: file_name.clone(), preview_current_hash: d.current_hash.clone(),
+            }];
+            let (exec, records) = crate::infra::restore::execute(&task_id, &cp, &baselines, Some(&root), &items).unwrap();
+            assert_eq!(exec.restored_count, 1);
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), original, "[real-e2e] 应恢复到快照 A");
+            crate::infra::restore::persist_execution(&c, &exec, &records).unwrap();
+        }
+
+        // ---- 11. 关闭重开数据库：验证状态与历史持久化 ----
+        drop(db);
+        {
+            let mut conn2 = rusqlite::Connection::open(&db_path).unwrap();
+            conn2.pragma_update(None, "foreign_keys", "ON").unwrap();
+            crate::infra::migrations::run(&mut conn2).unwrap();
+            assert_eq!(
+                task_repo::task_detail(&conn2, &task_id).unwrap().unwrap().summary.status,
+                crate::types::TaskStatus::Completed,
+            );
+            assert_eq!(fc::list_for_session(&conn2, &task_id, None, None, 50, None).unwrap().unwrap().items.len(), 1);
+            assert_eq!(fd::get_detail(&conn2, &change).unwrap().summary.status, fd::status::READY);
+            let hist = crate::infra::restore::list_for_task(&conn2, &task_id, 50, None).unwrap();
+            assert_eq!(hist.len(), 1);
+            assert_eq!(hist[0].restore_status, crate::infra::restore::status::RESTORED);
+            assert_eq!(hist[0].restored_hash.as_deref(), Some(a_hash.as_str()));
+            let acts = crate::infra::activity::list_for_session(&conn2, &task_id, 200, None).unwrap().unwrap();
+            let types: Vec<&str> = acts.items.iter().map(|a| a.event_type.as_str()).collect();
+            for t in ["task_started", "approval_requested", "approval_approved", "file_modified", "restore_started", "restore_file_restored", "restore_completed"] {
+                assert!(types.contains(&t), "[real-e2e] 缺少 Activity 事件: {t}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+        eprintln!("[real-e2e] 真实模型完整链路验收通过 ✓");
+    }
+
+    /// P1 真机长对话验收（需要本地 OpenAI 兼容服务，故默认忽略）。
+    ///
+    /// 运行：
+    ///   FORU_REAL_MODEL_BASE=http://127.0.0.1:13300 \
+    ///   FORU_REAL_MODEL_CTX=4096 \
+    ///   cargo test --lib p1_real_model_long_conversation -- --ignored --nocapture
+    ///
+    /// 验证：超长历史在请求前被判定为 Compact；裁剪后预算回到窗口内；
+    /// 真实模型能正常返回，而不是 exceed_context_size_error / HTTP 400。
+    #[tokio::test]
+    #[ignore = "需要真实本地模型 OpenAI 兼容服务"]
+    async fn p1_real_model_long_conversation() {
+        use crate::engine::openai_compat::OpenAiCompat;
+
+        let Ok(base) = std::env::var("FORU_REAL_MODEL_BASE") else {
+            eprintln!("[p1-real] 未设置 FORU_REAL_MODEL_BASE，跳过真机验收");
+            return;
+        };
+        let window_tokens: u64 = std::env::var("FORU_REAL_MODEL_CTX")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4096);
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(120))
+            .build()
+            .unwrap();
+        let health = format!("{}/health", base.trim_end_matches('/'));
+        if !http.get(&health).send().await.is_ok_and(|r| r.status().is_success()) {
+            eprintln!("[p1-real] 真实模型服务不可用（{health}），跳过");
+            return;
+        }
+
+        let mut messages = vec![ChatMessage::text("system", "你是简洁的助手。")];
+        for i in 0..80 {
+            messages.push(ChatMessage::text(
+                "user",
+                &format!("第 {i} 轮问题：{}", "请记住这段历史上下文。".repeat(30)),
+            ));
+            messages.push(ChatMessage::text(
+                "assistant",
+                &format!("第 {i} 轮回答：{}", "已收到，继续。".repeat(30)),
+            ));
+        }
+        messages.push(ChatMessage::text("user", "只用一句话总结上面发生过什么。"));
+        let window = budget_window(window_tokens);
+        let before = context_budget::budget_from_assembled(
+            &messages, None, window, 256, false, 1.0,
+        );
+        context_budget::log_report(&before, "p1-real", "openai-compatible");
+        assert!(
+            matches!(context_budget::decide(&before), BudgetAction::Compact { .. }),
+            "真机长对话应触发压缩"
+        );
+        let dropped = context_budget::safe_trim_messages(
+            &mut messages,
+            Some("早期历史：多轮问答，助手持续确认收到上下文。"),
+            before.ceiling,
+        );
+        let after = context_budget::budget_from_assembled(
+            &messages, None, window, 256, false, 1.0,
+        );
+        assert_eq!(context_budget::decide(&after), BudgetAction::Send);
+        eprintln!(
+            "[p1-real] 窗口={window_tokens} 裁剪前={} 裁剪后={} 丢弃={dropped}",
+            before.total, after.total
+        );
+
+        let model = std::env::var("FORU_REAL_MODEL_TAG").unwrap_or_else(|_| "local".into());
+        let engine = OpenAiCompat::new(
+            http,
+            base.trim_end_matches('/').to_string(),
+            None::<String>,
+            model,
+            "p1-real",
+        );
+        let request = ChatReq {
+            messages: &messages,
+            max_tokens: Some(256),
+            ..Default::default()
+        };
+        let done = engine
+            .chat_once(&request, &CancelToken::new())
+            .await
+            .expect("裁剪后的请求应被真实模型接受");
+        // Spark 是思考型模型，正文可能为空而 thinking 有内容；两者至少一个非空即正常。
+        let has_body = !done.content.trim().is_empty();
+        let has_thinking = done
+            .thinking
+            .as_deref()
+            .is_some_and(|text| !text.trim().is_empty());
+        assert!(has_body || has_thinking, "模型应有正常回复");
+        assert!(
+            !context_budget::is_context_overflow_error(&done.content),
+            "不应出现上下文超限提示"
+        );
+        eprintln!(
+            "[p1-real] 引擎实测 prompt_tokens={:?} body={has_body} thinking={has_thinking}",
+            done.prompt_tokens
+        );
+        eprintln!("[p1-real] 真实模型长对话验收通过 ✓");
+    }
+
+    // ===== P1：上下文预算与自动压缩 =====
+
+    fn budget_window(active: u64) -> WindowInfo {
+        WindowInfo { tokens: active, source: "engineActive" }
+    }
+
+    fn long_history() -> Vec<ChatMessage> {
+        let mut messages = vec![ChatMessage::text("system", "必须保留的系统规则")];
+        for i in 0..60 {
+            messages.push(ChatMessage::text(
+                "user",
+                &format!("历史问题 {i}：{}", "长".repeat(100)),
+            ));
+            messages.push(ChatMessage::text(
+                "assistant",
+                &format!("历史回答 {i}：{}", "答".repeat(100)),
+            ));
+        }
+        messages.push(ChatMessage::text("user", "当前问题"));
+        messages
+    }
+
+    #[test]
+    fn p1_short_conversation_is_sent_without_compaction() {
+        let messages = vec![
+            ChatMessage::text("system", "规则"),
+            ChatMessage::text("user", "你好"),
+        ];
+        let report = context_budget::budget_from_assembled(
+            &messages, None, budget_window(16_384), 512, false, 1.0,
+        );
+        assert_eq!(context_budget::decide(&report), BudgetAction::Send);
+    }
+
+    #[test]
+    fn p1_over_budget_history_is_trimmed_then_sent() {
+        let mut messages = long_history();
+        let window = budget_window(4096);
+        let before = context_budget::budget_from_assembled(
+            &messages, None, window, 512, false, 1.0,
+        );
+        assert!(matches!(context_budget::decide(&before), BudgetAction::Compact { .. }));
+
+        let dropped = context_budget::safe_trim_messages(
+            &mut messages, Some("早期对话摘要"), before.ceiling,
+        );
+        assert!(dropped > 0, "应裁剪早期消息");
+        let after = context_budget::budget_from_assembled(
+            &messages, None, window, 512, false, 1.0,
+        );
+        assert_eq!(context_budget::decide(&after), BudgetAction::Send);
+        assert_eq!(messages.last().unwrap().content, "当前问题", "当前输入永不丢弃");
+        assert!(messages[0].content.contains("早期对话摘要"), "摘要并入 system");
+    }
+
+    #[test]
+    fn p1_summary_failure_degrades_without_orphan_tool_and_still_fits() {
+        let mut messages = long_history();
+        // 在历史中插入一组完整的工具轮次。
+        messages.insert(
+            3,
+            ChatMessage {
+                role: "assistant".into(),
+                content: String::new(),
+                images: None,
+                tool_calls: Some(json!([{"id":"t1","function":{"name":"read_file"}}])),
+                tool_call_id: None,
+            },
+        );
+        messages.insert(
+            4,
+            ChatMessage {
+                role: "tool".into(),
+                content: "文件内容".into(),
+                images: None,
+                tool_calls: None,
+                tool_call_id: Some("t1".into()),
+            },
+        );
+        let window = budget_window(4096);
+        let before = context_budget::budget_from_assembled(
+            &messages, None, window, 512, false, 1.0,
+        );
+        let dropped = context_budget::safe_trim_messages(&mut messages, None, before.ceiling);
+        assert!(dropped > 0);
+        let after = context_budget::budget_from_assembled(
+            &messages, None, window, 512, false, 1.0,
+        );
+        assert_eq!(context_budget::decide(&after), BudgetAction::Send);
+        assert_eq!(messages.last().unwrap().content, "当前问题");
+        // 不存在孤儿 tool：有 tool 结果时必定还能找到 assistant(tool_calls)。
+        let has_calls = messages.iter().any(|m| m.tool_calls.is_some());
+        assert!(!messages.iter().any(|m| m.role == "tool") || has_calls);
+    }
+
+    #[test]
+    fn p1_long_single_input_cannot_be_hidden_by_trimming_history() {
+        let mut messages = vec![
+            ChatMessage::text("system", "规则"),
+            ChatMessage::text("user", "可裁剪的历史"),
+            ChatMessage::text("user", &"超长输入".repeat(8_000)),
+        ];
+        let window = budget_window(8192);
+        let before = context_budget::budget_from_assembled(
+            &messages, None, window, 512, false, 1.0,
+        );
+        assert!(matches!(context_budget::decide(&before), BudgetAction::CannotFit { .. }));
+        let dropped = context_budget::safe_trim_messages(&mut messages, None, before.ceiling);
+        assert_eq!(dropped, 1, "只丢历史也救不了超长单条输入");
+        let after = context_budget::budget_from_assembled(
+            &messages, None, window, 512, false, 1.0,
+        );
+        assert!(matches!(context_budget::decide(&after), BudgetAction::CannotFit { .. }));
+    }
+
+    #[test]
+    fn p1_budget_adapts_to_different_model_windows() {
+        let messages = long_history();
+        let small = context_budget::budget_from_assembled(
+            &messages, None, budget_window(8192), 512, false, 1.0,
+        );
+        let large = context_budget::budget_from_assembled(
+            &messages, None, budget_window(131_072), 512, false, 1.0,
+        );
+        assert!(matches!(context_budget::decide(&small), BudgetAction::Compact { .. }));
+        assert_eq!(context_budget::decide(&large), BudgetAction::Send);
+    }
+
+    fn transcript_record(role: &str, content: &str, calls: Option<serde_json::Value>) -> MessageRecord {
+        MessageRecord {
+            id: String::new(),
+            session_id: String::new(),
+            role: role.into(),
+            content: content.into(),
+            token_count: None,
+            created_at: 0,
+            tool_calls_json: calls.map(|v| v.to_string()),
+            thinking: None,
+            images_json: None,
+            attachment_ids_json: None,
+            model: None,
+            elapsed_ms: None,
+        }
+    }
+
+    #[test]
+    fn p1_compression_transcript_keeps_tool_round_and_agent_progress() {
+        let older = vec![
+            transcript_record("user", "用户要求：用 Rust 完成修复并跑测试", None),
+            transcript_record(
+                "assistant",
+                "已写入文件",
+                Some(json!([{"function":{"name":"write_file"},"result":"已写 src/main.rs"}])),
+            ),
+            transcript_record("user", "最近进度：测试还没跑", None),
+        ];
+        let transcript = build_compression_transcript(&older, 1_000);
+        assert!(transcript.contains("用户要求：用 Rust 完成修复并跑测试"));
+        assert!(transcript.contains("[工具:write_file → 已写 src/main.rs]"));
+        assert!(transcript.contains("最近进度：测试还没跑"));
+        assert!(
+            transcript.find("用户要求").unwrap() < transcript.find("最近进度").unwrap(),
+            "转录必须保持时间正序"
+        );
+        // 窗口太小则放弃压缩，不能把明显超限的摘要请求发给模型。
+        assert!(build_compression_transcript(&older, 10).is_empty());
+    }
+
+}
+
+
+/// P5.2 补充修复回归：发消息门禁绝不隐式恢复模型。
+///
+/// 「持久化的模型选择」与「实际运行状态」必须严格分离：
+/// - 刚启动 / 空闲卸载 / 用户卸载后 state=idle/stopped 且无 adapter，
+///   必须 NeedManualLoad，不能因为 active_target 还在就自动加载；
+/// - 只有 ready + adapter 才 Ready；loading 只等待用户主动加载；error 报失败。
+#[cfg(test)]
+mod load_gate_tests {
+    use super::{chat_load_gate, ChatLoadGate, NO_MODEL_LOADED_HINT};
+
+    #[test]
+    fn fresh_start_without_adapter_requires_manual_load() {
+        // 启动后默认状态 idle，即使数据库里存着 active_target 也不能加载。
+        assert_eq!(chat_load_gate("idle", false), ChatLoadGate::NeedManualLoad);
+        assert_eq!(chat_load_gate("stopped", false), ChatLoadGate::NeedManualLoad);
+        assert_eq!(chat_load_gate("", false), ChatLoadGate::NeedManualLoad);
+    }
+
+    #[test]
+    fn ready_without_adapter_is_not_treated_as_loaded() {
+        // ready 但 adapter 缺失（状态与 inner 不一致）不能放行，否则 deref 空适配器。
+        assert_eq!(chat_load_gate("ready", false), ChatLoadGate::NeedManualLoad);
+    }
+
+    #[test]
+    fn only_ready_with_adapter_is_allowed() {
+        assert_eq!(chat_load_gate("ready", true), ChatLoadGate::Ready);
+    }
+
+    #[test]
+    fn loading_waits_for_user_initiated_load() {
+        assert_eq!(chat_load_gate("loading", false), ChatLoadGate::WaitUserLoading);
+    }
+
+    #[test]
+    fn error_state_reports_failure() {
+        assert_eq!(chat_load_gate("error", false), ChatLoadGate::Failed);
+    }
+
+    #[test]
+    fn no_model_hint_tells_user_to_load_manually() {
+        assert!(NO_MODEL_LOADED_HINT.contains("主动加载"));
+    }
 }
