@@ -24,7 +24,6 @@ fi
 mkdir -p "$INSTALL_DIR"
 rm -f "$LINK"
 ln -s "$CLI_IN_APP" "$LINK"
-chmod +x "$CLI_IN_APP"
 
 echo "已安装: $LINK -> $CLI_IN_APP"
 

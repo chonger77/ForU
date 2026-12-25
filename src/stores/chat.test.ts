@@ -35,6 +35,7 @@ vi.mock('../lib/ipc', () => ({
   ipc: {
     chatCancel: vi.fn(async () => undefined),
     chatSetDraft: vi.fn(async () => undefined),
+    chatSetStaged: vi.fn(async () => undefined),
     chatGetDraft: vi.fn(async () => null),
     chatSummaryGet: vi.fn(async () => null),
     sessionRename: vi.fn(async () => undefined),
@@ -45,6 +46,7 @@ vi.mock('../lib/ipc', () => ({
     })),
     setOpenSession: vi.fn(async () => undefined),
     sessionConfig: vi.fn(async () => null),
+    sessionConfigSet: vi.fn(async () => undefined),
     deleteSessions: vi.fn(async () => 1),
     sessions: vi.fn(async () => []),
     attachments: vi.fn(async () => []),
@@ -56,7 +58,7 @@ vi.mock('../lib/ipc', () => ({
 // 测试环境无 window；ui store 的 toast 内部用 window.setTimeout，这里 mock 掉。
 vi.mock('./ui', () => ({
   useUiStore: {
-    getState: () => ({ toast: () => undefined }),
+    getState: () => ({ toast: () => undefined, focusComposer: () => undefined }),
   },
 }))
 
@@ -887,5 +889,38 @@ describe('审批响应失败不再让弹窗静默消失（P4）', () => {
     await first
     expect(useChatStore.getState().approvalResponding).toBe(false)
     expect(useChatStore.getState().pendingApproval).toBeNull()
+  })
+})
+
+describe('移除工作区自动回到普通对话', () => {
+  it('setWorkspacePath(null) 同步解除分组归属并清空待归组标签', async () => {
+    useChatStore.setState({
+      currentId: SESSION_ID,
+      folderTags: { [SESSION_ID]: 'flower-shop' },
+      workspaceUsedSessions: { [SESSION_ID]: true },
+      pendingFolderTag: 'flower-shop',
+      sessionConfig: {
+        useGlobal: true,
+        temperature: 0.7,
+        topP: 0.95,
+        maxTokens: 4096,
+        numCtx: 0,
+        behaviorMode: '',
+        systemPrompt: '',
+        reasoningEffort: '',
+        modelId: null,
+        workspacePath: '/Users/demo/flower-shop',
+        agentMode: true,
+        agentPermission: 'edit',
+        agentAutoApprove: false,
+      },
+    })
+    await useChatStore.getState().setWorkspacePath(null)
+    expect(useChatStore.getState().folderTags[SESSION_ID]).toBeUndefined()
+    expect(useChatStore.getState().pendingFolderTag).toBeNull()
+    expect(useChatStore.getState().sessionConfig?.workspacePath).toBe('')
+    expect(useChatStore.getState().sessionConfig?.agentMode).toBe(false)
+    // 回归 入口标记保留：移除工作区后仍可在本会话重新选择工作区
+    expect(useChatStore.getState().workspaceUsedSessions[SESSION_ID]).toBe(true)
   })
 })

@@ -132,6 +132,20 @@ pub fn session_detail(conn: &Connection, id: &str) -> AppResult<Option<SessionDe
     Ok(Some(SessionDetail { session, messages }))
 }
 
+/// 只取最后 `limit` 条消息的会话详情：长会话打开时避免把全部消息（含 base64
+/// 图片）一次性读进内存，前端上滑时再按页补更早的消息。
+pub fn session_detail_tail(
+    conn: &Connection,
+    id: &str,
+    limit: usize,
+) -> AppResult<Option<SessionDetail>> {
+    let Some(session) = get_session(conn, id)? else {
+        return Ok(None);
+    };
+    let messages = list_messages_tail(conn, id, limit)?;
+    Ok(Some(SessionDetail { session, messages }))
+}
+
 pub fn rename_session(conn: &Connection, id: &str, title: &str) -> AppResult<()> {
     let title = truncate_chars(title.trim(), MAX_TITLE_CHARS);
     conn.execute(
@@ -346,6 +360,56 @@ pub fn list_messages_tail(
          ORDER BY created_at ASC, _rid ASC",
     )?;
     let rows = stmt.query_map(params![session_id, limit as i64], |row| {
+        Ok(MessageRecord {
+            id: row.get(0)?,
+            session_id: row.get(1)?,
+            role: row.get(2)?,
+            content: row.get(3)?,
+            token_count: row.get(4)?,
+            created_at: row.get(5)?,
+            tool_calls_json: row.get(6)?,
+            thinking: row.get(7)?,
+            images_json: row.get(8)?,
+            attachment_ids_json: row.get(9)?,
+            model: row.get(10)?,
+            elapsed_ms: row.get(11)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+/// 读取 `before_id` 锚点之前（更早）的最多 `limit` 条消息，按创建时间升序返回。
+///
+/// 前端上滑加载历史用：锚点取当前已加载的最早一条消息，取它之前的页并拼到
+/// 数组头部。锚点不存在（被删/会话不匹配）时返回空，避免错位拼入其它会话消息。
+pub fn list_messages_before(
+    conn: &Connection,
+    session_id: &str,
+    before_id: &str,
+    limit: usize,
+) -> AppResult<Vec<MessageRecord>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT id, session_id, role, content, token_count, created_at, tool_calls_json, thinking, images_json, attachment_ids_json, model, elapsed_ms
+         FROM (
+           SELECT rowid AS _rid, id, session_id, role, content, token_count, created_at,
+                  tool_calls_json, thinking, images_json, attachment_ids_json, model, elapsed_ms
+           FROM messages
+           WHERE session_id = ?1 AND rowid < (
+             SELECT rowid FROM messages WHERE id = ?2 AND session_id = ?1
+           )
+           ORDER BY created_at DESC, rowid DESC
+           LIMIT ?3
+         )
+         ORDER BY created_at ASC, _rid ASC",
+    )?;
+    let rows = stmt.query_map(params![session_id, before_id, limit as i64], |row| {
         Ok(MessageRecord {
             id: row.get(0)?,
             session_id: row.get(1)?,

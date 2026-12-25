@@ -42,7 +42,7 @@ const SCENES = [
   { name: '04a-inspector-workspace', view: null, desc: '检查器 · 工作区 Tab', inspector: true, rpTab: '工作区' },
   { name: '04e-inspector-workspace-detail', view: null, desc: '检查器 · 工作区详情页（返回入口）', inspector: true, rpTab: '工作区', workspacePath: '/Users/developer/Desktop/flower-shop' },
   { name: '04f-inspector-workspace-back', view: null, desc: '检查器 · 从工作区详情返回列表', inspector: true, rpTab: '工作区', workspacePath: '/Users/developer/Desktop/flower-shop', wsBack: true },
-  { name: '04c-inspector-files', view: null, desc: '检查器 · 文件与状态 Tab', inspector: true, rpTab: '文件与状态' },
+  { name: '04c-inspector-files', view: null, desc: '检查器 · 文件 Tab', inspector: true, rpTab: '文件' },
   { name: '04d-inspector-light', view: null, desc: '检查器 · 浅色主题', inspector: true, light: true },
   { name: '20-chat-rail-collapsed', view: null, desc: '侧栏收起态 · 顶栏红绿灯对齐与标题重命名', collapseRail: true },
   { name: '21-chat-title-editing', view: null, desc: '侧栏收起态 · 编辑标题输入框', collapseRail: true, editTitle: true },

@@ -1,10 +1,9 @@
 import { useState } from 'react'
-import type { RuntimeConfig, RuntimeInfo, RuntimeVersionOption } from '../../lib/types'
-import { formatBytes } from '../../lib/utils'
-import { isCustomRuntimeVersion, isVersionUnknown } from '../../lib/runtimeVersion'
+import type { RuntimeInfo, RuntimeVersionOption } from '../../lib/types'
 import { Badge, Button } from '../ui/primitives'
 import { AnimatedBadge, AnimatedPresence } from '../../motion'
 import { InstallProgress, type InstallProgressData } from './InstallProgress'
+import { BaseButton } from "../ui/BaseButton"
 
 /** Qwen4 / 新分词器需要的 llama.cpp 最低构建号（与后端 version_sort_key 一致）。 */
 const LLAMACPP_MIN_BUILD = 12973
@@ -22,12 +21,12 @@ function versionKey(version: string): number {
 
 export interface VersionPanelProps {
   info: RuntimeInfo
-  config: RuntimeConfig
   versions: RuntimeVersionOption[]
   versionsLoading: boolean
   versionError: string
   busyKey: string
   installProgress: InstallProgressData | null
+  onDismissProgress?: () => void
   versionDraft: string
   defaultVersion: string
   onDraftChange: (value: string) => void
@@ -36,11 +35,10 @@ export interface VersionPanelProps {
 }
 
 /**
- * 展开态「版本管理」面板，自上而下四块，彼此有明确边界：
- *   ① 引擎摘要状态卡（身份 / 版本焦点 / 徽标 / 路径 / 主操作 / 进度条）
+ * 展开态「版本管理」面板，自上而下三块，彼此有明确边界：
+ *   ① 安装进度条（仅安装中显示；引擎身份/版本/路径已在主行展示，不重复一遍）
  *   ② 版本列表表头 + 默认 5 条 + 展开全部（列对齐，安装中禁用）
- *   ③ 加载 / 失败 / 空态提示
- *   ④ 指定版本输入条（独立操作区，与列表以 hairline 分隔）
+ *   ③ 加载 / 失败 / 空态提示与指定版本输入条（独立操作区，与列表以 hairline 分隔）
  * 只负责展示与把事件回传父级，不持有任何安装 / 网络状态。
  */
 export function VersionPanel({
@@ -50,6 +48,7 @@ export function VersionPanel({
   versionError,
   busyKey,
   installProgress,
+  onDismissProgress,
   versionDraft,
   defaultVersion,
   onDraftChange,
@@ -58,41 +57,20 @@ export function VersionPanel({
 }: VersionPanelProps) {
   const [showAll, setShowAll] = useState(false)
 
-  const unknown = info.installed && isVersionUnknown(info.version)
-  const custom = info.installed && isCustomRuntimeVersion(info.version)
-  const needsAction = !info.installed || unknown
-  const hasUpdate = Boolean(info.latest && !needsAction && !custom && info.version !== info.latest)
-  const tone = !info.installed || unknown || custom ? 'neutral' : hasUpdate ? 'warning' : 'success'
-
   const visible = showAll ? versions : versions.slice(0, PREVIEW_COUNT)
   const hasMore = versions.length > PREVIEW_COUNT
   const showProgress = installProgress && busyKey.startsWith(`${info.id}:`)
 
   return (
     <div className="rt-vpanel">
-      {/* ① 摘要状态卡：身份与进度整合在一处，不再散落进度条 */}
-      <div className="rt-vsummary">
-        <div className="rt-vsummary__head">
-          <span className={`rt-dot rt-dot--${tone}`} aria-hidden />
-          <div className="rt-vsummary__ident">
-            <strong>{info.name}</strong>
-            <span className="rt-vsummary__path mono" title={info.path || undefined}>
-              {info.path || '尚未安装到本地'}
-              {info.sizeBytes > 0 ? ` · ${formatBytes(info.sizeBytes)}` : ''}
-            </span>
-          </div>
-          <div className="rt-vsummary__version">
-            <span className={`mono${unknown ? ' is-unknown' : ''}`}>
-              {!info.installed ? '未安装' : unknown ? '版本未知' : info.version}
-            </span>
-            {info.latest && !needsAction && !custom ? <Badge tone="success">已是最新</Badge> : null}
-            {hasUpdate ? <Badge tone="warning">可更新 {info.latest}</Badge> : null}
-          </div>
+      {/* 安装进度：主行已完整展示身份、版本与路径，这里只在真的有任务时出现 */}
+      {showProgress ? (
+        <div className="rt-vsummary">
+          <InstallProgress progress={installProgress} onDismiss={onDismissProgress} />
         </div>
-        {showProgress ? <InstallProgress progress={installProgress} /> : null}
-      </div>
+      ) : null}
 
-      {/* ② 版本列表：列对齐，默认只看最新几条 */}
+      {/* ① 版本列表：列对齐，默认只看最新几条 */}
       <div className="rt-vpanel__section">
         <div className="rt-vlist__head">
           <div className="rt-vlist__title">
@@ -127,8 +105,10 @@ export function VersionPanel({
             <AnimatedPresence show={visible.length > 0} preset="fade">
               <div className="rt-vlist">
                 {visible.map((v) => {
-                  const isCurrent = versionKey(info.version) === v.build
-                    || info.version.trim().replace(/^v/i, '') === v.version.replace(/^v/i, '')
+                  const currentBuild = versionKey(info.version)
+                  // 未知/空版本号会返回 0，必须避免与 build=0 的条目误判成「当前版本」。
+                  const isCurrent = (currentBuild > 0 && v.build > 0 && currentBuild === v.build)
+                    || (info.installed && info.version.trim().replace(/^v/i, '') === v.version.replace(/^v/i, ''))
                   const isLatest = v.build === Math.max(...versions.map((x) => x.build))
                   const isBusy = busyKey === `${info.id}:${v.version}`
                   const disabled = Boolean(busyKey) && !isBusy
@@ -160,9 +140,9 @@ export function VersionPanel({
               </div>
             </AnimatedPresence>
             {hasMore ? (
-              <button type="button" className="rt-vlist__more" onClick={() => setShowAll((v) => !v)}>
+              <BaseButton type="button" className="rt-vlist__more" onClick={() => setShowAll((v) => !v)}>
                 {showAll ? '收起版本' : `展开全部 ${versions.length} 个版本`}
-              </button>
+              </BaseButton>
             ) : null}
           </>
         ) : null}
@@ -170,16 +150,24 @@ export function VersionPanel({
 
       {/* ③ 指定版本：独立操作条，与列表明确分隔 */}
       <div className="rt-vcustom">
-        <label className="rt-vcustom__label">
+        <label className="rt-vcustom__label" htmlFor={`rt-vcustom-${info.id}`}>
           <span>指定版本</span>
-          <span className="muted">版本号 / b 号 / 分支地址</span>
+          <span className="muted" id={`rt-vcustom-hint-${info.id}`}>版本号 / b 号 / 分支地址，留空按默认版本</span>
         </label>
         <input
+          id={`rt-vcustom-${info.id}`}
           className="input rt-vcustom__input"
           aria-label={`${info.name} 指定版本`}
+          aria-describedby={`rt-vcustom-hint-${info.id}`}
           placeholder={defaultVersion || '默认 · 稳定版'}
           value={versionDraft}
           onChange={(event) => onDraftChange(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter' && !busyKey) {
+              event.preventDefault()
+              onInstall(undefined, 'install')
+            }
+          }}
         />
         <Button
           variant="ghost"
@@ -188,7 +176,9 @@ export function VersionPanel({
           disabled={Boolean(busyKey)}
           onClick={() => onInstall(undefined, 'install')}
         >
-          {info.installed ? '重新安装' : '安装指定版本'}
+          {versionDraft.trim()
+            ? info.installed ? '重新安装指定版本' : '安装指定版本'
+            : info.installed ? '重新安装默认版本' : '安装默认版本'}
         </Button>
       </div>
     </div>

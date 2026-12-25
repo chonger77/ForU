@@ -11,6 +11,7 @@ import {
   type LaunchArgPreset,
 } from '../../lib/launchArgs'
 import { Button } from '../ui/primitives'
+import { BaseButton } from "../ui/BaseButton"
 
 /**
  * 附加启动参数编辑器：高频参数一点即加，长尾参数从下拉选择后填值。
@@ -77,7 +78,7 @@ export function LaunchArgsEditor({ value, onChange }: {
             const current = findLaunchArg(tokens, preset.flag)
             const active = current !== undefined
             return (
-              <button
+              <BaseButton
                 key={preset.flag}
                 type="button"
                 className={cn('launch-arg-chip', active && 'launch-arg-chip--active')}
@@ -86,7 +87,7 @@ export function LaunchArgsEditor({ value, onChange }: {
               >
                 <span>{active ? '' : '+ '}{preset.label}</span>
                 <em>{active ? current : preset.default}</em>
-              </button>
+              </BaseButton>
             )
           })}
         </div>
@@ -143,14 +144,14 @@ export function LaunchArgsEditor({ value, onChange }: {
 
       <div className="launch-args__meta">
         <span>已启用 {enabledCount} 项常用参数 · 不安全的开关（端口 / 模型路径 / 上下文等）会被后端忽略</span>
-        <button
+        <BaseButton
           type="button"
           className="launch-args__clear"
           onClick={() => onChange('')}
           disabled={!value.trim()}
         >
           清空
-        </button>
+        </BaseButton>
       </div>
     </div>
   )

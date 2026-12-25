@@ -7,7 +7,7 @@ import { displayModelName, formatBytes, formatTime, MAX_MESSAGE_CHARS } from '..
 import { fileKind, kindLabel } from '../../lib/fileKind'
 import { useChatStore } from '../../stores/chat'
 import { useModelsStore } from '../../stores/models'
-import { useUiStore } from '../../stores/ui'
+import { pushEscHandler, useUiStore } from '../../stores/ui'
 import {
   BranchIcon,
   CheckIcon,
@@ -27,9 +27,9 @@ import { AttachmentPreview, type PreviewTarget } from './AttachmentPreview'
 import { Markdown } from './Markdown'
 import { THINKING_LABELS } from '../../lib/thinking'
 import { ThinkingBlock } from './ThinkingBlock'
-import { ToolCallCard } from './ToolCallCard'
-import { isActivityTool, parseToolMeta } from '../../lib/agentTools'
+import { parseToolMeta } from '../../lib/agentTools'
 import { AgentActivity } from './AgentActivity'
+import { BaseButton } from "../ui/BaseButton"
 
 const NO_TOOL_CALLS: ToolCallEntry[] = []
 /** 消息被删除但父列表 id 尚未刷新的过渡帧使用的稳定占位，避免 undefined 访问。 */
@@ -83,7 +83,7 @@ function readAsDataUrl(file: File): Promise<string> {
  * 首 token 到达前的等待计时：独立订阅 streamStartedAt，每秒只重渲染自己，
  * 不污染父组件 memo。首字到达后气泡切到正文分支，组件自然卸载。
  */
-function WaitElapsed() {
+function WaitElapsed({ waitingLabel }: { waitingLabel?: string }) {
   const startedAt = useChatStore((s) => s.streamStartedAt)
   // 后端 Waiting 事件上报的阶段文案（模型加载中 / 已就绪生成中）：
   // 只在本组件订阅，阶段变化不会触发整个气泡重渲染。
@@ -99,22 +99,51 @@ function WaitElapsed() {
   }, [startedAt])
   const stageText = waitStage === 'loading'
     ? (waitMessage || '模型加载中…')
-    : waitMessage
+    : waitMessage || waitingLabel
+  // 复用 LoadingProgress 的分段轨道：后端没报阶段时给确定性扫光，不造假进度。
+  const knownStage = waitStage === 'loading' ? 1 : waitStage === 'waiting' ? 2 : -1
   if (startedAt === null || (seconds < 1 && !stageText)) return null
   return (
     <span className="stream-waiting__elapsed">
+      <span className="loading-progress__track" aria-label="等待阶段">
+        {knownStage >= 0
+          ? Array.from({ length: 3 }, (_, i) => (
+              <span
+                key={i}
+                className={`loading-progress__seg${i < knownStage ? ' loading-progress__seg--done' : ''}${i === knownStage ? ' loading-progress__seg--current' : ''}`}
+              />
+            ))
+          : <span className="loading-progress__sweep" />}
+      </span>
       {stageText ? <span className="stream-waiting__stage">{stageText}</span> : null}
       {seconds >= 1 ? `已等待 ${seconds} 秒${seconds >= 15 ? '（首次生成或深度思考可能较慢）' : ''}` : ''}
     </span>
   )
 }
 
+/** 有界解析缓存：避免流式 token 触发重渲染时反复 JSON.parse 历史工具调用与图片。 */
+const PARSE_CACHE_LIMIT = 200
+const storedCallsCache = new Map<string, ToolCallEntry[]>()
+const storedImagesCache = new Map<string, LightboxImage[]>()
+
+function cacheSet<T>(cache: Map<string, T>, key: string, value: T) {
+  cache.delete(key)
+  cache.set(key, value)
+  while (cache.size > PARSE_CACHE_LIMIT) {
+    const oldest = cache.keys().next().value
+    if (oldest === undefined) break
+    cache.delete(oldest)
+  }
+}
+
 function parseStoredCalls(json: string | null): ToolCallEntry[] {
   if (!json) return []
+  const cached = storedCallsCache.get(json)
+  if (cached) return cached
   try {
     const parsed: unknown = JSON.parse(json)
     if (!Array.isArray(parsed)) return []
-    return parsed.map((raw, index) => {
+    const calls = parsed.map((raw, index) => {
       const item = raw as Record<string, unknown>
       // 兼容修复前入库的原始工具调用：字段名是 function.arguments（字符串），
       // 没有 name/result。旧的搜索结果当时未落库，只能提示重新提问。
@@ -140,6 +169,8 @@ function parseStoredCalls(json: string | null): ToolCallEntry[] {
         durationMs: typeof item.durationMs === 'number' ? item.durationMs : undefined,
       }
     })
+    cacheSet(storedCallsCache, json, calls)
+    return calls
   } catch {
     return []
   }
@@ -218,7 +249,7 @@ function MessageFileChip({ file, onOpen }: { file: AttachmentRecord; onOpen: () 
   const kind = fileKind(file.name)
   const thumb = useThumb(file.path, kind === 'image')
   return (
-    <button
+    <BaseButton
       type="button"
       className="msg-file-chip"
       title={`查看 ${file.name}`}
@@ -233,7 +264,7 @@ function MessageFileChip({ file, onOpen }: { file: AttachmentRecord; onOpen: () 
           {kindLabel(kind)}{file.sizeBytes > 0 ? ` · ${formatBytes(file.sizeBytes)}` : ''}
         </span>
       </span>
-    </button>
+    </BaseButton>
   )
 }
 
@@ -291,7 +322,17 @@ export const MessageBubble = memo(function MessageBubble({
   const composingRef = useRef(false)
   const justComposedRef = useRef(false)
   const composeTimerRef = useRef<number | null>(null)
+  useEffect(() => () => {
+    if (composeTimerRef.current !== null) window.clearTimeout(composeTimerRef.current)
+  }, [])
+  // 编辑态 Esc 退出编辑并消费事件：不再依赖 App 里的类名选择器兜底，也不会误停生成。
+  useEffect(() => {
+    if (!editing) return
+    return pushEscHandler(() => { setEditing(false); return true })
+  }, [editing])
   const toast = useUiStore((s) => s.toast)
+  // 仅命中本条消息的思考搜索才带出展开与高亮：其余气泡恒为 null，不会因搜索重渲染。
+  const thinkingSearch = useUiStore((s) => (s.thinkingSearch?.id === messageId ? s.thinkingSearch : null))
   // 提交编辑：只有真正成功才退出编辑态；失败时保留用户改动，避免
   // 「图片超额 / IPC 失败 / 会话已切换」时原文与新内容一起消失。
   const submitEdit = async () => {
@@ -340,20 +381,24 @@ export const MessageBubble = memo(function MessageBubble({
   })()
   const exactTokens = message.tokenCount != null && message.tokenCount > 0 ? message.tokenCount : null
   const calls = liveToolCalls.length > 0 ? liveToolCalls : parseStoredCalls(message.toolCallsJson)
-  // 是否进入活动面板由后端 meta.inActivity 决定；MCP/未知工具/旧数据不丢弃。
-  const agentCalls = calls.filter(isActivityTool)
-  const otherCalls = calls.filter((call) => !isActivityTool(call))
+  // 所有工具调用统一交给 AgentActivity 的单一时间线；MCP/未知工具/旧数据不丢弃。
   const thinkingText = message.thinking ?? (streaming ? thinking : '')
   // 随消息发送的图片：正文里以卡片形式内联显示，可点击查看大图。
   const userImages = (() => {
-    if (!message.imagesJson) return [] as LightboxImage[]
+    const json = message.imagesJson
+    if (!json) return [] as LightboxImage[]
+    const cacheKey = `${message.imageNames?.join('\0') ?? ''}\u0001${json}`
+    const cached = storedImagesCache.get(cacheKey)
+    if (cached) return cached
     try {
-      const parsed: unknown = JSON.parse(message.imagesJson)
+      const parsed: unknown = JSON.parse(json)
       if (!Array.isArray(parsed)) return [] as LightboxImage[]
-      return parsed.map((raw, index) => ({
+      const images = parsed.map((raw, index) => ({
         src: String(raw),
         name: message.imageNames?.[index] ?? `图片 ${index + 1}`,
       }))
+      cacheSet(storedImagesCache, cacheKey, images)
+      return images
     } catch {
       return [] as LightboxImage[]
     }
@@ -373,6 +418,16 @@ export const MessageBubble = memo(function MessageBubble({
   )
   // 纯图片消息没有正文可读：正文位换成图片卡片，不显示「（图片）」占位。
   const hasBodyText = message.content.trim().length > 0 && message.content !== IMAGE_ONLY_TEXT
+
+  // 编辑态是否真的有改动：按内容签名比较（而非仅比较数量），
+  // 删一张图再换一张图（数量相同）时也能正确允许「发送修改」。
+  const editImagesKey = editImages.map((item) => `${item.name}|${item.dataUrl}`).sort().join('\n')
+  const originalImagesKey = userImages.map((item) => `${item.name}|${item.src}`).sort().join('\n')
+  const editFilesKey = editFiles.map((item) => item.id).sort().join(',')
+  const originalFilesKey = userFiles.map((item) => item.id).sort().join(',')
+  const hasEditChanges = editText.trim() !== message.content.trim()
+    || editImagesKey !== originalImagesKey
+    || editFilesKey !== originalFilesKey
 
   /** 编辑态：进入编辑时把原图与原附件搬进可增删的列表。 */
   const startEdit = () => {
@@ -545,12 +600,13 @@ export const MessageBubble = memo(function MessageBubble({
             active={streaming && !message.content}
             durationMs={message.thinkingDurationMs}
             onSkip={onSkipThinking ? () => onSkipThinking(message.id) : undefined}
+            forceExpand={!!thinkingSearch}
+            highlightQuery={thinkingSearch?.query}
           />
         ) : null}
 
-        {otherCalls.map((call) => <ToolCallCard key={call.id} call={call} />)}
         <AgentActivity
-          calls={agentCalls}
+          calls={calls}
           streaming={streaming}
           elapsedMs={message.elapsedMs}
           messageId={message.id}
@@ -607,41 +663,41 @@ export const MessageBubble = memo(function MessageBubble({
                   {editImages.map((img) => (
                     <div key={img.id} className="message-edit__image" title={img.name}>
                       <img src={img.dataUrl} alt={img.name} />
-                      <button
+                      <BaseButton
                         type="button"
                         aria-label={`移除图片 ${img.name}`}
                         onClick={() => setEditImages((prev) => prev.filter((item) => item.id !== img.id))}
                       >
-                        <XIcon size={11} />
-                      </button>
+                        <XIcon size={12} />
+                      </BaseButton>
                     </div>
                   ))}
                   {editFiles.map((file) => (
                     <div key={file.id} className="message-edit__file" title={file.path}>
-                      <FileTextIcon size={13} />
+                      <FileTextIcon size={12} />
                       <span className="message-edit__file-name">{file.name}</span>
-                      <button
+                      <BaseButton
                         type="button"
                         aria-label={`移除附件 ${file.name}`}
                         onClick={() => setEditFiles((prev) => prev.filter((item) => item.id !== file.id))}
                       >
-                        <XIcon size={11} />
-                      </button>
+                        <XIcon size={12} />
+                      </BaseButton>
                     </div>
                   ))}
-                  <button type="button" className="message-edit__add" onClick={() => void pickEditImages()}>
-                    <PaperclipIcon size={13} />
+                  <BaseButton type="button" className="message-edit__add" onClick={() => void pickEditImages()}>
+                    <PaperclipIcon size={12} />
                     添加图片
-                  </button>
+                  </BaseButton>
                 </div>
                 <div className="message-edit__actions">
-                  <button type="button" className="btn btn--primary btn--sm"
+                  <BaseButton type="button" className="btn btn--primary btn--sm"
                     disabled={(!editText.trim() && editImages.length === 0 && editFiles.length === 0)
-                      || (editText.trim() === message.content && editImages.length === userImages.length && editFiles.length === userFiles.length)}
+                      || !hasEditChanges}
                     onClick={() => void submitEdit()}>
                     发送修改
-                  </button>
-                  <button type="button" className="btn btn--ghost btn--sm" onClick={() => setEditing(false)}>取消</button>
+                  </BaseButton>
+                  <BaseButton type="button" className="btn btn--ghost btn--sm" onClick={() => setEditing(false)}>取消</BaseButton>
                   <span className="muted">Enter 发送 · Shift+Enter 换行</span>
                 </div>
               </div>
@@ -652,7 +708,7 @@ export const MessageBubble = memo(function MessageBubble({
                 {userImages.length > 0 || userFiles.length > 0 ? (
                   <div className="msg__user-attachments">
                     {userImages.map((img, index) => (
-                      <button
+                      <BaseButton
                         key={`${img.src.slice(-24)}-${index}`}
                         type="button"
                         className="msg-image-chip"
@@ -663,7 +719,7 @@ export const MessageBubble = memo(function MessageBubble({
                           <img src={img.src} alt="" />
                         </span>
                         <span className="msg-image-chip__name">{img.name}</span>
-                      </button>
+                      </BaseButton>
                     ))}
                     {userFiles.map((file) => (
                       <MessageFileChip
@@ -690,10 +746,10 @@ export const MessageBubble = memo(function MessageBubble({
             </div>
           </>
         ) : streaming ? (
-          <div className="stream-waiting">
-            <span className="spinner spinner--sm" role="status" aria-label="等待模型响应" />
+          <div className="stream-waiting" role="status" aria-live="polite">
+            <span className="spinner spinner--sm" aria-hidden="true" />
             <span>{waitingLabel || '正在等待模型响应…'}</span>
-            <WaitElapsed />
+            <WaitElapsed waitingLabel={waitingLabel} />
           </div>
         ) : thinkingText ? (
           <div className="muted">（思考已结束，但未生成正文。可关闭思考或调高最大生成长度后重试）</div>
@@ -701,49 +757,51 @@ export const MessageBubble = memo(function MessageBubble({
           <div className="muted">（模型未返回内容）</div>
         )}
 
-        {!streaming && message.content ? (
+        {!streaming && (message.content || userImages.length > 0 || userFiles.length > 0 || !isUser) ? (
           <div className="msg__actions">
             {isUser && !editing ? (
-              <button type="button" className="msg__action" title="编辑文字与图片后重新生成"
+              <BaseButton type="button" className="msg__action" title="编辑文字与图片后重新生成"
                 onClick={startEdit}>
                 <PencilIcon size={14} /><span>编辑</span>
-              </button>
+              </BaseButton>
             ) : null}
             {isUser ? (
-              <button type="button" className="msg__action" title="复制文字、图片与附件" onClick={copyUserMessage}>
+              <BaseButton type="button" className="msg__action" title="复制文字、图片与附件" onClick={copyUserMessage}>
                 {copied ? <CheckIcon size={14} /> : <CopyIcon size={14} />}
                 <span>{copied ? '已复制' : '复制'}</span>
-              </button>
+              </BaseButton>
             ) : null}
             {isUser ? (
-              <button type="button" className="msg__action" title="重新发送（保留原消息、图片与附件）"
+              <BaseButton type="button" className="msg__action" title="重新发送（保留原消息、图片与附件）"
+                disabled={editing}
                 onClick={() => onResend(message.id)}>
                 <SendIcon size={14} /><span>重新发送</span>
-              </button>
+              </BaseButton>
             ) : null}
             {!isUser ? (
-              <button type="button" className="msg__action" title="复制回答" onClick={copy}>
+              <BaseButton type="button" className="msg__action" title="复制回答" onClick={copy}>
                 {copied ? <CheckIcon size={14} /> : <CopyIcon size={14} />}
                 <span>{copied ? '已复制' : '复制'}</span>
-              </button>
+              </BaseButton>
             ) : null}
             {!isUser ? (
-              <button type="button" className="msg__action" title="用相同输入重新生成"
+              <BaseButton type="button" className="msg__action" title="用相同输入重新生成"
                 onClick={() => onRegenerate?.(message.id)}>
                 <RefreshIcon size={14} /><span>重新生成</span>
-              </button>
+              </BaseButton>
             ) : null}
             {onFork ? (
-              <button type="button" className="msg__action" title="从这里派生新会话（原会话保留）"
+              <BaseButton type="button" className="msg__action" title="从这里派生新会话（原会话保留）"
                 onClick={() => onFork(message.id)}>
                 <BranchIcon size={14} /><span>分支</span>
-              </button>
+              </BaseButton>
             ) : null}
             {onDelete ? (
-              <button type="button" className="msg__action msg__action--danger" title="删除这条消息"
+              <BaseButton type="button" className="msg__action msg__action--danger" title="删除这条消息"
+                disabled={editing}
                 onClick={() => onDelete(message.id)}>
                 <TrashIcon size={14} /><span>删除</span>
-              </button>
+              </BaseButton>
             ) : null}
             {exactTokens !== null ? (
               <span className="msg__tokens">{exactTokens} tokens</span>

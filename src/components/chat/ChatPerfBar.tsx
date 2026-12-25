@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { useChatStore } from '../../stores/chat'
 import { useModelsStore } from '../../stores/models'
 import { displayTps, formatDuration, formatTps } from '../../lib/throughput'
-import { ActivityIcon, ZapIcon } from '../ui/icons'
+import { ActivityIcon } from '../ui/icons'
 
 /** 波形柱位：24 根 · 120ms 一根 ≈ 最近 3 秒。 */
 const SPARK_BARS = 24
@@ -11,8 +11,11 @@ const SPARK_W = 2
 const SPARK_H = 14
 
 /**
- * 对话性能条：常驻在输入器上方，展示本次生成的速率、首字延迟、耗时、
- * 输出 tokens、峰值与加速状态，并提供手动压缩入口。
+ * 对话性能条：常驻在输入器下方（.chat-perf-slot），展示本次生成的速率、
+ * 首字延迟、耗时、输出 tokens、峰值与加速状态。
+ *
+ * 放在输入器下方是为了避开托盘顶缘的季节积雪装饰——积雪会向上堆积 26px，
+ * 此前压在输入器上方的性能文字上，导致速率/首字等数据被雪覆盖。
  *
  * 消息下方不再有第二套性能 UI；上下文占用由输入器工具栏的胶囊负责，
  * 这里不重复展示，把宽度留给本次生成的实时数据。
@@ -24,9 +27,6 @@ export function ChatPerfBar() {
   const streaming = useChatStore((s) => s.streaming)
   const ttftMs = useChatStore((s) => s.ttftMs)
   const completionTokens = useChatStore((s) => s.completionTokens)
-  const summary = useChatStore((s) => s.summary)
-  const compressing = useChatStore((s) => s.compressing)
-  const compressContext = useChatStore((s) => s.compressContext)
   const hasMessages = useChatStore((s) => s.messages.length > 0)
 
   const engine = useModelsStore((s) => s.engine)
@@ -36,14 +36,17 @@ export function ChatPerfBar() {
 
   const rate = decodeMs > 0 || streaming ? displayTps(throughput, streaming) : 0
 
-  // 实时波形：生成中每 120ms 采样一次速率，结束后不展示旧波形。
+  // 实时波形：生成中每 120ms 采样一次速率，结束后清空，避免下一轮闪现残留波形。
   const rateRef = useRef(0)
   useEffect(() => {
     rateRef.current = rate
   }, [rate])
   const [trend, setTrend] = useState<number[]>([])
   useEffect(() => {
-    if (!streaming) return
+    if (!streaming) {
+      setTrend([])
+      return
+    }
     const id = window.setInterval(() => {
       setTrend((prev) => {
         const next = prev.concat(rateRef.current)
@@ -54,7 +57,8 @@ export function ChatPerfBar() {
   }, [streaming])
   const activeTrend = streaming ? trend : []
 
-  if (!hasMessages) return null
+  // 空闲且从未生成过时不占一行；生成中或有数据才显示。
+  if (!hasMessages || !hasRun) return null
 
   const tokens =
     completionTokens !== null
@@ -72,7 +76,8 @@ export function ChatPerfBar() {
       cpuOnly = true
       accel.push('纯 CPU（卸载 0 层）')
     } else {
-      accel.push('Metal', 'Flash Attn', 'KV q8')
+      // 只展示有真实依据的加速标签，不硬编码 Flash Attn / KV q8 等未读取的开关。
+      accel.push('Metal')
       if (engine.gpuLayers === -2) {
         // 大模型不再强推 99 层，交给运行时按可用内存自动分层。
         accel.push('自动分配')
@@ -93,9 +98,9 @@ export function ChatPerfBar() {
   return (
     <div className="chat-perf" aria-label="生成性能">
       <span className={`chat-perf__item chat-perf__item--rate${streaming ? ' is-live' : ''}`}>
-        {hasRun ? <ActivityIcon size={12} /> : <ZapIcon size={12} />}
-        {hasRun ? formatTps(rate) : '就绪'}
-        {hasRun ? <em>tok/s</em> : null}
+        <ActivityIcon size={12} />
+        {formatTps(rate)}
+        <em>tok/s</em>
       </span>
       {streaming ? (
         <svg
@@ -149,16 +154,6 @@ export function ChatPerfBar() {
           {accel.join(' · ')}
         </span>
       ) : null}
-      <span className="chat-perf__spacer" />
-      <button
-        type="button"
-        className="chat-perf__action"
-        disabled={compressing || streaming || !hasMessages}
-        title="把较早的对话交给当前模型生成摘要，后续只发送摘要；完整记录不会删除"
-        onClick={() => void compressContext()}
-      >
-        {compressing ? '压缩中…' : summary ? '重新压缩' : '压缩上下文'}
-      </button>
     </div>
   )
 }

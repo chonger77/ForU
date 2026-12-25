@@ -4,30 +4,38 @@ import type { AttachmentRecord, MessageRecord, PendingImage } from './types'
  * 发送前的上下文粗估。
  *
  * 目的不是精确计费，而是在用户按下发送前给出「大概会占多少窗口」，
- * 避免本地模型静默截断历史。中文按字、英文按 ~3.6 字符/token 估算。
+ * 避免本地模型静默截断历史。
+ *
+ * 口径与后端 `context_budget::estimate_text_tokens` 保持一致（宽字符 1.25
+ * token/字、其余 4 字符/token）：发送前预估与组装后预检同源，用户看到的
+ * HUD 数字才不会在发送后「跳变」。后端仍会按引擎回报的 prompt_tokens 校准。
  */
 
 /**
- * CJK 统一表意文字（含扩展 A 与兼容表意文字）区间的码点。
- * 用码点区间判断而不是正则：正则 match 会为每个汉字分配一个数组元素，
- * 而流式期间这个估算每提交一次就要重算一遍（正文还在增长），
+ * 宽字符区间，与后端 context_budget.rs 的 is_wide 判定对齐：
+ * CJK 标点与统一表意文字（基本区 + 扩展 A）、韩文音节、CJK 兼容表意文字、
+ * 全角形式字符。用码点区间判断而不是正则：正则 match 会为每个汉字分配
+ * 一个数组元素，而流式期间这个估算每提交一次就要重算一遍（正文还在增长），
  * 分配压力会随回答变长而放大。逐字符扫一遍不产生任何临时对象。
  */
-function isCjkCode(code: number): boolean {
+function isWideCode(code: number): boolean {
   return (
-    (code >= 0x3400 && code <= 0x9fff) || // CJK 扩展 A + 基本区
-    (code >= 0xf900 && code <= 0xfaff) // CJK 兼容表意文字
+    (code >= 0x3000 && code <= 0x9fff) || // CJK 标点 + 基本区 + 扩展 A
+    (code >= 0xac00 && code <= 0xd7af) || // 韩文音节
+    (code >= 0xf900 && code <= 0xfaff) || // CJK 兼容表意文字
+    (code >= 0xff00 && code <= 0xffef) // 全角形式字符
   )
 }
 
 export function estimateTextTokens(text: string): number {
   if (!text) return 0
-  let cjk = 0
+  let wide = 0
   for (let i = 0; i < text.length; i++) {
-    if (isCjkCode(text.charCodeAt(i))) cjk++
+    if (isWideCode(text.charCodeAt(i))) wide++
   }
-  const rest = Math.max(0, text.length - cjk)
-  return Math.ceil(cjk * 0.95 + rest / 3.6)
+  const rest = Math.max(0, text.length - wide)
+  // 与后端 saturating_mul(5).div_ceil(4) + other.div_ceil(4) 完全一致。
+  return Math.ceil((wide * 5) / 4) + Math.ceil(rest / 4)
 }
 
 /** 单张图片的视觉 token 预算（已降采样到 1600px 内）。 */

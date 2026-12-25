@@ -9,6 +9,7 @@ import { useChatStore } from '../../stores/chat'
 import { phaseLabel } from '../../lib/servicePhase'
 import { shortModelName } from '../../lib/utils'
 import { QuickPromptStrip } from './QuickPromptStrip'
+import { BaseButton } from "../ui/BaseButton"
 
 /**
  * 对话欢迎首页：品牌、简介、可点击的建议提问卡片、当前模型状态。
@@ -44,11 +45,11 @@ export function WelcomeView({ onPick }: { onPick: (text: string) => void }) {
           {SUGGESTIONS.map((item) => {
             const Icon = item.icon
             return (
-              <button key={item.title} type="button" className="welcome__card" onClick={() => onPick(item.prompt)}>
-                <span className="welcome__card-icon"><Icon size={18} /></span>
+              <BaseButton key={item.title} type="button" className="welcome__card" onClick={() => onPick(item.prompt)}>
+                <span className="welcome__card-icon"><Icon size={20} /></span>
                 <span className="welcome__card-title">{item.title}</span>
                 <span className="welcome__card-desc">{item.desc}</span>
-              </button>
+              </BaseButton>
             )
           })}
         </div>

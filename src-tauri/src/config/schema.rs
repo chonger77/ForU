@@ -654,7 +654,7 @@ pub fn builtin_schemas() -> Vec<ParamSchema> {
         .group("agent"),
         ParamSchema::base(
             "agentSubagentProvider",
-            "子智能体服务商",
+            "子智能体外部服务",
             ValueType::String,
             serde_json::json!(""),
         )
@@ -667,7 +667,7 @@ pub fn builtin_schemas() -> Vec<ParamSchema> {
             ValueType::String,
             serde_json::json!(""),
         )
-        .desc("走上面服务商的协议")
+        .desc("走上面外部服务的协议")
         .advanced()
         .group("agent"),
         // ===== 下载 =====

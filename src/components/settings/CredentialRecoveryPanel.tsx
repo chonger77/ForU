@@ -22,6 +22,8 @@ import {
 import { friendlyErrorMessage } from '../../lib/ipc'
 import { useUiStore } from '../../stores/ui'
 import { Badge, Button } from '../ui/primitives'
+import { ConfirmDialog } from '../ui/Dialog'
+import { BaseButton } from "../ui/BaseButton"
 
 const STATUS_LABEL: Record<SecretStatus, { text: string; tone: 'success' | 'neutral' | 'warning' | 'danger' }> = {
   configured: { text: '已配置', tone: 'success' },
@@ -117,13 +119,13 @@ function CredentialRow({
         <div className="cred-row__hint">
           该凭据曾配置过但当前不可读。系统不会自动生成新 Key；请在设置中重新填写并保存。
           {status === 'missing_credential' ? (
-            <button
+            <BaseButton
               className="cred-link"
               disabled={busy}
               onClick={() => onMarkRecovered(secretRef)}
             >
               已重新配置，确认恢复
-            </button>
+            </BaseButton>
           ) : null}
         </div>
       ) : null}
@@ -149,9 +151,11 @@ export function CredentialRecoveryPanel() {
 
   const [exportable, setExportable] = useState<RecoveryCredentialInfo[]>([])
   const [exportableBusy, setExportableBusy] = useState(false)
+  const [exportableChecked, setExportableChecked] = useState(false)
   const [exportableNotice, setExportableNotice] = useState<string | null>(null)
   const [password, setPassword] = useState('')
   const [busy, setBusy] = useState(false)
+  const [pendingImport, setPendingImport] = useState<string | null>(null)
   const [lastRestore, setLastRestore] = useState<RecoveryRestoreItem[] | null>(null)
 
   const reloadMigrations = async () => {
@@ -235,6 +239,7 @@ export function CredentialRecoveryPanel() {
     setExportableNotice(null)
     try {
       setExportable(await configClient.secretRecoveryList())
+      setExportableChecked(true)
     } catch (error) {
       setExportableNotice(friendlyErrorMessage(error, '读取可导出凭据失败：'))
     } finally {
@@ -280,7 +285,8 @@ export function CredentialRecoveryPanel() {
     }
   }
 
-  const handleImport = async () => {
+  /** 先选文件并确认将影响的条目，再执行导入；不会在用户确认前写入钥匙串。 */
+  const chooseImport = async () => {
     if (password.trim().length < 8) {
       toast('error', '恢复密码至少 8 个字符')
       return
@@ -290,11 +296,16 @@ export function CredentialRecoveryPanel() {
       filters: [{ name: '恢复包', extensions: ['json'] }],
       multiple: false,
     })
-    if (!picked) return
+    if (typeof picked !== 'string') return
+    setPendingImport(picked)
+  }
+
+  const handleImport = async () => {
+    if (!pendingImport) return
     setBusy(true)
     setLastRestore(null)
     try {
-      const results = await configClient.secretRecoveryImport(password, String(picked))
+      const results = await configClient.secretRecoveryImport(password, pendingImport)
       setLastRestore(results)
       const ok = results.filter((r) => r.restored).length
       toast('success', `恢复完成：${ok} 条已写入，${results.length - ok} 条跳过`)
@@ -303,6 +314,7 @@ export function CredentialRecoveryPanel() {
     } catch (error) {
       setExportableNotice(friendlyErrorMessage(error, '恢复失败：'))
     } finally {
+      setPendingImport(null)
       setBusy(false)
     }
   }
@@ -391,7 +403,14 @@ export function CredentialRecoveryPanel() {
             检查可导出凭据
           </Button>
         </div>
-        <div className="cred-row__meta">可导出：{exportable.length} 条凭据</div>
+        {exportableChecked ? (
+          <div className="cred-row__meta">
+            可导出：{exportable.length} 条凭据
+            {exportable.length > 0 ? `（${exportable.map((item) => item.secretRef).join('、')}）` : ''}
+          </div>
+        ) : (
+          <div className="cred-row__meta">创建恢复包前可先检查可导出凭据；从恢复包恢复无需先检查。</div>
+        )}
         {exportableNotice ? <div className="cred-row__hint">{exportableNotice}</div> : null}
         <input
           className="input"
@@ -402,9 +421,9 @@ export function CredentialRecoveryPanel() {
           onChange={(event) => setPassword(event.target.value)}
         />
         <div className="cred-panel__actions">
-          <Button variant="outline" loading={busy} disabled={exportable.length === 0}
+          <Button variant="outline" loading={busy} disabled={!exportableChecked || exportable.length === 0}
             onClick={() => void handleExport()}>创建恢复包</Button>
-          <Button variant="outline" loading={busy} onClick={() => void handleImport()}>从恢复包恢复</Button>
+          <Button variant="outline" loading={busy} onClick={() => void chooseImport()}>从恢复包恢复</Button>
         </div>
         {lastRestore ? (
           <div className="cred-restore-results">
@@ -434,6 +453,17 @@ export function CredentialRecoveryPanel() {
           </div>
         )) : <div className="cred-row__meta">暂无迁移记录（点击检测或重新协调后加载）。</div>}
       </div>
+
+      <ConfirmDialog
+        open={pendingImport !== null}
+        onOpenChange={(open) => { if (!open) setPendingImport(null) }}
+        title="确认导入凭据恢复包"
+        description={`将读取恢复包并写入本机钥匙串中缺失的凭据。当前本机已配置的凭据：${exportable.length > 0 ? exportable.map((item) => item.secretRef).join('、') : '无'}；与现有凭据不一致的条目会被跳过，不会覆盖。`}
+        confirmText="开始恢复"
+        destructive={false}
+        tone="info"
+        onConfirm={handleImport}
+      />
     </div>
   )
 }

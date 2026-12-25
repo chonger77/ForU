@@ -1,5 +1,6 @@
 import { CheckIcon } from '../ui/icons'
 import { DEFAULT_QUICK_PROMPTS, useSettingsStore } from '../../stores/settings'
+import { BaseButton } from "../ui/BaseButton"
 
 /**
  * 快捷提示词条：横向可滚动的一行胶囊，点击后把对应提示词填入输入框。
@@ -34,7 +35,7 @@ export function QuickPromptStrip({
       {prompts.map((item) => {
         const selected = !readOnly && selectedPrompt === item.prompt
         return (
-          <button
+          <BaseButton
             key={item.id}
             type="button"
             className={`quick-strip__chip${selected ? ' quick-strip__chip--selected' : ''}`}
@@ -45,7 +46,7 @@ export function QuickPromptStrip({
           >
             {selected ? <CheckIcon size={12} /> : null}
             {item.label}
-          </button>
+          </BaseButton>
         )
       })}
     </div>

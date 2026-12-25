@@ -1,6 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from 'react'
 import { createPortal } from 'react-dom'
 import { cn } from '../../lib/utils'
+import { pushEscHandler } from '../../stores/ui'
+import { BaseButton } from "./BaseButton"
 
 /**
  * 浮层菜单：贴着触发器展开的轻量下拉。
@@ -90,28 +92,59 @@ export function Popover({
     return () => cancelAnimationFrame(raf)
   }, [open, at])
 
+  // 菜单内的可聚焦项（button / input / select），用于方向键导航与首项聚焦。
+  const focusableItems = () =>
+    Array.from(
+      menuRef.current?.querySelectorAll<HTMLElement>('button:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])') ?? [],
+    )
+
+  // onClose 常由父组件内联传入：用 ref 稳定引用，避免父组件重渲染就重绑
+  // 监听器并把焦点反复抢回菜单首项。
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
+
   useEffect(() => {
     if (!open) return
     const onDown = (event: MouseEvent) => {
       const target = event.target as Node
       if (menuRef.current?.contains(target)) return
       if (anchorRef?.current?.contains(target)) return
-      onClose()
+      onCloseRef.current()
     }
-    // Esc 只关菜单，不让全局 Esc（停止生成）被连带触发。
+    // 打开时聚焦首项，让键盘用户无需 Tab 穿过整页即可操作。
+    const focusTimer = window.setTimeout(() => focusableItems()[0]?.focus(), 0)
+    // Esc 只关菜单，不让全局 Esc（停止生成）被连带触发；方向键在菜单内移动焦点。
     const onKey = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return
+      if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp' && event.key !== 'Home' && event.key !== 'End') return
+      const items = focusableItems()
+      if (items.length === 0) return
       event.preventDefault()
-      event.stopPropagation()
-      onClose()
+      const index = items.indexOf(document.activeElement as HTMLElement)
+      const next =
+        event.key === 'Home' ? 0
+        : event.key === 'End' ? items.length - 1
+        : event.key === 'ArrowDown' ? (index + 1) % items.length
+        : (index - 1 + items.length) % items.length
+      items[next]?.focus()
     }
+    // Esc 统一交由 ui store 的 Esc 栈按打开顺序派发；这里只处理方向键。
+    const popEsc = pushEscHandler(() => { onCloseRef.current(); return true })
     window.addEventListener('mousedown', onDown)
     window.addEventListener('keydown', onKey, true)
     return () => {
+      window.clearTimeout(focusTimer)
+      popEsc()
       window.removeEventListener('mousedown', onDown)
       window.removeEventListener('keydown', onKey, true)
     }
-  }, [open, anchorRef, onClose])
+  }, [open, anchorRef])
+
+  // 关闭时把焦点还给触发器，避免焦点丢失到 body（只在 open→closed 跳变时）。
+  const prevOpenRef = useRef(false)
+  useEffect(() => {
+    if (prevOpenRef.current && !open) anchorRef?.current?.focus()
+    prevOpenRef.current = open
+  }, [open, anchorRef])
 
   if (!open) return null
 
@@ -158,7 +191,7 @@ export function MenuItem({
   onClick: () => void
 }) {
   return (
-    <button
+    <BaseButton
       type="button"
       role="menuitem"
       className={cn(
@@ -174,7 +207,7 @@ export function MenuItem({
       {hint ? <span className="popover__item-hint">{hint}</span> : null}
       {sub ? <span className="popover__item-sub" aria-hidden>›</span> : null}
       {trailing ? <span className="popover__item-trailing">{trailing}</span> : null}
-    </button>
+    </BaseButton>
   )
 }
 

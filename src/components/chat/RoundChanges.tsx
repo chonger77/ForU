@@ -3,8 +3,11 @@ import type { ToolCallEntry } from '../../lib/types'
 import { errorMessage, ipc } from '../../lib/ipc'
 import { useChatStore } from '../../stores/chat'
 import { useUiStore } from '../../stores/ui'
+import { undoKey, useUndoStore } from '../../stores/undo'
 import { ChevronRightIcon, FileTextIcon } from '../ui/icons'
 import { DiffView } from './ToolCallCard'
+import { needsUndoConfirm, UndoConfirmDialog } from './UndoConfirmDialog'
+import { BaseButton } from "../ui/BaseButton"
 
 /** 单个文件的聚合改动：同一文件被多步修改时合并统计，diff 取最近一次。 */
 interface FileChange {
@@ -109,23 +112,34 @@ export function RoundChanges({ calls }: { calls: ToolCallEntry[] }) {
   const changes = useMemo(() => collectChanges(calls), [calls])
   const [open, setOpen] = useState(false)
   const [expanded, setExpanded] = useState<Record<string, boolean>>({})
-  /** 逐文件撤销：按路径记录已撤销 / 撤销中的文件。 */
-  const [undone, setUndone] = useState<Record<string, boolean>>({})
-  const [undoing, setUndoing] = useState<string | null>(null)
+  /** 删除新建文件前需要二次确认。 */
+  const [pendingUndo, setPendingUndo] = useState<FileChange | null>(null)
+  /** 逐文件撤销：与本轮一键撤销共享 useUndoStore 状态。 */
+  const sessionId = useChatStore((s) => s.currentId)
+  const undoneMap = useUndoStore((s) => s.undone)
+  const busyMap = useUndoStore((s) => s.busy)
+  const isUndone = (path: string) => !!sessionId && !!undoneMap[undoKey(sessionId, path)]
+  const isUndoing = (path: string) => !!sessionId && !!busyMap[undoKey(sessionId, path)]
+
+  /** 点击撤销：新建文件会删除，先确认；普通修改直接走备份恢复。 */
+  const requestUndoFile = (file: FileChange) => {
+    if (needsUndoConfirm([{ path: file.path, action: file.action }])) setPendingUndo(file)
+    else void undoFile(file)
+  }
 
   /** 单个文件撤销：复用整轮撤销的后端命令，条目只有一条。 */
   const undoFile = async (file: FileChange) => {
-    const sessionId = useChatStore.getState().currentId
-    if (!sessionId) return
-    setUndoing(file.path)
+    const sid = useChatStore.getState().currentId
+    if (!sid) return
+    useUndoStore.getState().setBusy(sid, [file.path], true)
     try {
-      const outcome = await ipc.agentUndoBatch(sessionId, [
+      const outcome = await ipc.agentUndoBatch(sid, [
         { path: file.path, backup: file.backup || null, action: file.action },
       ])
       if (outcome.errors.length > 0) {
         useUiStore.getState().toast('error', `撤销失败：${outcome.errors[0]}`)
       } else {
-        setUndone((state) => ({ ...state, [file.path]: true }))
+        useUndoStore.getState().markUndone(sid, [file.path])
         useUiStore.getState().toast(
           'success',
           outcome.deleted > 0 ? `已删除新建文件 ${file.path}` : `已恢复 ${file.path}`,
@@ -134,7 +148,7 @@ export function RoundChanges({ calls }: { calls: ToolCallEntry[] }) {
     } catch (error) {
       useUiStore.getState().toast('error', `撤销失败：${errorMessage(error)}`)
     } finally {
-      setUndoing(null)
+      useUndoStore.getState().setBusy(sid, [file.path], false)
     }
   }
 
@@ -148,7 +162,7 @@ export function RoundChanges({ calls }: { calls: ToolCallEntry[] }) {
 
   return (
     <section className={`round-changes${open ? ' round-changes--open' : ''}`}>
-      <button
+      <BaseButton
         type="button"
         className="round-changes__head"
         aria-expanded={open}
@@ -173,7 +187,7 @@ export function RoundChanges({ calls }: { calls: ToolCallEntry[] }) {
             可撤销
           </span>
         ) : null}
-      </button>
+      </BaseButton>
 
       {open ? (
         <ul className="round-changes__list">
@@ -182,7 +196,7 @@ export function RoundChanges({ calls }: { calls: ToolCallEntry[] }) {
             return (
               <li className="round-changes__file" key={file.path}>
                 <div className="round-changes__row-wrap">
-                <button
+                <BaseButton
                   type="button"
                   className="round-changes__row"
                   aria-expanded={isOpen}
@@ -212,29 +226,29 @@ export function RoundChanges({ calls }: { calls: ToolCallEntry[] }) {
                   </span>
                   {file.diff ? (
                     <ChevronRightIcon
-                      size={11}
+                      size={12}
                       className={`round-changes__chevron${isOpen ? ' spin-180' : ''}`}
                     />
                   ) : null}
-                </button>
+                </BaseButton>
                 {file.backup || file.action === 'created' ? (
-                  <button
+                  <BaseButton
                     type="button"
                     className="round-changes__undo"
-                    disabled={undone[file.path] || undoing !== null}
+                    disabled={isUndone(file.path) || isUndoing(file.path)}
                     title={
                       file.action === 'created'
                         ? '删除这个新建文件'
                         : '用改动前的备份恢复这个文件'
                     }
-                    onClick={() => void undoFile(file)}
+                    onClick={() => requestUndoFile(file)}
                   >
-                    {undone[file.path]
+                    {isUndone(file.path)
                       ? '已撤销'
-                      : undoing === file.path
+                      : isUndoing(file.path)
                         ? '撤销中…'
                         : '撤销'}
-                  </button>
+                  </BaseButton>
                 ) : null}
                 </div>
                 {isOpen && file.diff ? (
@@ -250,6 +264,12 @@ export function RoundChanges({ calls }: { calls: ToolCallEntry[] }) {
           })}
         </ul>
       ) : null}
+      <UndoConfirmDialog
+        open={!!pendingUndo}
+        items={pendingUndo ? [{ path: pendingUndo.path, action: pendingUndo.action }] : []}
+        onCancel={() => setPendingUndo(null)}
+        onConfirm={() => { const file = pendingUndo; setPendingUndo(null); if (file) void undoFile(file) }}
+      />
     </section>
   )
 }

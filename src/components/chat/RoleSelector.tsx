@@ -1,7 +1,9 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { ROLE_PRESETS, getRolePreset } from '../../lib/roles'
+import { pushEscHandler } from '../../stores/ui'
 import { CheckIcon, ChevronDownIcon, UserIcon } from '../ui/icons'
+import { BaseButton } from "../ui/BaseButton"
 
 /**
  * 角色选择器：一键给模型指定专业角色，把对应预设写入系统提示词。
@@ -66,23 +68,19 @@ export function RoleSelector({
     }
   }, [open])
 
-  // Esc 只关菜单，不让全局 Esc 顺带停止正在进行的生成。
+  // Esc 只关菜单，不让全局 Esc 顺带停止正在进行的生成（走统一 Esc 栈）。
   useEffect(() => {
     if (!open) return
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return
-      event.preventDefault()
-      event.stopPropagation()
+    return pushEscHandler(() => {
       setOpen(false)
       triggerRef.current?.focus()
-    }
-    window.addEventListener('keydown', onKey, true)
-    return () => window.removeEventListener('keydown', onKey, true)
+      return true
+    })
   }, [open])
 
   return (
     <div className={`role-selector${inline ? ' role-selector--inline' : ''}`}>
-      <button
+      <BaseButton
         ref={triggerRef}
         type="button"
         className="role-selector__trigger"
@@ -98,7 +96,7 @@ export function RoleSelector({
           {current ? current.label : emptyLabel}
         </span>
         <ChevronDownIcon size={14} className={open ? 'role-selector__chev role-selector__chev--open' : 'role-selector__chev'} />
-      </button>
+      </BaseButton>
 
       {open
         ? createPortal(
@@ -116,7 +114,7 @@ export function RoleSelector({
                 {ROLE_PRESETS.map((role) => {
                   const active = role.id === currentRoleId
                   return (
-                    <button
+                    <BaseButton
                       key={role.id}
                       type="button"
                       role="option"
@@ -129,8 +127,8 @@ export function RoleSelector({
                     >
                       <span className="role-selector__item-label">{role.label}</span>
                       <span className="role-selector__item-tag">{role.tag}</span>
-                      {active ? <CheckIcon size={13} className="role-selector__item-check" /> : null}
-                    </button>
+                      {active ? <CheckIcon size={12} className="role-selector__item-check" /> : null}
+                    </BaseButton>
                   )
                 })}
               </div>

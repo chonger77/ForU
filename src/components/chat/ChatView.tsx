@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import { useChatStore } from '../../stores/chat'
 import { useModelsStore } from '../../stores/models'
@@ -12,6 +12,7 @@ import { ChatPerfBar } from './ChatPerfBar'
 import { LoadingProgress } from './LoadingProgress'
 import { MessageList } from './MessageList'
 import { MessageSearchPanel } from './MessageSearchPanel'
+import { BaseButton } from "../ui/BaseButton"
 
 /** 根据错误消息判断当前错误是否与外部服务未启动有关。 */
 // 端口只能出现在地址/连接语境里：裸 /1234/ 会把 token 数、模型名误判成
@@ -49,6 +50,19 @@ function ThroughputTicker() {
   return null
 }
 
+/** 流式生成开始/结束的无障碍播报；正文本身不做 aria-live，避免逐 token 刷屏。 */
+function StreamAnnouncer() {
+  const streaming = useChatStore((s) => s.streaming)
+  const prev = useRef(false)
+  const [text, setText] = useState('')
+  useEffect(() => {
+    if (prev.current && !streaming) setText('回答已生成完成')
+    else if (streaming) setText('正在生成回答…')
+    prev.current = streaming
+  }, [streaming])
+  return <span className="sr-only" role="status" aria-live="polite">{text}</span>
+}
+
 export function ChatView() {
   // 只订阅轮次级状态：正文/思考/toolCalls 已下沉到各气泡按 id 自订阅，
   // ChatView 不再随每批 token 重渲染。
@@ -59,12 +73,14 @@ export function ChatView() {
   const clearError = useChatStore((s) => s.clearError)
   const setDraft = useChatStore((s) => s.setDraft)
   const setView = useUiStore((s) => s.setView)
+  const focusComposer = useUiStore((s) => s.focusComposer)
 
   const engineState = useModelsStore((s) => s.engine.state)
   const services = useModelsStore((s) => s.services)
   const serviceBusy = useModelsStore((s) => s.serviceBusy)
   const startService = useModelsStore((s) => s.startService)
   const stopEngine = useModelsStore((s) => s.stopEngine)
+  const engineBusy = useModelsStore((s) => s.engineBusy)
 
   // 稳定引用：Composer 用 React.memo 包住，父组件每次渲染都换引用会破掉 memo，
   // 让输入框在流式输出期间跟着每个 token 重渲染。
@@ -121,8 +137,10 @@ export function ChatView() {
   // 删除单条消息：先确认再执行，避免误触。
   const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null)
   const deleteMessage = useCallback((messageId: string) => setPendingDeleteId(messageId), [])
-  const confirmDelete = () => {
-    if (pendingDeleteId) void useChatStore.getState().deleteMessage(pendingDeleteId)
+  const confirmDelete = async () => {
+    if (!pendingDeleteId) return
+    // 返回 Promise 让 ConfirmDialog 等待完成、失败时保持弹窗。
+    await useChatStore.getState().deleteMessage(pendingDeleteId)
     setPendingDeleteId(null)
   }
 
@@ -143,17 +161,20 @@ export function ChatView() {
       ? '模型正在思考，随后生成回答…'
       : engineState === 'ready'
         ? '正在准备首个字（模型已完成加载）…'
-        : engineState === 'idle' || engineState === 'error'
-          ? '正在连接本地服务…'
-          : '正在等待模型响应…'
+        : engineState === 'error'
+          ? '引擎异常，请先处理上方错误'
+          : engineState === 'idle'
+            ? '正在连接本地服务…'
+            : '正在等待模型响应…'
 
   return (
     <div className="chat-view">
       <ThroughputTicker />
+      <StreamAnnouncer />
       <LoadingProgress />
       <MessageList
         waitingLabel={waitingLabel}
-        onPick={setDraft}
+        onPick={(text) => { setDraft(text); focusComposer() }}
         onRegenerate={regenerate}
         onSkipThinking={skipThinking}
         onEdit={editMessage}
@@ -167,7 +188,7 @@ export function ChatView() {
           <AlertIcon size={14} />
           <span style={{ flex: 1 }}>{friendlyError(error)}</span>
           {missingKind && missingService ? (
-            <button
+            <BaseButton
               type="button"
               className="btn btn--primary btn--sm"
               disabled={serviceBusy !== null}
@@ -177,21 +198,21 @@ export function ChatView() {
               }}
             >
               {serviceBusy === missingKind ? '启动中…' : `启动 ${missingKind === 'ollama' ? 'Ollama' : 'LM Studio'}`}
-            </button>
+            </BaseButton>
           ) : (
-            <button
+            <BaseButton
               type="button"
-              className="btn btn--primary btn--sm"
+              className={`btn btn--${oomError ? 'ghost' : 'primary'} btn--sm`}
               onClick={() => {
                 clearError()
-                setView('models')
+                setView(engineRelatedError || oomError ? 'models' : 'diagnostics')
               }}
             >
-              前往模型库
-            </button>
+              {oomError ? '调小上下文 / 更换模型' : engineRelatedError ? '前往模型库' : '前往诊断中心'}
+            </BaseButton>
           )}
           {oomError ? (
-            <button
+            <BaseButton
               type="button"
               className="btn btn--primary btn--sm"
               title="把上下文窗口减半并减少历史条数，然后重新发送"
@@ -210,20 +231,21 @@ export function ChatView() {
               }}
             >
               降低上下文
-            </button>
+            </BaseButton>
           ) : null}
           {canStopEngine && engineRelatedError ? (
-            <button
+            <BaseButton
               type="button"
               className="btn btn--ghost btn--sm"
+              disabled={engineBusy}
               onClick={() => void stopEngine()}
             >
-              停止引擎
-            </button>
+              停止内置引擎
+            </BaseButton>
           ) : null}
-          <button type="button" className="btn btn--ghost btn--sm" onClick={clearError}>
+          <BaseButton type="button" className="btn btn--ghost btn--sm" onClick={clearError}>
             关闭
-          </button>
+          </BaseButton>
           <details className="chat-error__details">
             <summary>技术详情</summary>
             <code>{error}</code>
@@ -231,10 +253,12 @@ export function ChatView() {
         </div>
       ) : null}
 
-      <ChatPerfBar />
       <ApprovalPrompt />
       <MessageSearchPanel />
       <Composer onSend={send} />
+      <div className="chat-perf-slot">
+        <ChatPerfBar />
+      </div>
 
       <ConfirmDialog
         open={pendingDeleteId !== null}

@@ -61,7 +61,7 @@ ForU 是一款面向个人与小团队的**本地大模型桌面工作台**：�
 git clone https://github.com/chonger77/foru.git
 cd foru
 pnpm install
-pnpm tauri dev          # 启动完整桌面开发环境
+pnpm tauri dev          # 启动完整桌面开发环境（桌面窗口；dev 不拷贝引擎资源，运行时直接读 src-tauri/resources）
 ```
 
 前端单独开发（无 Tauri 原生能力，不能替代桌面应用）：
@@ -222,7 +222,7 @@ scripts/                   开发、打包、发布辅助脚本
 | 命令 | 用途 |
 | --- | --- |
 | `pnpm install` | 安装前端依赖 |
-| `pnpm tauri dev` | 启动完整桌面开发环境 |
+| `pnpm tauri dev` | 启动完整桌面开发环境（桌面窗口；dev 不拷贝引擎资源，运行时直接读 src-tauri/resources） |
 | `pnpm dev` | 仅启动前端 Vite |
 | `pnpm lint` | 前端 ESLint 检查 |
 | `pnpm exec vitest run` | 前端单元测试 |

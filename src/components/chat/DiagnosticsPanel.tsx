@@ -5,6 +5,7 @@ import { useChatStore } from '../../stores/chat'
 import { useSettingsStore } from '../../stores/settings'
 import { useUiStore } from '../../stores/ui'
 import { AlertIcon, ChevronRightIcon, PlayIcon, RefreshIcon } from '../ui/icons'
+import { BaseButton } from "../ui/BaseButton"
 
 /** 预览一次读取的上下文行数（目标行上下各 4 行）。 */
 const PREVIEW_RADIUS = 4
@@ -211,7 +212,7 @@ export function DiagnosticsPanel({
   return (
     <section className="diagnostics">
       <header className="diagnostics__head">
-        <AlertIcon size={13} className="diagnostics__icon" />
+        <AlertIcon size={12} className="diagnostics__icon" />
         <strong className="diagnostics__title">{report.label}</strong>
         <span className={`diagnostics__status${report.ok ? ' diagnostics__status--ok' : ''}`}>
           {report.timedOut
@@ -228,19 +229,19 @@ export function DiagnosticsPanel({
           </span>
         ) : null}
         {onRun ? (
-          <button
+          <BaseButton
             type="button"
             className="diagnostics__action"
             onClick={onRun}
             disabled={busy || fixing}
             title="重新运行诊断"
           >
-            <RefreshIcon size={11} />
+            <RefreshIcon size={12} />
             {busy ? '检查中…' : '重新诊断'}
-          </button>
+          </BaseButton>
         ) : null}
         {actionable ? (
-          <button
+          <BaseButton
             type="button"
             className="diagnostics__action diagnostics__action--primary"
             onClick={() => void fix()}
@@ -248,7 +249,7 @@ export function DiagnosticsPanel({
             title={streaming ? '先等当前这轮生成结束' : '把结构化错误交给模型，按文件与行号修复'}
           >
             {fixing ? '修复中…' : '让 Agent 修复'}
-          </button>
+          </BaseButton>
         ) : null}
       </header>
 
@@ -282,14 +283,14 @@ export function DiagnosticsPanel({
               ['warning', `警告 ${counts.warning}`],
             ] as const
           ).map(([value, label]) => (
-            <button
+            <BaseButton
               key={value}
               type="button"
               className={`diagnostics__filter${filter === value ? ' diagnostics__filter--active' : ''}`}
               onClick={() => setFilter(value)}
             >
               {label}
-            </button>
+            </BaseButton>
           ))}
         </div>
       </div>
@@ -319,7 +320,7 @@ export function DiagnosticsPanel({
               }}
             >
               <summary className="diagnostics__file-summary">
-                <ChevronRightIcon size={11} className="diagnostics__chevron" />
+                <ChevronRightIcon size={12} className="diagnostics__chevron" />
                 <span className="diagnostics__file-path" title={group.file}>
                   {group.file}
                 </span>
@@ -345,7 +346,7 @@ export function DiagnosticsPanel({
                   const isOpen = isExpanded(key)
                   return (
                     <li className="diagnostics__row-wrap" key={key}>
-                      <button
+                      <BaseButton
                         type="button"
                         className={`diagnostics__row diagnostics__row--${item.severity}`}
                         onClick={() => void toggleRow(item, index)}
@@ -360,7 +361,7 @@ export function DiagnosticsPanel({
                           <span className="diagnostics__code">{item.code}</span>
                         ) : null}
                         <span className="diagnostics__msg">{item.message}</span>
-                      </button>
+                      </BaseButton>
                       {isOpen ? (
                         <div className="diagnostics__preview">
                           {loadingKey === key ? (
@@ -406,7 +407,7 @@ export function DiagnosticsPanel({
 
       {onRun ? null : (
         <div className="diagnostics__hint">
-          <PlayIcon size={10} />
+          <PlayIcon size={12} />
           写操作后会自动诊断；也可在「提交前检查」里手动运行。
         </div>
       )}

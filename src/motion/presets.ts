@@ -18,11 +18,11 @@ export const springTab: Transition = {
   mass: 0.82,
 }
 
-/** 按钮 / 卡片按压与悬停：更紧的弹簧，按下即时、释放快速回弹。 */
+/** 按钮 / 卡片按压与悬停：近临界阻尼，按下即时、释放快速回弹且不来回过冲。 */
 export const springPress: Transition = {
   type: 'spring',
   stiffness: 620,
-  damping: 30,
+  damping: 38,
   mass: 0.7,
 }
 
@@ -69,6 +69,7 @@ export const pressMotion = {
   card: { whileHover: { y: -2 }, whileTap: { scale: 0.985 } },
   /** 主按钮：按压缩小更明显一点，悬停轻微上浮。 */
   button: { whileHover: { y: -1 }, whileTap: { scale: 0.96 } },
-  /** 图标按钮：只有缩放，不做位移以免图标抖动。 */
-  icon: { whileHover: { scale: 1.06 }, whileTap: { scale: 0.9 } },
+  /** 图标按钮：悬停只走 CSS 背景/文字色反馈，不做 transform 缩放，
+      避免小尺寸 SVG 在子像素重栅格化时闪烁颤动；仅按下给轻微回弹。 */
+  icon: { whileHover: {}, whileTap: { scale: 0.96 } },
 } as const

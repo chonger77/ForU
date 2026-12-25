@@ -1,0 +1,293 @@
+/* ============================================================
+   模型库 · 本地文件（全 1 级零抽屉方案）单一来源样式
+   无表头 + 纯值 6 列 Grid + 路径点击复制 + 4 操作 1 级常驻；
+   通过 @container local-models 响应主内容区真实宽度，三档降级
+   始终保留全部操作，不出现抽屉、遮罩、⋯ 菜单或汉字竖折。
+   ============================================================ */
+
+/* 顶栏动态导入下拉的定位容器 */
+.models-add__menu-wrap { position: relative; display: flex; align-items: center; }
+
+/* 第 2 层工具栏：格式筛选 + 统计 + 扫描，压成一行 */
+.models-local-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+  margin-bottom: var(--space-3);
+}
+.models-local-bar__summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+  font-size: var(--text-2xs);
+  color: var(--color-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.models-local-bar__summary strong { color: var(--color-text-primary); font-weight: 600; }
+.models-local-bar__sep { width: 1px; height: 12px; background: var(--color-border-subtle); }
+.models-local-bar__scan { display: inline-flex; align-items: center; gap: 4px; }
+
+/* 空态操作组 */
+.models-local-empty { display: flex; align-items: center; justify-content: center; gap: 8px; flex-wrap: wrap; }
+
+/* 统一表格容器：按主内容区宽度做容器查询 */
+.local-table {
+  container-type: inline-size;
+  container-name: local-models;
+  width: 100%;
+  min-width: 0;
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-lg);
+  background: var(--color-bg-panel);
+  overflow: hidden;
+}
+
+/* 宽屏 6 列模板：总最小宽度约 940px，量化列 84px 完整放下 IQ4_XXS */
+.local-table__row {
+  --local-cols: minmax(260px, 1fr) 64px 84px 80px 156px 196px;
+  display: grid;
+  grid-template-columns: var(--local-cols);
+  gap: 12px;
+  padding: 0 16px;
+  position: relative;
+  grid-template-areas:
+    "ident params quant size fit actions"
+    "path  params quant size fit actions";
+  align-items: center;
+  min-height: 68px;
+  padding-top: 10px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--color-border-subtle);
+  transition: background var(--duration-fast);
+}
+.local-table__row:last-child { border-bottom: none; }
+.local-table__row:hover { background: var(--color-surface-2); }
+/* 运行中模型行左缘 2px 绿色状态条 */
+.local-table__row--active::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: var(--color-success);
+}
+
+/* 第 1 列 · 名称与副行 */
+.local-table__ident { grid-area: ident; display: flex; align-items: center; gap: 8px; min-width: 0; }
+.local-table__badge {
+  display: inline-grid;
+  place-items: center;
+  flex: 0 0 auto;
+  width: 48px;
+  height: 24px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--color-border-subtle);
+  background: var(--color-surface-raised);
+  color: var(--color-text-secondary);
+  font-size: var(--text-2xs);
+  font-weight: 650;
+  letter-spacing: 0.02em;
+}
+/* 四种格式各用独立色相，避免 GGUF / MLX 同为蓝色无法区分 */
+.local-table__badge--gguf { border-color: var(--format-gguf-border); background: var(--format-gguf-bg); color: var(--format-gguf-fg); }
+.local-table__badge--mlx { border-color: var(--format-mlx-border); background: var(--format-mlx-bg); color: var(--format-mlx-fg); }
+.local-table__badge--safetensors { border-color: var(--format-st-border); background: var(--format-st-bg); color: var(--format-st-fg); }
+.local-table__badge--onnx { border-color: var(--format-onnx-border); background: var(--format-onnx-bg); color: var(--format-onnx-fg); }
+.local-table__name {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--color-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.local-table__path {
+  grid-area: path;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  margin-top: 4px;
+  font-size: var(--text-2xs);
+  color: var(--color-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+}
+.local-table__source { flex: 0 0 auto; max-width: 120px; overflow: hidden; text-overflow: ellipsis; }
+.local-table__path-btn {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--color-text-muted);
+  font-size: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.local-table__path-btn:hover .local-table__path-text { color: var(--color-text-secondary); text-decoration: underline; }
+.local-table__path-btn.is-copied .local-table__path-text { color: var(--color-success); text-decoration: none; }
+.local-table__path-text {
+  display: block;
+  font-family: var(--font-mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.local-table__hint { flex: 0 0 auto; color: var(--color-text-muted); }
+.local-table__hint::before { content: '·'; margin-right: 6px; color: var(--color-border-strong); }
+.local-table__fit-hint { flex: 0 0 auto; font-weight: 600; }
+.local-table__fit-hint--ok { color: var(--color-success); }
+.local-table__fit-hint--warn { color: var(--color-warning); }
+.local-table__fit-hint--danger { color: var(--color-danger); }
+
+/* 第 2–4 列：纯值规格，参数/量化/体积用不同层次区分，不再一整行灰字 */
+.local-table__specs { display: contents; }
+.local-table__cell--params,
+.local-table__cell--quant,
+.local-table__cell--size {
+  display: inline-flex;
+  align-items: center;
+  justify-self: end;
+  min-width: 0;
+  padding: 2px 6px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-xs);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.local-table__cell--params {
+  grid-area: params;
+  border-color: var(--color-border-subtle);
+  background: var(--color-surface-raised);
+  color: var(--color-text-secondary);
+  font-weight: 600;
+}
+.local-table__cell--quant {
+  grid-area: quant;
+  border-color: var(--color-info-border);
+  background: var(--color-info-soft);
+  color: var(--color-info);
+  font-family: var(--font-mono);
+  font-weight: 600;
+}
+.local-table__cell--size {
+  grid-area: size;
+  color: var(--color-text-primary);
+  font-weight: 650;
+}
+
+/* 第 5 列：单一口径 4px 进度条 + 百分比 */
+.local-table__fit { grid-area: fit; display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.local-table__fit-inner { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.local-table__fit-track {
+  flex: 1;
+  min-width: 0;
+  height: 4px;
+  border-radius: var(--radius-pill);
+  background: var(--color-surface-raised);
+  overflow: hidden;
+}
+.local-table__fit-fill { display: block; height: 100%; border-radius: inherit; background: var(--color-success); }
+.local-table__fit-fill--warn { background: var(--color-warning); }
+.local-table__fit-fill--danger { background: var(--color-danger); }
+.local-table__fit-label {
+  flex: 0 0 auto;
+  width: 34px;
+  font-size: var(--text-2xs);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  color: var(--color-text-muted);
+}
+.local-table__fit-label--warn { color: var(--color-warning); }
+.local-table__fit-label--danger { color: var(--color-danger); }
+.local-table__fit-advice { display: none; flex: 0 0 auto; font-size: var(--text-2xs); font-weight: 600; white-space: nowrap; }
+.local-table__fit-advice--ok { color: var(--color-success); }
+.local-table__fit-advice--warn { color: var(--color-warning); }
+.local-table__fit-advice--danger { color: var(--color-danger); }
+
+/* 第 6 列：主操作固定 76px + 3 个 28×28 图标按钮常驻 */
+.local-table__cell--actions { grid-area: actions; }
+.local-table__actions { grid-area: actions; display: flex; align-items: center; justify-content: flex-end; gap: 6px; }
+.local-table__primary { width: 76px; min-width: 76px; justify-content: center; }
+.local-table__live {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--color-success-border);
+  border-radius: var(--radius-pill);
+  background: var(--color-success-soft);
+  color: var(--color-success);
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.local-table__live-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.local-table__icon-btn {
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-text-muted);
+  cursor: pointer;
+}
+.local-table__icon-btn:hover:not(:disabled) { background: var(--color-bg-hover); color: var(--color-text-primary); }
+.local-table__icon-btn--danger:hover:not(:disabled) { background: var(--color-danger-soft); color: var(--color-danger); }
+.local-table__icon-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+
+/* 中屏 720–979px：规格合并为一行分层胶囊，4 个操作依然 1 级常驻 */
+@container local-models (max-width: 979px) {
+  .local-table__row {
+    grid-template-columns: minmax(200px, 1fr) auto 196px;
+    grid-template-areas:
+      "ident specs actions"
+      "path  fit   actions";
+    gap: 4px 12px;
+  }
+  .local-table__specs {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+    grid-area: specs;
+    white-space: nowrap;
+  }
+  .local-table__fit { flex-direction: row; align-items: center; justify-content: flex-end; gap: 8px; }
+  .local-table__fit-track { flex: 0 0 84px; width: 84px; }
+  .local-table__fit-advice { display: inline; }
+  .local-table__fit-hint { display: none; }
+}
+
+/* 窄屏 <720px：三行紧凑堆叠，绝不水平溢出或汉字竖折 */
+@container local-models (max-width: 719px) {
+  .local-table__row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      "ident actions"
+      "specs specs"
+      "fit   fit"
+      "path  path";
+    gap: 6px 8px;
+    padding: 10px 12px;
+  }
+  .local-table__specs { justify-content: flex-start; }
+  .local-table__fit { justify-content: flex-start; }
+  .local-table__fit-inner { flex: 1 1 auto; width: auto; min-width: 0; }
+  .local-table__fit-track { flex: 1 1 auto; min-width: 40px; width: auto; }
+  .local-table__path { margin-top: 0; flex-wrap: wrap; white-space: normal; }
+}

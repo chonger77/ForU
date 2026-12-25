@@ -4,9 +4,11 @@ import { formatBytes } from '../../lib/utils'
 import type { CheckpointMeta } from '../../lib/types'
 import { useChatStore } from '../../stores/chat'
 import { useUiStore } from '../../stores/ui'
-import { ClockIcon, PlusIcon, RefreshIcon, TrashIcon } from '../ui/icons'
+import { ChevronDownIcon, ClockIcon, PlusIcon, RefreshIcon, TrashIcon } from '../ui/icons'
 import { Button } from '../ui/primitives'
+import { ConfirmDialog } from '../ui/Dialog'
 import { CheckpointDiffView } from './CheckpointDiffView'
+import { BaseButton } from "../ui/BaseButton"
 
 interface Props {
   sessionId: string
@@ -38,6 +40,10 @@ export function CheckpointTimeline({ sessionId, hasWorkspace, canWrite }: Props)
   const [checkpoints, setCheckpoints] = useState<CheckpointMeta[]>([])
   const [busy, setBusy] = useState(false)
   const [open, setOpen] = useState(false)
+  /** 待确认的破坏性操作：点按钮只登记，ConfirmDialog 确认后才执行。 */
+  const [pendingAction, setPendingAction] = useState<
+    { kind: 'restore'; cp: CheckpointMeta } | { kind: 'delete'; cp: CheckpointMeta } | { kind: 'clearAll' } | null
+  >(null)
   /** 正在对比的两个端点；任一端可以是当前工作区 `working`。 */
   const [diffSelection, setDiffSelection] = useState<{ from: string; to: string } | null>(null)
   const aliveRef = useRef(true)
@@ -90,11 +96,6 @@ export function CheckpointTimeline({ sessionId, hasWorkspace, canWrite }: Props)
 
   const restore = async (cp: CheckpointMeta) => {
     if (!sessionId || busy) return
-    if (!window.confirm(
-      `把整个工作区回退到「${cp.label || formatTime(cp.createdAtMs)}」之前？\n\n` +
-      `将恢复快照中的 ${cp.fileCount} 个文件，并删除这之后新增的文本文件。` +
-      `所有改动都会先自动备份，可再次撤销。`,
-    )) return
     setBusy(true)
     try {
       const result = await ipc.checkpointRestore(sessionId, cp.id)
@@ -115,6 +116,7 @@ export function CheckpointTimeline({ sessionId, hasWorkspace, canWrite }: Props)
     setBusy(true)
     try {
       await ipc.checkpointDelete(sessionId, cp.id)
+      toast('success', '已删除检查点')
       load()
     } catch (error) {
       toast('error', `删除检查点失败：${errorMessage(error)}`)
@@ -125,7 +127,6 @@ export function CheckpointTimeline({ sessionId, hasWorkspace, canWrite }: Props)
 
   const clearAll = async () => {
     if (!sessionId || busy || checkpoints.length === 0) return
-    if (!window.confirm(`清空全部 ${checkpoints.length} 个检查点？此操作不可撤销。`)) return
     setBusy(true)
     try {
       const n = await ipc.checkpointClear(sessionId)
@@ -142,36 +143,44 @@ export function CheckpointTimeline({ sessionId, hasWorkspace, canWrite }: Props)
 
   return (
     <div className="panel-field cp-timeline">
-      <button
+      <BaseButton
         type="button"
-        className="panel-link cp-timeline__toggle"
+        className="panel-link panel-toggle cp-timeline__toggle"
+        aria-expanded={open}
         onClick={() => setOpen((value) => !value)}
       >
-        <ClockIcon size={13} /> 检查点时间线 · {checkpoints.length}
-        {open ? '（收起）' : '（展开）'}
-      </button>
+        <ClockIcon size={12} />
+        <span className="panel-toggle__title">检查点时间线 · {checkpoints.length}</span>
+        <ChevronDownIcon size={12} className={`panel-toggle__chevron${open ? '' : ' is-collapsed'}`} />
+      </BaseButton>
 
       {open ? (
         <div className="cp-timeline__body">
           <div className="cp-timeline__actions">
-            <Button size="sm" variant="outline" disabled={busy || !canWrite} onClick={() => void create()}>
-              <PlusIcon size={13} /> 建立检查点
+            <Button size="sm" variant="outline" disabled={busy || !canWrite}
+              title={!canWrite ? '当前会话没有可写工作区，无法建立检查点' : undefined}
+              onClick={() => void create()}>
+              <PlusIcon size={12} /> 建立检查点
             </Button>
             <Button
               size="sm"
               variant="outline"
               disabled={busy || checkpoints.length === 0}
+              title={checkpoints.length === 0 ? '还没有检查点可对比' : undefined}
               onClick={() => setDiffSelection({
-                from: checkpoints[1]?.id ?? 'working',
-                to: checkpoints[0]?.id ?? 'working',
+                from: checkpoints[1]?.id ?? checkpoints[0]?.id ?? 'working',
+                to: checkpoints.length > 1 ? checkpoints[0].id : 'working',
               })}
             >
               对比
             </Button>
-            <Button size="sm" variant="outline" disabled={busy || checkpoints.length === 0} onClick={() => void load()}>
-              <RefreshIcon size={13} /> 刷新
+            <Button size="sm" variant="outline" disabled={busy}
+              onClick={() => void load()}>
+              <RefreshIcon size={12} /> 刷新
             </Button>
-            <Button size="sm" variant="outline" disabled={busy || checkpoints.length === 0} onClick={() => void clearAll()}>
+            <Button size="sm" variant="outline" disabled={busy || checkpoints.length === 0}
+              title={checkpoints.length === 0 ? '还没有检查点可清空' : undefined}
+              onClick={() => setPendingAction({ kind: 'clearAll' })}>
               <TrashIcon size={12} /> 清空
             </Button>
           </div>
@@ -190,36 +199,36 @@ export function CheckpointTimeline({ sessionId, hasWorkspace, canWrite }: Props)
                     </span>
                   </div>
                   <div className="cp-timeline__item-actions">
-                    <button
+                    <BaseButton
                       type="button"
                       className="panel-link"
                       disabled={busy}
                       onClick={() => setDiffSelection({
-                        from: checkpoints[index + 1]?.id ?? 'working',
-                        to: cp.id,
+                        from: checkpoints[index + 1]?.id ?? cp.id,
+                        to: checkpoints[index + 1] ? cp.id : 'working',
                       })}
                       title="与上一个检查点对比这一回合的改动"
                     >
                       对比
-                    </button>
-                    <button
+                    </BaseButton>
+                    <BaseButton
                       type="button"
                       className="panel-link"
                       disabled={busy || !canWrite}
-                      onClick={() => void restore(cp)}
+                      onClick={() => setPendingAction({ kind: 'restore', cp })}
                       title="把整个工作区回退到这个检查点之前"
                     >
                       回退
-                    </button>
-                    <button
+                    </BaseButton>
+                    <BaseButton
                       type="button"
                       className="panel-link"
                       disabled={busy}
-                      onClick={() => void remove(cp)}
+                      onClick={() => setPendingAction({ kind: 'delete', cp })}
                       title="删除这个检查点"
                     >
                       删除
-                    </button>
+                    </BaseButton>
                   </div>
                 </li>
               ))}
@@ -239,6 +248,31 @@ export function CheckpointTimeline({ sessionId, hasWorkspace, canWrite }: Props)
           ) : null}
         </div>
       ) : null}
+
+      <ConfirmDialog
+        open={pendingAction !== null}
+        onOpenChange={(next) => { if (!next) setPendingAction(null) }}
+        title={
+          pendingAction?.kind === 'restore' ? '回退工作区'
+          : pendingAction?.kind === 'delete' ? '删除检查点'
+          : '清空全部检查点'
+        }
+        description={
+          pendingAction?.kind === 'restore'
+            ? `把整个工作区回退到「${pendingAction.cp.label || formatTime(pendingAction.cp.createdAtMs)}」之前？将恢复快照中的 ${pendingAction.cp.fileCount} 个文件，并删除这之后新增的文本文件。所有改动都会先自动备份，可再次撤销。`
+            : pendingAction?.kind === 'delete'
+              ? '删除这个检查点后无法恢复；工作区文件本身不受影响。'
+              : `清空全部 ${checkpoints.length} 个检查点？此操作不可撤销。`
+        }
+        confirmText={pendingAction?.kind === 'restore' ? '回退' : '删除'}
+        onConfirm={async () => {
+          if (!pendingAction) return
+          if (pendingAction.kind === 'restore') await restore(pendingAction.cp)
+          else if (pendingAction.kind === 'delete') await remove(pendingAction.cp)
+          else await clearAll()
+          setPendingAction(null)
+        }}
+      />
     </div>
   )
 }

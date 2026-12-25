@@ -1,7 +1,10 @@
+import { useEffect, useRef } from 'react'
 import { useChatStore } from '../../stores/chat'
+import { pushEscHandler } from '../../stores/ui'
 import { parseToolMeta, toolCategoryLabel, toolDisplayName } from '../../lib/agentTools'
 import { affectedTargets, categoryLabel } from '../../lib/approvalPrompt'
 import type { AgentApprovalRequest } from '../../lib/types'
+import { BaseButton } from "../ui/BaseButton"
 
 // 现有三标签表：接口确定前保持不动，仅作为已知工具的展示名。
 // 未命中的工具一律回退为后端真实工具名，不再误标为「修改文件」。
@@ -59,6 +62,18 @@ export function ApprovalPrompt() {
   const request = useChatStore((s) => s.pendingApproval)
   const responding = useChatStore((s) => s.approvalResponding)
   const respond = useChatStore((s) => s.respondApproval)
+  const cardRef = useRef<HTMLElement>(null)
+  // 审批出现时只把焦点落到卡片容器，绝不聚焦「仅本次允许」——
+  // 用户正在输入时按 Enter/Space 会直接误授权写文件或执行命令。
+  // Esc 在审批层独立消费（仅拒绝本次请求），不冒泡到全局「停止生成」。
+  useEffect(() => {
+    if (!request) return
+    cardRef.current?.focus()
+    return pushEscHandler(() => {
+      if (!responding) void respond('deny')
+      return true
+    })
+  }, [request, responding, respond])
   if (!request) return null
 
   const isCommand = request.category === 'run'
@@ -81,7 +96,7 @@ export function ApprovalPrompt() {
   const hasDiff = request.tool === 'edit_file' || request.tool === 'write_file'
 
   return (
-    <section className="approval-card" role="dialog" aria-label="需要你的确认">
+    <section ref={cardRef} tabIndex={-1} className="approval-card" role="dialog" aria-modal="false" aria-label="需要你的确认">
       <div className="approval-card__head">
         <span className="approval-card__title">需要你的确认</span>
         <span className="approval-card__tag">{label}</span>
@@ -145,31 +160,34 @@ export function ApprovalPrompt() {
       )}
 
       <div className="approval-card__actions">
-        <button
+        <BaseButton
           type="button"
           className="btn btn--ghost btn--sm"
           disabled={responding}
           onClick={() => void respond('deny')}
         >
           拒绝
-        </button>
-        <button
-          type="button"
-          className="btn btn--outline btn--sm"
-          disabled={responding}
-          onClick={() => void respond('allow_session')}
-          title={isCommand ? '本会话内后续 20 次命令不再逐次确认，之后会重新询问' : '本会话内后续 20 次写文件不再逐次确认，之后会重新询问'}
-        >
-          本会话允许 20 次
-        </button>
-        <button
+        </BaseButton>
+        <BaseButton
           type="button"
           className="btn btn--primary btn--sm"
           disabled={responding}
           onClick={() => void respond('allow')}
         >
           {responding ? '提交中…' : '仅本次允许'}
-        </button>
+        </BaseButton>
+      </div>
+      {/* 放宽授权单独成行、弱化样式：与「仅本次」风险差一目了然，避免误点。 */}
+      <div className="approval-card__actions approval-card__actions--relax">
+        <BaseButton
+          type="button"
+          className="btn btn--outline btn--sm"
+          disabled={responding}
+          onClick={() => void respond('allow_session')}
+          title={isCommand ? '本会话内后续 20 次命令不再逐次确认，之后会重新询问' : '本会话内后续 20 次写文件不再逐次确认，之后会重新询问'}
+        >
+          本会话允许 20 次（将放宽后续审批）
+        </BaseButton>
       </div>
     </section>
   )

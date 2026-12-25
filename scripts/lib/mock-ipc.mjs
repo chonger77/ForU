@@ -90,15 +90,15 @@ const TRACES = [
 ]
 const RUNTIMES = [
   { id: 'llamacpp', name: 'llama.cpp', kind: 'bundled', installed: true, version: 'b8100', latest: 'b8100',
-    path: '/Applications/ForU.app/llama-server', sizeBytes: 18400000, note: '内置运行时', canInstall: false },
+    path: '/Applications/ForU.app/llama-server', sizeBytes: 18400000, note: '内置运行时', canInstall: false, installMethod: '' },
   { id: 'mlx', name: 'MLX', kind: 'python', installed: true, version: '0.32.5', latest: '0.32.5',
-    path: '~/.foru/runtime/mlx-venv', sizeBytes: 1_200_000_000, note: 'Apple Silicon 专用', canInstall: true },
+    path: '~/.foru/runtime/mlx-venv', sizeBytes: 1_200_000_000, note: 'Apple Silicon 专用', canInstall: true, installMethod: '' },
   { id: 'mlx-vlm', name: 'MLX-VLM', kind: 'python', installed: true, version: '0.8.4', latest: '0.8.4',
-    path: '~/.foru/runtime/mlx-venv/bin/mlx_vlm.server', sizeBytes: 186000000, note: '视觉与新架构后端', canInstall: true },
+    path: '~/.foru/runtime/mlx-venv/bin/mlx_vlm.server', sizeBytes: 186000000, note: '视觉与新架构后端', canInstall: true, installMethod: '' },
   { id: 'onnx', name: 'ONNX Runtime', kind: 'python', installed: false, version: '', latest: '0.20.0',
-    path: '', sizeBytes: 0, note: '通用 CPU 推理', canInstall: true },
+    path: '', sizeBytes: 0, note: '通用 CPU 推理', canInstall: true, installMethod: '' },
   { id: 'ollama', name: 'Ollama 外部服务', kind: 'external', installed: false, version: '', latest: '',
-    path: '', sizeBytes: 0, note: 'Connection refused: tcp connect 127.0.0.1:11434: connection refused (os error 61)', canInstall: false },
+    path: '', sizeBytes: 0, note: 'Connection refused: tcp connect 127.0.0.1:11434: connection refused (os error 61)', canInstall: false, installMethod: '' },
 ]
 /** 架构支持清单（mock）：覆盖「两者都有」「仅 mlx-vlm 有」两种形态。 */
 const ARCHS = [
@@ -257,21 +257,24 @@ const buildMock = (engine, extra = {}) => `
       systemPrompt: '', numCtx: 0, behaviorMode: 'native',
       workspacePath: ${JSON.stringify(extra.workspacePath ?? '')},
       agentMode: ${extra.workspacePath ? 'true' : 'false'} },
-    workspace_scan: (path) => ({
+    workspace_scan: (_id, args) => {
+      const path = String(args?.path ?? '')
+      return {
       path,
-      name: String(path ?? '').split('/').filter(Boolean).pop() || 'workspace',
+      name: path.split('/').filter(Boolean).pop() || 'workspace',
       fileCount: 53, totalBytes: 1780000, truncated: false,
       keyFiles: ['package.json', '.gitignore', 'index.html', 'package-lock.json', 'vite.config.js'],
       ruleFiles: [],
-    }),
+      }
+    },
     workspace_create_rules: { created: true, message: '已生成 AGENTS.md' },
     workspace_memory_get: { path: '/Users/developer/Desktop/flower-shop/.foru/MEMORY.md', content: '# 项目记忆\\n', entries: [] },
     workspace_memory_set: { ok: true, path: '/Users/developer/Desktop/flower-shop/.foru/MEMORY.md', bytes: 12 },
     checkpoint_list: [], worktree_list: [],
     onboarding_state: { done: true },
     service_status: { running: true, url: 'http://127.0.0.1:11434' },
-    provider_list: [{ id: 'ollama', name: 'Ollama', kind: 'ollama', url: 'http://127.0.0.1:11434', enabled: true },
-      { id: 'lmstudio', name: 'LM Studio', kind: 'openai', url: 'http://127.0.0.1:1234/v1', enabled: true }],
+    provider_list: [{ id: 'ollama', name: 'Ollama', preset: 'ollama', protocol: 'ollama', baseUrl: 'http://127.0.0.1:11434', configured: true, builtin: true },
+      { id: 'lmstudio', name: 'LM Studio', preset: 'lmstudio', protocol: 'openai', baseUrl: 'http://127.0.0.1:1234/v1', configured: true, builtin: true }],
     // connected=true 时模拟「Ollama 已运行且已拉取模型」——真实用户的主路径。
     // 注意：invoke 会把 (args?.id, args) 传给函数，服务身份要从 args.config.id 取。
     provider_service_status: (id, args) => ((args?.config?.id ?? id) === 'ollama'
@@ -291,7 +294,9 @@ const buildMock = (engine, extra = {}) => `
     runtime_config_get: MOCK.RUNTIME_CONFIG, runtime_config_set: MOCK.RUNTIME_CONFIG,
     runtime_list: MOCK.RUNTIMES, runtime_check_updates: MOCK.RUNTIMES,
     runtime_versions: (id) => MOCK.RUNTIME_VERSIONS,
-    runtime_probe_service: (id) => ({ id, reachable: false, modelCount: 0, message: 'Connection refused: tcp connect 127.0.0.1:11434 (os error 61)' }),
+    runtime_probe_service: (id) => ({ id, reachable: false, modelCount: 0, version: '', message: 'Connection refused: tcp connect 127.0.0.1:11434 (os error 61)' }),
+    runtime_install: (id) => MOCK.RUNTIMES.find((item) => item.id === id) ?? MOCK.RUNTIMES[0],
+    runtime_restart_service: (id) => ({ id, reachable: true, modelCount: 0, version: MOCK.RUNTIMES.find((r) => r.id === id)?.version || '', message: '服务已重启' }),
     runtime_arch_support: MOCK.ARCHS,
     chat_get_draft: '',
   };

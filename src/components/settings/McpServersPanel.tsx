@@ -4,6 +4,8 @@ import type { McpServerConfig, McpServerStatus, McpToolInfo } from '../../lib/ty
 import { AlertIcon, CheckIcon, PlusIcon, RefreshIcon, TrashIcon, WrenchIcon } from '../ui/icons'
 import { Badge, Button, Field } from '../ui/primitives'
 import { Switch } from '../ui/Switch'
+import { ConfirmDialog } from '../ui/Dialog'
+import { useUiStore } from '../../stores/ui'
 
 /** 解析启动参数：支持空格分隔与简单引号包裹，避免带空格的路径被拆开。 */
 function parseArgs(raw: string): string[] {
@@ -27,7 +29,23 @@ function parseArgs(raw: string): string[] {
   return out
 }
 
-const EMPTY_DRAFT = { name: '', command: '', args: '' }
+const EMPTY_DRAFT = { name: '', command: '', args: '', env: '' }
+
+/** 每行一个 KEY=VALUE；忽略空行与 # 注释，格式错误时给出明确行号。 */
+function parseEnv(raw: string): Record<string, string> | string {
+  const env: Record<string, string> = {}
+  const lines = raw.split(/\r?\n/)
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim()
+    if (!line || line.startsWith('#')) continue
+    const eq = line.indexOf('=')
+    if (eq <= 0) return `环境变量第 ${i + 1} 行缺少「=」，请按 KEY=VALUE 格式填写`
+    const key = line.slice(0, eq).trim()
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) return `环境变量第 ${i + 1} 行的键名「${key}」不合法`
+    env[key] = line.slice(eq + 1).trim()
+  }
+  return env
+}
 
 export function McpServersPanel() {
   const [servers, setServers] = useState<McpServerConfig[]>([])
@@ -35,6 +53,7 @@ export function McpServersPanel() {
   const [tools, setTools] = useState<McpToolInfo[]>([])
   const [draft, setDraft] = useState(EMPTY_DRAFT)
   const [busy, setBusy] = useState(false)
+  const [pendingDelete, setPendingDelete] = useState<string | null>(null)
   const [error, setError] = useState('')
 
   const load = useCallback(async () => {
@@ -57,7 +76,7 @@ export function McpServersPanel() {
     queueMicrotask(() => { void load() })
   }, [load])
 
-  const persist = async (next: McpServerConfig[]) => {
+  const persist = async (next: McpServerConfig[]): Promise<boolean> => {
     setBusy(true)
     setError('')
     try {
@@ -65,14 +84,18 @@ export function McpServersPanel() {
       setServers(next)
       setStatuses(status)
       setTools(await ipc.mcpTools())
+      return true
     } catch (cause) {
       setError(errorMessage(cause))
+      return false
     } finally {
       setBusy(false)
     }
   }
 
-  const addServer = () => {
+  const toast = useUiStore((s) => s.toast)
+
+  const addServer = async () => {
     const name = draft.name.trim()
     const command = draft.command.trim()
     if (!name || !command) {
@@ -83,11 +106,20 @@ export function McpServersPanel() {
       setError(`服务器「${name}」已存在，请先删除再重新添加。`)
       return
     }
-    void persist([
+    const env = parseEnv(draft.env)
+    if (typeof env === 'string') {
+      setError(env)
+      return
+    }
+    const ok = await persist([
       ...servers,
-      { name, command, args: parseArgs(draft.args), env: {}, enabled: true },
+      { name, command, args: parseArgs(draft.args), env, enabled: true },
     ])
-    setDraft(EMPTY_DRAFT)
+    // 保存失败时保留用户填写的草稿，避免输入内容凭空丢失。
+    if (ok) {
+      setDraft(EMPTY_DRAFT)
+      toast('success', `已添加 MCP 服务器「${name}」`)
+    }
   }
 
   const refresh = async () => {
@@ -109,7 +141,7 @@ export function McpServersPanel() {
   return (
     <div className="mcp-panel">
       <div className="settings-inline-note">
-        <WrenchIcon size={15} />
+        <WrenchIcon size={14} />
         <span>
           这里添加的是本机 stdio 工具服务（MCP）。只有你显式启用后，工具才会出现在智能体的调用清单里；
           写能力的工具会先弹窗确认。模型无法自行新增服务器。
@@ -152,12 +184,17 @@ export function McpServersPanel() {
                       size="sm"
                       aria-label={`删除 ${server.name}`}
                       disabled={busy}
-                      onClick={() => void persist(servers.filter((item) => item.name !== server.name))}
+                      onClick={() => setPendingDelete(server.name)}
                     >
                       <TrashIcon size={14} />
                     </Button>
                   </div>
                 </div>
+                {Object.keys(server.env).length > 0 ? (
+                  <div className="mcp-server__env muted" title="仅显示变量名，不回显变量值">
+                    环境变量：{Object.keys(server.env).join('、')}
+                  </div>
+                ) : null}
                 {status?.error ? <div className="mcp-server__error">{status.error}</div> : null}
               </div>
             )
@@ -198,8 +235,19 @@ export function McpServersPanel() {
             onChange={(event) => setDraft({ ...draft, args: event.target.value })}
           />
         </Field>
+        <Field label="环境变量（可选）" hint="每行一个 KEY=VALUE；只显示键名不回显值，适合放 API Token 等凭据">
+          <textarea
+            className="input"
+            aria-label="MCP 环境变量"
+            placeholder={'API_TOKEN=xxx\nNODE_ENV=production'}
+            spellCheck={false}
+            rows={3}
+            value={draft.env}
+            onChange={(event) => setDraft({ ...draft, env: event.target.value })}
+          />
+        </Field>
         <div className="mcp-panel__buttons">
-          <Button variant="outline" size="sm" disabled={busy} onClick={addServer}>
+          <Button variant="outline" size="sm" disabled={busy} onClick={() => void addServer()}>
             <PlusIcon size={14} />添加服务器
           </Button>
           <Button variant="ghost" size="sm" disabled={busy} onClick={() => void refresh()}>
@@ -222,6 +270,19 @@ export function McpServersPanel() {
       ) : null}
 
       {error ? <div className="mcp-panel__error"><AlertIcon size={14} />{error}</div> : null}
+
+      <ConfirmDialog
+        open={pendingDelete !== null}
+        onOpenChange={(next) => { if (!next) setPendingDelete(null) }}
+        title="删除 MCP 服务器"
+        description={`删除「${pendingDelete ?? ''}」的配置？此操作不可撤销，重新添加需要重新填写命令与参数。`}
+        confirmText="删除"
+        onConfirm={async () => {
+          if (!pendingDelete) return
+          await persist(servers.filter((item) => item.name !== pendingDelete))
+          setPendingDelete(null)
+        }}
+      />
     </div>
   )
 }

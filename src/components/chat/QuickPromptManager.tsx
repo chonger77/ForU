@@ -5,6 +5,7 @@ import { useUiStore } from '../../stores/ui'
 import { PlusIcon, TrashIcon } from '../ui/icons'
 import { Button } from '../ui/primitives'
 import { Dialog } from '../ui/Dialog'
+import { BaseButton } from "../ui/BaseButton"
 
 function newId(): string {
   return `qp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
@@ -85,7 +86,7 @@ export function QuickPromptManager({
         else onOpenChange(true)
       }}
       title="管理快捷提示词"
-      description="拖动条目可调整显示顺序；点击条目右侧的 × 删除。保存后在对话空态页与输入框工具栏生效。"
+      description="拖动条目可调整显示顺序；点击条目右侧的垃圾桶图标删除。保存后在对话空态页生效。"
       width={560}
       footer={
         <>
@@ -144,7 +145,7 @@ export function QuickPromptManager({
                 onChange={(e) => changeItem(index, 'prompt', e.target.value)}
               />
             </div>
-            <button
+            <BaseButton
               type="button"
               className="qpm-row__remove"
               aria-label={`删除 ${item.label || '该提示词'}`}
@@ -152,7 +153,7 @@ export function QuickPromptManager({
               onClick={() => removeItem(index)}
             >
               <TrashIcon size={14} />
-            </button>
+            </BaseButton>
           </div>
         ))}
       </div>

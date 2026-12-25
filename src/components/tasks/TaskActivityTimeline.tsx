@@ -31,6 +31,8 @@ import {
   StopIcon,
   WrenchIcon,
 } from '../ui/icons'
+import { BaseButton } from "../ui/BaseButton"
+import { EmptyState } from '../ui/primitives'
 
 const PAGE_SIZE = 60
 
@@ -83,6 +85,7 @@ export interface TaskActivityTimelineViewProps {
   items: TaskActivity[]
   loading: boolean
   error: string | null
+  olderError?: string | null
   hasMore: boolean
   loadingOlder: boolean
   expanded: Record<string, boolean>
@@ -100,6 +103,7 @@ export function TaskActivityTimelineView({
   items,
   loading,
   error,
+  olderError,
   hasMore,
   loadingOlder,
   expanded,
@@ -113,28 +117,9 @@ export function TaskActivityTimelineView({
     return (
       <section className="task-activity" aria-busy="true">
         <div className="task-activity__head">
-          <ActivityIcon size={13} />
+          <ActivityIcon size={12} />
           <strong>执行活动</strong>
           <span className="muted">加载中…</span>
-        </div>
-      </section>
-    )
-  }
-
-  if (error && items.length === 0) {
-    return (
-      <section className="task-activity">
-        <div className="task-activity__head">
-          <AlertIcon size={13} />
-          <strong>执行活动</strong>
-        </div>
-        <div className="task-activity__error">
-          <span>活动记录加载失败：{error}</span>
-          {onRetry ? (
-            <button type="button" className="task-activity__retry" onClick={onRetry}>
-              重试
-            </button>
-          ) : null}
         </div>
       </section>
     )
@@ -143,7 +128,7 @@ export function TaskActivityTimelineView({
   return (
     <section className="task-activity">
       <div className="task-activity__head">
-        <ActivityIcon size={13} />
+        <ActivityIcon size={12} />
         <strong>执行活动</strong>
         <span className="task-activity__stats muted">
           {items.length} 条
@@ -153,21 +138,42 @@ export function TaskActivityTimelineView({
         </span>
       </div>
 
-      {items.length === 0 ? (
-        <div className="task-activity__empty">
-          还没有执行活动。任务开始执行后，这里会记录 Agent 的每一步动作与结果。
+      {/* 错误横幅不依赖 items 是否为空：已有数据时翻页/刷新失败也必须可见。 */}
+      {error ? (
+        <div className="task-activity__error" role="alert">
+          <AlertIcon size={12} />
+          <span>活动记录加载失败：{error}</span>
+          {onRetry ? (
+            <BaseButton type="button" className="task-activity__retry" onClick={onRetry}>
+              重试
+            </BaseButton>
+          ) : null}
         </div>
+      ) : null}
+      {olderError ? (
+        <div className="task-activity__error" role="alert">
+          <AlertIcon size={12} />
+          <span>加载更早记录失败：{olderError}</span>
+        </div>
+      ) : null}
+
+      {items.length === 0 && !error ? (
+        <EmptyState
+          compact
+          title="还没有执行活动"
+          description="任务开始执行后，这里会记录 Agent 的每一步动作与结果。"
+        />
       ) : (
         <>
           {hasMore ? (
-            <button
+            <BaseButton
               type="button"
               className="task-activity__more"
               onClick={onLoadOlder}
               disabled={loadingOlder}
             >
               {loadingOlder ? '加载中…' : '加载更早的记录'}
-            </button>
+            </BaseButton>
           ) : null}
 
           <ol className="task-activity__list">
@@ -217,15 +223,15 @@ export function TaskActivityTimelineView({
                       <pre className="task-activity__detail">{item.detail || '（无附加详情）'}</pre>
                     ) : null}
                     {expandable ? (
-                      <button
+                      <BaseButton
                         type="button"
                         className="task-activity__toggle"
                         onClick={() => onToggle(item.id)}
                         aria-expanded={open}
                       >
-                        <ChevronRightIcon size={11} className={open ? 'spin-180' : ''} />
+                        <ChevronRightIcon size={12} className={open ? 'spin-180' : ''} />
                         {open ? '收起详情' : '展开详情'}
-                      </button>
+                      </BaseButton>
                     ) : null}
                   </div>
                 </li>
@@ -252,6 +258,7 @@ export function TaskActivityTimeline({ taskId }: { taskId: string }) {
   const [hasMore, setHasMore] = useState(false)
   const [cursor, setCursor] = useState<string | null>(null)
   const [loadingOlder, setLoadingOlder] = useState(false)
+  const [olderError, setOlderError] = useState<string | null>(null)
   const [expanded, setExpanded] = useState<Record<string, boolean>>({})
   const [reloadToken, setReloadToken] = useState(0)
 
@@ -260,6 +267,7 @@ export function TaskActivityTimeline({ taskId }: { taskId: string }) {
     let cancelled = false
     setItems([])
     setError(null)
+    setOlderError(null)
     setHasMore(false)
     setCursor(null)
     setExpanded({})
@@ -310,13 +318,14 @@ export function TaskActivityTimeline({ taskId }: { taskId: string }) {
   const loadOlder = useCallback(async () => {
     if (!cursor || loadingOlder) return
     setLoadingOlder(true)
+    setOlderError(null)
     try {
       const page = await ipc.taskActivityList(taskId, PAGE_SIZE, cursor)
       setItems((prev) => prependActivityItems(prev, page.items ?? []))
       setHasMore(page.hasMore)
       setCursor(page.nextCursor ?? null)
     } catch (err) {
-      setError(errorMessage(err))
+      setOlderError(errorMessage(err))
     } finally {
       setLoadingOlder(false)
     }
@@ -331,6 +340,7 @@ export function TaskActivityTimeline({ taskId }: { taskId: string }) {
       items={items}
       loading={loading}
       error={error}
+      olderError={olderError}
       hasMore={hasMore}
       loadingOlder={loadingOlder}
       expanded={expanded}

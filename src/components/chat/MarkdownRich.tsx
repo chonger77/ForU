@@ -1,16 +1,20 @@
 import { isValidElement, memo, useEffect, useMemo, useRef, useState, type ComponentProps } from 'react'
 import type { ReactNode } from 'react'
+import * as RadixDialog from '@radix-ui/react-dialog'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { CheckIcon, ChevronDownIcon, CodeIcon, CopyIcon, EyeIcon, FileTextIcon, XIcon } from '../ui/icons'
 import { accelerateGithubUrl } from '../../lib/githubUrl'
 import { errorMessage, ipc } from '../../lib/ipc'
+import { toastError } from '../../lib/toast'
 import { useChatStore } from '../../stores/chat'
 import { useUiStore } from '../../stores/ui'
+import { ConfirmDialog } from '../ui/Dialog'
 import { getHighlightRehypePlugins, needsHighlight, prefetchMarkdownHighlight, useHighlightPlugin } from '../../lib/markdownHighlight'
 import { splitMarkdownBlocks } from '../../lib/markdownBlocks'
 import { tableToTsv } from '../../lib/tableToTsv'
 import { useGithubAccelStore } from '../../stores/githubAccel'
+import { BaseButton } from "../ui/BaseButton"
 
 function languageOf(children: ReactNode): string {
   if (isValidElement(children)) {
@@ -38,6 +42,7 @@ function Pre({ children }: { children?: ReactNode }) {
   /** 「写入工作区」内联输入：把这段代码直接落到工作区文件，原文件自动备份。 */
   const [applyOpen, setApplyOpen] = useState(false)
   const [applyPath, setApplyPath] = useState('')
+  const [pendingApply, setPendingApply] = useState<string | null>(null)
   const [applying, setApplying] = useState(false)
   const sessionId = useChatStore((state) => state.currentId)
   const blockRef = useRef<HTMLDivElement | null>(null)
@@ -80,8 +85,9 @@ function Pre({ children }: { children?: ReactNode }) {
     try {
       await navigator.clipboard.writeText(codeText())
       flashCopied()
-    } catch {
+    } catch (error) {
       setCopied(false)
+      toastError('复制代码失败', error)
     }
   }
   const copyMarkdown = async () => {
@@ -89,12 +95,13 @@ function Pre({ children }: { children?: ReactNode }) {
     try {
       await navigator.clipboard.writeText(`${fence}${language}\n${codeText()}\n${fence}`)
       flashCopied()
-    } catch {
+    } catch (error) {
       setCopied(false)
+      toastError('复制 Markdown 代码块失败', error)
     }
   }
-  /** 用户显式把代码块写入工作区：路径受工作区沙箱约束，原文件会先备份。 */
-  const applyCode = async () => {
+  /** 先校验路径，再展示覆盖确认，避免代码块写入直接覆盖用户已有文件。 */
+  const requestApply = () => {
     const path = applyPath.trim()
     if (!path) {
       useUiStore.getState().toast('info', '先填写目标文件路径（相对工作区根目录）')
@@ -104,6 +111,11 @@ function Pre({ children }: { children?: ReactNode }) {
       useUiStore.getState().toast('error', '当前会话还没有工作区，请先在右栏选择项目文件夹')
       return
     }
+    setPendingApply(path)
+  }
+
+  /** 用户显式把代码块写入工作区：路径受工作区沙箱约束，原文件会先备份。 */
+  const applyCode = async (path: string) => {
     setApplying(true)
     try {
       const result = await ipc.workspaceWriteFile(sessionId, path, codeText())
@@ -128,7 +140,7 @@ function Pre({ children }: { children?: ReactNode }) {
           头部就粘在对话区顶部，工具按钮始终可达。
           关键：代码块本身不能设 overflow，否则 sticky 会相对它而不是对话区。 */}
       <div className="code-block__head">
-        <button
+        <BaseButton
           type="button"
           className="code-block__lang"
           onClick={() => setCollapsed((v) => !v)}
@@ -137,14 +149,14 @@ function Pre({ children }: { children?: ReactNode }) {
         >
           <span>{language}</span>
           <ChevronDownIcon
-            size={13}
+            size={12}
             className={`code-block__chevron${collapsed ? ' is-collapsed' : ''}`}
           />
-        </button>
+        </BaseButton>
         <div className="code-block__tools">
           {/* 没有会话就没有工作区可写，隐藏这个入口，避免点了必然报错 */}
           {sessionId ? (
-            <button
+            <BaseButton
               type="button"
               className="code-block__tool"
               onClick={() => setApplyOpen((value) => !value)}
@@ -152,9 +164,9 @@ function Pre({ children }: { children?: ReactNode }) {
               title="写入工作区文件（原文件会自动备份）"
             >
               <FileTextIcon size={14} />
-            </button>
+            </BaseButton>
           ) : null}
-          <button
+          <BaseButton
             type="button"
             className="code-block__tool"
             onClick={() => setPreview(true)}
@@ -162,8 +174,8 @@ function Pre({ children }: { children?: ReactNode }) {
             title="放大查看代码"
           >
             <EyeIcon size={14} />
-          </button>
-          <button
+          </BaseButton>
+          <BaseButton
             type="button"
             className="code-block__tool"
             onClick={copyMarkdown}
@@ -171,8 +183,8 @@ function Pre({ children }: { children?: ReactNode }) {
             title="复制为 Markdown 代码块"
           >
             <CodeIcon size={14} />
-          </button>
-          <button
+          </BaseButton>
+          <BaseButton
             type="button"
             className={`code-block__tool${copied ? ' is-copied' : ''}`}
             onClick={copyPlain}
@@ -180,7 +192,7 @@ function Pre({ children }: { children?: ReactNode }) {
             title={copied ? '已复制' : '复制代码'}
           >
             {copied ? <CheckIcon size={14} /> : <CopyIcon size={14} />}
-          </button>
+          </BaseButton>
         </div>
       </div>
       {applyOpen ? (
@@ -194,25 +206,25 @@ function Pre({ children }: { children?: ReactNode }) {
             disabled={applying}
             onChange={(event) => setApplyPath(event.target.value)}
             onKeyDown={(event) => {
-              if (event.key === 'Enter' && !applying) void applyCode()
+              if (event.key === 'Enter' && !applying) requestApply()
               if (event.key === 'Escape') setApplyOpen(false)
             }}
           />
-          <button
+          <BaseButton
             type="button"
             className="code-block__apply-btn"
             disabled={applying}
-            onClick={() => void applyCode()}
+            onClick={requestApply}
           >
             {applying ? '写入中…' : '写入'}
-          </button>
-          <button
+          </BaseButton>
+          <BaseButton
             type="button"
             className="code-block__apply-btn code-block__apply-btn--ghost"
             onClick={() => setApplyOpen(false)}
           >
             取消
-          </button>
+          </BaseButton>
         </div>
       ) : null}
       {!collapsed && (
@@ -228,35 +240,54 @@ function Pre({ children }: { children?: ReactNode }) {
         )
       )}
 
-      {preview ? (
-        <div className="code-preview" role="dialog" aria-modal="true" aria-label="代码展示" onClick={() => setPreview(false)}>
-          <div className="code-preview__panel" onClick={(event) => event.stopPropagation()}>
+      <RadixDialog.Root open={preview} onOpenChange={setPreview}>
+        <RadixDialog.Portal>
+          <RadixDialog.Overlay className="code-preview" />
+          <RadixDialog.Content className="code-preview__panel" aria-label="代码展示">
             <div className="code-preview__head">
               <div className="code-preview__title">
-                <span className="code-preview__name">代码展示</span>
+                <RadixDialog.Title className="code-preview__name">代码展示</RadixDialog.Title>
                 <span className="code-preview__desc">AI 主题内容可能存在误读，请核验</span>
               </div>
-              <button type="button" className="code-preview__close" onClick={() => setPreview(false)} aria-label="关闭">
-                <XIcon size={16} />
-              </button>
+              <RadixDialog.Close asChild>
+                <BaseButton type="button" className="code-preview__close" aria-label="关闭">
+                  <XIcon size={16} />
+                </BaseButton>
+              </RadixDialog.Close>
             </div>
             <div className="code-preview__body">
               <div className="code-preview__bar">
                 <span className="code-preview__lang"><i className="code-block__dot" />{language}</span>
-                <button
+                <BaseButton
                   type="button"
                   className={`code-preview__copy${copied ? ' is-copied' : ''}`}
                   onClick={copyPlain}
                 >
-                  {copied ? <CheckIcon size={13} /> : <CopyIcon size={13} />}
+                  {copied ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
                   <span>{copied ? '已复制' : '复制'}</span>
-                </button>
+                </BaseButton>
               </div>
               <pre>{codeText()}</pre>
             </div>
-          </div>
-        </div>
-      ) : null}
+          </RadixDialog.Content>
+        </RadixDialog.Portal>
+      </RadixDialog.Root>
+
+      <ConfirmDialog
+        open={pendingApply !== null}
+        onOpenChange={(next) => { if (!next) setPendingApply(null) }}
+        title="确认写入工作区文件？"
+        description={pendingApply
+          ? `将把这段 ${language} 代码（${codeText().split('\n').length} 行）写入 ${pendingApply}。若目标文件已存在会被覆盖，原文件会自动备份；请确认路径与内容可信。`
+          : ''}
+        confirmText="确认写入"
+        destructive={false}
+        tone="warning"
+        onConfirm={() => {
+          if (pendingApply) void applyCode(pendingApply)
+          setPendingApply(null)
+        }}
+      />
     </div>
   )
 }
@@ -329,13 +360,14 @@ function MarkdownTable({ children, ...rest }: TableProps) {
       await navigator.clipboard.writeText(tsv)
       setCopied(true)
       window.setTimeout(() => setCopied(false), 1500)
-    } catch {
+    } catch (error) {
       setCopied(false)
+      toastError('复制表格失败', error)
     }
   }
   return (
     <div className="markdown-table-wrap">
-      <button
+      <BaseButton
         type="button"
         className={`markdown-table__copy${copied ? ' is-copied' : ''}`}
         onClick={() => void copyTable()}
@@ -344,7 +376,7 @@ function MarkdownTable({ children, ...rest }: TableProps) {
       >
         {copied ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
         <span>{copied ? '已复制' : '复制表格'}</span>
-      </button>
+      </BaseButton>
       <div className="markdown-table-scroll">
         <table {...domProps}>{children}</table>
       </div>

@@ -59,6 +59,32 @@ fn format_llamacpp_version(raw: &str) -> String {
     }
 }
 
+/// 把 `ollama --version`（如 `ollama version is 0.12.6`）压成简短版本号 `0.12.6`，
+/// 便于与上游 Release tag 比较；读不到数字版本时返回空串，让界面如实显示「版本未知」。
+fn format_ollama_version(raw: &str) -> String {
+    for token in raw.split_whitespace() {
+        let clean = token.trim_matches(|c: char| !c.is_ascii_digit() && c != '.');
+        let digits = clean.chars().filter(|c| c.is_ascii_digit()).count();
+        if clean.contains('.')
+            && digits >= 2
+            && clean.chars().all(|c| c.is_ascii_digit() || c == '.')
+        {
+            return clean.trim_matches('.').to_string();
+        }
+    }
+    String::new()
+}
+
+/// 从服务版本接口（如 Ollama `/api/version` 返回 `{"version":"0.12.6"}`）读取版本号。
+fn parse_service_version(json: &serde_json::Value) -> String {
+    json.get("version")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_default()
+        .to_string()
+}
+
 /// 组装单个运行时的展示信息。
 ///
 /// 版本与体积来自 `registry::runtime_probe`（进程内缓存 + `spawn_blocking`），
@@ -81,7 +107,8 @@ async fn build_info(
         "llamacpp" if !installed => "未找到 llama-server。点「安装」可从 GitHub 一键下载官方预编译包；也可把自编译二进制放到 ~/.foru/runtime/llama/ 覆盖。".into(),
         "llamacpp" => "版本徽标优先显示实际二进制版本；读取失败会回退到安装/内置版本标记，二者都没有才写「版本未知」。Qwen4 需要 b12973+，点「升级」或展开「查看版本」安装 b13358。".into(),
         "ollama" if !installed => "未在 PATH 或常见安装位置找到 Ollama。安装后可用它运行 GGUF 模型。".into(),
-        "ollama" => "外部服务：保持 ollama serve 运行；升级可用 ollama update 或从 ollama.com 重装。".into(),
+        "ollama" if probe.install_method == "homebrew" => "外部服务：检测到 Homebrew 安装；点「通过 Homebrew 更新」会执行 brew update && brew upgrade ollama，并自动重启运行中的服务使新版本立即生效。".into(),
+        "ollama" => "外部服务：点「更新到最新版」会按安装方式执行 ollama update / Homebrew 升级，并自动重启运行中的服务，失败时给出官网兜底入口。".into(),
         "mistralrs" if !installed => "首次选择 safetensors 模型时会自动下载预编译包。".into(),
         "mlx" if !installed => {
             "首次选择 MLX 模型时会自动创建 venv 并安装 mlx-lm；0.30+ 需要 Python 3.11+，版本过低时会自动重建 venv。"
@@ -149,6 +176,8 @@ async fn build_info(
         } else {
             formatted
         }
+    } else if id == "ollama" {
+        format_ollama_version(&probe.version)
     } else {
         probe.version
     };
@@ -163,6 +192,7 @@ async fn build_info(
         size_bytes: probe.size_bytes,
         note,
         can_install,
+        install_method: probe.install_method,
     }
 }
 
@@ -220,7 +250,7 @@ pub async fn runtime_check_updates(state: State<'_, AppState>) -> AppResult<Vec<
             let data_dir = data_dir.clone();
             async move {
                 let mut info = build_info(*id, *name, *kind, *can_install, &data_dir).await;
-                info.latest = registry::check_latest(client_ref, id).await;
+                info.latest = registry::check_latest(client_ref, id, &data_dir).await;
                 info
             }
         },
@@ -275,7 +305,9 @@ pub async fn runtime_install(
     }
     // 与 llama.cpp 一致：明确告知用户开始安装哪个版本；真正的阶段/进度由各安装器
     // 推送——pip 输出真实日志，GitHub 包逐字节报下载百分比，不再只有静止的转圈。
-    if id != "llamacpp" {
+    // Ollama 由 update_ollama 按安装方式逐条推送真实策略（brew update / brew upgrade / ollama update），
+    // 这里不再发笼统的「正在执行 ollama update」，避免 Homebrew 场景误导。
+    if id != "llamacpp" && id != "ollama" {
         let _ = on_event.send(RuntimeInstallEvent::Starting {
             runtime_id: id.clone(),
             version: requested.clone().unwrap_or_else(|| "默认/最新".into()),
@@ -320,7 +352,7 @@ pub async fn runtime_install(
             let version = match requested.as_deref() {
                 Some(v) if !v.trim().is_empty() => v.trim().to_string(),
                 _ => {
-                    let latest = registry::check_latest(&state.http, "llamacpp").await;
+                    let latest = registry::check_latest(&state.http, "llamacpp", &data_dir).await;
                     if latest.is_empty() {
                         crate::constants::LLAMACPP_DEFAULT_TAG.to_string()
                     } else {
@@ -337,9 +369,7 @@ pub async fn runtime_install(
             .await
             .map(|_| ())
         }
-        "ollama" => Err(AppError::Engine(
-            "Ollama 是独立应用，请从 ollama.com 下载安装；安装后回到这里重新探测即可。".into(),
-        )),
+        "ollama" => registry::update_ollama(&state.http, &data_dir, Some(&on_event)).await,
         _ => Err(AppError::Config(format!("未知运行时: {id}"))),
     };
     install_result.map_err(|e| {
@@ -424,6 +454,7 @@ pub async fn runtime_probe_service(
                 id,
                 reachable: false,
                 model_count: 0,
+                version: String::new(),
                 message: "不支持探测该服务".into(),
             })
         }
@@ -445,26 +476,71 @@ pub async fn runtime_probe_service(
                 .ok()
                 .and_then(|v| v.get(models_path).and_then(|m| m.as_array()).map(|a| a.len()))
                 .unwrap_or(0) as i64;
+            // Ollama 运行中版本走 /api/version：即使 CLI 不在 PATH，也能如实展示当前版本。
+            let version = if id == "ollama" {
+                match client
+                    .get("http://127.0.0.1:11434/api/version")
+                    .timeout(std::time::Duration::from_secs(RUNTIME_PROBE_TIMEOUT_SECS))
+                    .send()
+                    .await
+                {
+                    Ok(resp) => match resp.json::<serde_json::Value>().await {
+                        Ok(json) => parse_service_version(&json),
+                        Err(_) => String::new(),
+                    },
+                    Err(_) => String::new(),
+                }
+            } else {
+                String::new()
+            };
+            let message = if version.is_empty() {
+                format!("连接正常，发现 {count} 个模型")
+            } else {
+                format!("连接正常 · v{version} · 发现 {count} 个模型")
+            };
             Ok(ServiceProbeResult {
                 id,
                 reachable: true,
                 model_count: count,
-                message: format!("连接正常，发现 {count} 个模型"),
+                version,
+                message,
             })
         }
         Ok(resp) => Ok(ServiceProbeResult {
             id,
             reachable: false,
             model_count: 0,
+            version: String::new(),
             message: format!("服务返回 HTTP {}", resp.status()),
         }),
         Err(e) => Ok(ServiceProbeResult {
             id,
             reachable: false,
             model_count: 0,
+            version: String::new(),
             message: format!("连接失败: {e}。请确认服务已启动且监听 127.0.0.1"),
         }),
     }
+}
+
+/// 自动重启运行中的 Ollama 服务，使已升级的本机 CLI 立即生效。
+/// 用于「本机 CLI 已是新版、但服务接口仍回报旧版本」的场景（例如用户在终端更新过 Ollama）。
+#[tauri::command]
+pub async fn runtime_restart_service(
+    state: State<'_, AppState>,
+    id: String,
+    on_event: Channel<RuntimeInstallEvent>,
+) -> AppResult<ServiceProbeResult> {
+    if id != "ollama" {
+        return Err(AppError::Config(format!("不支持自动重启该服务: {id}")));
+    }
+    let data_dir = state.paths.data_dir.clone();
+    registry::restart_ollama_service(&state.http, &data_dir, Some(&on_event)).await?;
+    let _ = on_event.send(RuntimeInstallEvent::Done {
+        runtime_id: id.clone(),
+        version: String::new(),
+    });
+    runtime_probe_service(state, id).await
 }
 
 #[cfg(test)]
@@ -500,5 +576,21 @@ mod tests {
         // 安装时写入的 version.txt 是紧凑的 bNNNN，必须原样识别而非落回「版本未知」。
         assert_eq!(format_llamacpp_version("b13358"), "b13358");
         assert_eq!(format_llamacpp_version("b13358\n"), "b13358");
+    }
+
+    #[test]
+    fn format_ollama_version_extracts_semver_and_never_fakes_it() {
+        assert_eq!(format_ollama_version("ollama version is 0.12.6"), "0.12.6");
+        assert_eq!(format_ollama_version("ollama version 0.11.0"), "0.11.0");
+        assert_eq!(format_ollama_version("ollama version is 0.40.19"), "0.40.19");
+        assert_eq!(format_ollama_version(""), "");
+        assert_eq!(format_ollama_version("ollama version unknown"), "");
+    }
+
+    #[test]
+    fn parse_service_version_reads_api_version_json() {
+        let json = serde_json::json!({"version": "0.12.6"});
+        assert_eq!(parse_service_version(&json), "0.12.6");
+        assert_eq!(parse_service_version(&serde_json::json!({})), "");
     }
 }

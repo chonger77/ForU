@@ -78,6 +78,11 @@ pub const INFER_REQUEST_TIMEOUT_SECS: u64 = 300;
 pub const STREAM_FIRST_TOKEN_TIMEOUT_SECS: u64 = 120;
 /// 流式 token 间隔空闲超时：生成中途超过此时间没有新 token 视为引擎挂死。
 pub const STREAM_IDLE_TIMEOUT_SECS: u64 = 60;
+/// 流式推理在「尚未输出任何 token」时因瞬时故障（连接拒绝、5xx、超时）失败的
+/// 自动重试次数。已输出过 token 后不再重试，避免重复正文与重复计费。
+pub const STREAM_RETRY_MAX: u32 = 2;
+/// 流式重试退避基数（毫秒）：第 1 次重试等 1s、第 2 次等 2s（指数退避）。
+pub const STREAM_RETRY_BASE_MS: u64 = 1000;
 
 /// 下载任务并发上限（同时进行的任务数）。
 pub const DOWNLOAD_CONCURRENCY: usize = 2;

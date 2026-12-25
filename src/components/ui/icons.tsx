@@ -1,6 +1,10 @@
 import type { SVGProps } from 'react'
 
-type IconProps = SVGProps<SVGSVGElement> & { size?: number }
+/** 图标尺寸 Scale：全站图标仅允许这 5 档，避免 11–17px 裸值无序散布。 */
+export const ICON_SIZES = [12, 14, 16, 20, 24] as const
+export type IconSize = (typeof ICON_SIZES)[number]
+
+type IconProps = Omit<SVGProps<SVGSVGElement>, 'width' | 'height'> & { size?: IconSize }
 
 function base({ size = 16, ...props }: IconProps) {
   return {
@@ -133,6 +137,12 @@ export const AlertIcon = (p: IconProps) => (
   </svg>
 )
 
+export const ShieldIcon = (p: IconProps) => (
+  <svg {...base(p)}>
+    <path d="M12 3 4.5 6v5.5c0 4.6 3.1 8 7.5 9.5 4.4-1.5 7.5-4.9 7.5-9.5V6L12 3Z" />
+  </svg>
+)
+
 export const XIcon = (p: IconProps) => (
   <svg {...base(p)}>
     <path d="m6 6 12 12M18 6 6 18" />
@@ -233,6 +243,13 @@ export const CopyIcon = (p: IconProps) => (
 export const ArrowRightIcon = (p: IconProps) => (
   <svg {...base(p)}>
     <path d="M5 12h14M13 6l6 6-6 6" />
+  </svg>
+)
+
+export const ExternalLinkIcon = (p: IconProps) => (
+  <svg {...base(p)}>
+    <path d="M14 4h6v6M20 4l-9 9" />
+    <path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5" />
   </svg>
 )
 
@@ -390,6 +407,14 @@ export const GlobeIcon = (p: IconProps) => (
   <svg {...base(p)}>
     <circle cx="12" cy="12" r="9" />
     <path d="M3 12h18M12 3c2.5 2.6 3.8 5.6 3.8 9s-1.3 6.4-3.8 9c-2.5-2.6-3.8-5.6-3.8-9S9.5 5.6 12 3Z" />
+  </svg>
+)
+
+/** 快捷键：键盘轮廓 + 键位。 */
+export const KeyboardIcon = (p: IconProps) => (
+  <svg {...base(p)}>
+    <rect x="2" y="5" width="20" height="14" rx="2.5" />
+    <path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 13h.01M18 13h.01M8 16h8" />
   </svg>
 )
 

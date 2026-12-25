@@ -7,12 +7,13 @@ import { ArrowDownIcon } from '../ui/icons'
 import { MessageBubble } from './MessageBubble'
 import { SummaryNotice } from './SummaryNotice'
 import { WelcomeView } from './WelcomeView'
+import { BaseButton } from "../ui/BaseButton"
+import { BOTTOM_THRESHOLD, RESUME_THRESHOLD, shouldResumeFollow } from './scrollFollow'
 
 /** 超过该条数才启用虚拟化：小会话不必承担测量与定位开销。 */
 const VIRTUALIZE_THRESHOLD = 60
-
-/** 距底部多少像素内视为「贴底」：自动跟随与回到底部按钮共用同一阈值。 */
-const BOTTOM_THRESHOLD = 80
+/** 距顶部多少像素内触发「加载更早消息」。 */
+const TOP_LOAD_THRESHOLD = 200
 
 /**
  * 贴底跟随调度器。所有自动滚动只走这一个 rAF：
@@ -61,15 +62,15 @@ function StreamScrollSignal({ controller }: { controller: FollowController }) {
 function ScrollToBottomButton({ visible, onClick }: { visible: boolean; onClick: () => void }) {
   if (!visible) return null
   return (
-    <button
+    <BaseButton
       type="button"
       className="scroll-bottom"
       onClick={onClick}
       aria-label="回到底部"
       title="回到底部"
     >
-      <ArrowDownIcon size={15} />
-    </button>
+      <ArrowDownIcon size={14} />
+    </BaseButton>
   )
 }
 
@@ -102,9 +103,16 @@ export function MessageList({
   const messageKeys = useChatStore(useShallow((s) => s.messages.map((m) => m.localKey ?? m.id)))
   const count = messageIds.length
   const listRef = useRef<HTMLDivElement>(null)
+  // 注册真实滚动容器给收起态左边缘滚轮转发，取代 App 里按 .message-list 类名查询 DOM。
+  const setListRef = useCallback((el: HTMLDivElement | null) => {
+    listRef.current = el
+    useUiStore.getState().setDockScrollTarget(el)
+  }, [])
   const stickRef = useRef(true)
   /** 用户主动上滑后的硬锁：内容继续变高也不允许自动跟随抢回视口。 */
   const pausedRef = useRef(false)
+  /** 上一次 scrollTop，用于区分「用户向下滚回底部」与「内容变高顶动滚动条」。 */
+  const lastScrollTopRef = useRef(0)
   const followFrameRef = useRef<number | null>(null)
   const [showBottom, setShowBottom] = useState(false)
   const currentId = useChatStore((s) => s.currentId)
@@ -112,6 +120,19 @@ export function MessageList({
   const jumpTarget = useUiStore((s) => s.jumpTarget)
   // 已消费的跳转序号：jumpTarget 被清除前若因 messageIds 变化重跑，也要挡住重放。
   const consumedJumpSeq = useRef(0)
+  const loadingOlder = useChatStore((s) => s.loadingOlder)
+  // 组件内所有延时任务的统一登记处，卸载时一次取消，避免跳转/测量在卸载后改 DOM。
+  const timersRef = useRef<number[]>([])
+  const jumpFrameRef = useRef<number | null>(null)
+  const scheduleTimer = useCallback((fn: () => void, ms: number) => {
+    const id = window.setTimeout(() => {
+      timersRef.current = timersRef.current.filter((item) => item !== id)
+      fn()
+    }, ms)
+    timersRef.current.push(id)
+  }, [])
+  /** 上滑加载更早消息前的视口锚点，prepend 后用于补偿滚动位置。 */
+  const olderAnchorRef = useRef<{ height: number; top: number } | null>(null)
 
   // 虚拟列表的 key 用渲染键（不能用下标）：插入/删除消息时下标会整体位移，
   // 用下标会让 TanStack 把 A 的测量结果套到 B 上。渲染键在消息生命周期内不变，
@@ -182,7 +203,12 @@ export function MessageList({
   }
   const controller = controllerRef.current
 
-  useEffect(() => () => controller.cancel(), [controller])
+  useEffect(() => () => {
+    controller.cancel()
+    if (jumpFrameRef.current !== null) window.cancelAnimationFrame(jumpFrameRef.current)
+    for (const id of timersRef.current) window.clearTimeout(id)
+    timersRef.current = []
+  }, [controller])
 
   // 空会话时列表是欢迎页分支（没有 listRef），有消息后才换成真正的滚动容器。
   const hasList = count > 0
@@ -199,25 +225,48 @@ export function MessageList({
       controller.cancel()
       setShowBottom(true)
     }
-    const onWheel = (event: WheelEvent) => {
-      if (event.deltaY !== 0) pause()
+    // 向下滚动不再无条件上锁：用户在已贴底时往下滑应继续跟随，
+    // 从历史区往下滑则等接近底部时由 onScroll 自动恢复跟随。
+    const resumeIfNearBottom = () => {
+      if (!pausedRef.current) return
+      const distance = el.scrollHeight - el.scrollTop - el.clientHeight
+      if (distance <= RESUME_THRESHOLD) controller.resume()
     }
-    const onTouchMove = () => pause()
+    const onWheel = (event: WheelEvent) => {
+      if (event.deltaY < 0) pause()
+      else if (event.deltaY > 0) resumeIfNearBottom()
+    }
+    let lastTouchY = 0
+    const onTouchStart = (event: TouchEvent) => {
+      lastTouchY = event.touches[0]?.clientY ?? 0
+    }
+    const onTouchMove = (event: TouchEvent) => {
+      const y = event.touches[0]?.clientY ?? lastTouchY
+      const dy = y - lastTouchY
+      lastTouchY = y
+      // 手指上滑 = 内容向下滚；手指下滑 = 回看历史，需要上锁。
+      if (dy < 0) resumeIfNearBottom()
+      else if (dy > 0) pause()
+    }
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'ArrowUp' || event.key === 'PageUp' || event.key === 'Home') pause()
+      else if (event.key === 'ArrowDown' || event.key === 'PageDown' || event.key === 'End') resumeIfNearBottom()
     }
-    // 拖动滚动条：pointerdown 落在容器自身的右侧窄条区域。
+    // 拖动滚动条：pointerdown 落在容器自身的右侧窄条区域；
+    // 向下拖到接近底部时由 onScroll 恢复跟随，不再永久锁死。
     const onPointerDown = (event: PointerEvent) => {
       if (event.target !== el) return
       const rect = el.getBoundingClientRect()
       if (rect.right - event.clientX <= 20) pause()
     }
     el.addEventListener('wheel', onWheel, { passive: true })
+    el.addEventListener('touchstart', onTouchStart, { passive: true })
     el.addEventListener('touchmove', onTouchMove, { passive: true })
     el.addEventListener('keydown', onKeyDown)
     el.addEventListener('pointerdown', onPointerDown, { passive: true })
     return () => {
       el.removeEventListener('wheel', onWheel)
+      el.removeEventListener('touchstart', onTouchStart)
       el.removeEventListener('touchmove', onTouchMove)
       el.removeEventListener('keydown', onKeyDown)
       el.removeEventListener('pointerdown', onPointerDown)
@@ -241,6 +290,7 @@ export function MessageList({
   useEffect(() => {
     pausedRef.current = false
     stickRef.current = true
+    lastScrollTopRef.current = 0
     controller.schedule()
     const el = listRef.current
     if (!el) return
@@ -264,38 +314,84 @@ export function MessageList({
     stickRef.current = false
     controller.cancel()
     setShowBottom(true)
+    const highlightNode = (id: string) => {
+      const node = listRef.current?.querySelector<HTMLElement>(`[data-message-id="${id}"]`)
+      if (!node) return
+      node.classList.remove('msg--jump')
+      // 强制重排以便同一条消息连续跳转时重新播放高亮动画。
+      void node.offsetWidth
+      node.classList.add('msg--jump')
+      scheduleTimer(() => node.classList.remove('msg--jump'), 1600)
+    }
     if (virtualize) {
       rowVirtualizer.scrollToIndex(index, { align: 'start' })
       // 远距离跳转按估算高度定位，落点会随真实测量更新而漂移：稍后再校正一次。
-      window.setTimeout(() => rowVirtualizer.scrollToIndex(index, { align: 'start' }), 140)
+      scheduleTimer(() => rowVirtualizer.scrollToIndex(index, { align: 'start' }), 140)
+      // 虚拟化行可能尚未挂载，等两帧后补高亮，和非虚拟化分支保持一致。
+      jumpFrameRef.current = window.requestAnimationFrame(() => {
+        jumpFrameRef.current = window.requestAnimationFrame(() => {
+          jumpFrameRef.current = null
+          highlightNode(jumpTarget.id)
+        })
+      })
     } else {
       // 延后一帧：确保点击引发的重渲染先提交、布局稳定后再滚。
       // 用几何偏移直接 scrollTo，不用 scrollIntoView——后者在 WebKit 里
       // 会和祖先容器的滚动锚定互相干扰，出现「第一下没反应」的抖动。
-      window.requestAnimationFrame(() => {
+      jumpFrameRef.current = window.requestAnimationFrame(() => {
+        jumpFrameRef.current = null
         const el = listRef.current
         const node = el?.querySelector<HTMLElement>(`[data-message-id="${jumpTarget.id}"]`)
         if (!el || !node) return
         const delta = node.getBoundingClientRect().top - el.getBoundingClientRect().top
         el.scrollTo({ top: Math.max(0, el.scrollTop + delta - 16), behavior: 'smooth' })
-        node.classList.add('msg--jump')
-        window.setTimeout(() => node.classList.remove('msg--jump'), 1600)
+        highlightNode(jumpTarget.id)
       })
     }
-  }, [jumpTarget, messageIds, virtualize, rowVirtualizer, controller])
+  }, [jumpTarget, messageIds, virtualize, rowVirtualizer, controller, scheduleTimer])
+
+  // 更早消息插入后补偿滚动位置：prepend 会让 scrollTop 保持原值，导致视口突然
+  // 跳到旧消息上；用事前记录的 scrollHeight 差补回原锚点，用户所见内容不跳动。
+  useEffect(() => {
+    const anchor = olderAnchorRef.current
+    if (!anchor) return
+    olderAnchorRef.current = null
+    const el = listRef.current
+    if (!el) return
+    const delta = el.scrollHeight - anchor.height
+    if (delta > 0) el.scrollTop = anchor.top + delta
+  }, [messageIds])
 
   // 全列表唯一一次滚动测量：同时驱动贴底状态与按钮显隐。之前按钮自带监听，
   // 每个 token 的自动滚动都会触发两次 scrollHeight 读取（强制同步布局）。
   const onScroll = useCallback(() => {
     const el = listRef.current
     if (!el) return
+    // 上滑到顶部附近时加载更早一页：首屏只取最近 200 条，长会话不再全量读入。
+    // loadingOlder 守卫防重复触发；prepend 后 scrollTop 自然落在新内容底部，
+    // 视口锚点由浏览器按内容高度差保持（非虚拟化）；虚拟化时 scrollToIndex
+    // 的锚点由行 key 保持，TanStack 会按新偏移重定位。
+    if (el.scrollTop < TOP_LOAD_THRESHOLD) {
+      const state = useChatStore.getState()
+      if (state.hasOlderMessages && !state.loadingOlder) {
+        olderAnchorRef.current = { height: el.scrollHeight, top: el.scrollTop }
+        void state.loadOlderMessages()
+      }
+    }
     const distance = el.scrollHeight - el.scrollTop - el.clientHeight
+    const scrollTop = el.scrollTop
+    const scrollingDown = scrollTop > lastScrollTopRef.current + 0.5
+    lastScrollTopRef.current = scrollTop
     if (pausedRef.current) {
-      // 用户主动离开底部后，只有真正滚到底才恢复跟随；80px 的宽松阈值会让
-      // 稍微上滑也被判成「贴底」，表现为自动滚动一直在把内容往下拽。
-      const atBottom = distance <= 2
-      pausedRef.current = !atBottom
-      stickRef.current = atBottom
+      // 用户主动离开底部后：往上滑保持锁定；一旦向下滚到距底 RESUME_THRESHOLD
+      // 内就恢复跟随，不必逐像素追上不断增高的流式正文。
+      if (shouldResumeFollow(distance, scrollingDown)) {
+        pausedRef.current = false
+        stickRef.current = true
+        controller.schedule()
+      } else {
+        stickRef.current = false
+      }
     } else {
       stickRef.current = distance < BOTTOM_THRESHOLD
     }
@@ -339,13 +435,18 @@ export function MessageList({
   const scrollButton = (
     <ScrollToBottomButton visible={showBottom} onClick={() => { controller.toBottom(); setShowBottom(false) }} />
   )
+  // 绝对定位在列表顶部，不占文档流、不影响虚拟化偏移与滚动锚点。
+  const olderHint = loadingOlder ? (
+    <div className="message-list__older" role="status">正在加载更早的消息…</div>
+  ) : null
 
   if (virtualize) {
     return (
       <>
         {summaryCard}
         <div className="message-list-frame">
-          <div className="message-list message-list--virtual" ref={listRef} onScroll={onScroll}>
+          {olderHint}
+          <div className="message-list message-list--virtual" ref={setListRef} onScroll={onScroll}>
             <div className="message-list__spacer" style={{ height: rowVirtualizer.getTotalSize(), position: 'relative' }}>
               {rowVirtualizer.getVirtualItems().map((row) => (
                 <div
@@ -371,7 +472,8 @@ export function MessageList({
     <>
       {summaryCard}
       <div className="message-list-frame">
-        <div className="message-list" ref={listRef} onScroll={onScroll}>
+        {olderHint}
+        <div className="message-list" ref={setListRef} onScroll={onScroll}>
           {messageIds.map((_, index) => bubble(index))}
         </div>
         {scrollButton}

@@ -2,6 +2,7 @@ import { useMemo, useRef, useState, type RefObject } from 'react'
 import { CopyIcon, DownloadIcon, FolderIcon, PencilIcon, PlusIcon, TrashIcon } from '../ui/icons'
 import { MenuItem, MenuLabel, MenuSeparator, Popover } from '../ui/Popover'
 import type { SessionRecord } from '../../lib/types'
+import { BaseButton } from "../ui/BaseButton"
 
 type View = 'root' | 'groups'
 
@@ -106,7 +107,7 @@ export function SessionContextMenu({
           <MenuItem
             icon={<FolderIcon size={14} />}
             label="移动到分组"
-            hint={currentGroup ?? '未分组'}
+            hint={currentGroup ?? '普通对话'}
             sub
             onClick={() => setView('groups')}
           />
@@ -124,7 +125,7 @@ export function SessionContextMenu({
         <>
           <MenuLabel>移动到分组</MenuLabel>
           <MenuItem
-            label="未分组"
+            label="普通对话"
             active={!currentGroup}
             onClick={() => { onMoveToGroup(null); close() }}
           />
@@ -151,7 +152,7 @@ export function SessionContextMenu({
                   if (event.key === 'Escape') { event.preventDefault(); setCreating(false) }
                 }}
               />
-              <button type="button" className="popover__create-confirm" onClick={createGroup}>创建</button>
+              <BaseButton type="button" className="popover__create-confirm" onClick={createGroup}>创建</BaseButton>
             </div>
           ) : (
             <MenuItem

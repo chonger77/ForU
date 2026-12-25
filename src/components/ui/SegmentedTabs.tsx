@@ -1,8 +1,9 @@
 import { motion } from 'motion/react'
-import { useId } from 'react'
+import { useId, useRef } from 'react'
 import { cn } from '../../lib/utils'
 import { AnimatedBadge } from '../../motion'
 import { springTab } from '../../motion/presets'
+import { BaseButton } from "./BaseButton"
 
 export type SegmentedBadgeTone = 'neutral' | 'accent' | 'success' | 'warning' | 'danger'
 export type SegmentedVariant = 'default' | 'subtle'
@@ -50,21 +51,44 @@ export function SegmentedTabs<K extends string = string>({
 }) {
   // 每个实例唯一的滑块标识，避免多 Tab 组件之间共享元素串台。
   const layoutId = `seg-thumb-${useId().replace(/[^\w-]/g, '')}`
+  const containerRef = useRef<HTMLDivElement>(null)
+
+  // roving tabindex：方向键在 tab 间移动焦点并选中（WAI-ARIA tablist 模式）。
+  const onKeyDown = (event: React.KeyboardEvent) => {
+    if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft' && event.key !== 'Home' && event.key !== 'End') return
+    const enabled = items.filter((item) => !item.disabled)
+    if (enabled.length === 0) return
+    event.preventDefault()
+    const current = enabled.findIndex((item) => item.key === value)
+    const next =
+      event.key === 'Home' ? 0
+      : event.key === 'End' ? enabled.length - 1
+      : event.key === 'ArrowRight' ? (current + 1) % enabled.length
+      : (current - 1 + enabled.length) % enabled.length
+    const target = enabled[next]
+    onChange(target.key)
+    containerRef.current
+      ?.querySelector<HTMLButtonElement>(`[data-seg-key="${target.key}"]`)
+      ?.focus()
+  }
 
   return (
     <div
+      ref={containerRef}
       className={cn('seg-tabs', `seg-tabs--${variant}`, `seg-tabs--${size}`, className)}
       role="tablist"
       aria-label={ariaLabel}
+      onKeyDown={onKeyDown}
     >
       {items.map((item) => {
         const active = item.key === value
         return (
-          <button
+          <BaseButton
             key={item.key}
             type="button"
             role="tab"
             aria-selected={active}
+            tabIndex={active ? 0 : -1}
             data-seg-key={item.key}
             className={cn('seg-tabs__item', active && 'seg-tabs__item--active')}
             disabled={item.disabled}
@@ -85,7 +109,7 @@ export function SegmentedTabs<K extends string = string>({
                 className={cn('seg-tabs__badge', item.badgeTone && `seg-tabs__badge--${item.badgeTone}`)}
               />
             ) : null}
-          </button>
+          </BaseButton>
         )
       })}
     </div>

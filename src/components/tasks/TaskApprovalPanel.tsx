@@ -14,7 +14,29 @@ import {
   mergeApprovalItems,
   splitApprovals,
 } from '../../lib/taskApproval'
+import { useSettingsStore } from '../../stores/settings'
 import { AlertIcon, CheckIcon, ClockIcon, WrenchIcon, XIcon } from '../ui/icons'
+import { ConfirmDialog } from '../ui/Dialog'
+import { BaseButton } from "../ui/BaseButton"
+
+/** 待审批倒计时：从请求时间起算，超时后端按拒绝处理；剩余 <30s 进入警告态。 */
+function ApprovalCountdown({ requestedAt }: { requestedAt: number }) {
+  const timeoutSecs = useSettingsStore((s) => s.settings.agentApprovalTimeoutSecs)
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    const id = window.setInterval(() => setNow(Date.now()), 1000)
+    return () => window.clearInterval(id)
+  }, [])
+  const remaining = Math.max(0, Math.ceil((requestedAt + timeoutSecs * 1000 - now) / 1000))
+  return (
+    <span
+      className={`task-approval__countdown${remaining < 30 ? ' task-approval__countdown--urgent' : ''}`}
+      title={`超时 ${timeoutSecs} 秒将按拒绝处理`}
+    >
+      <ClockIcon size={12} /> 剩余 {remaining}s
+    </span>
+  )
+}
 
 const PAGE_SIZE = 100
 
@@ -24,7 +46,7 @@ const DECISIONS: Array<{
   className: string
 }> = [
   { key: 'allow', label: '批准本次', className: 'task-approval__btn--allow' },
-  { key: 'allow_session', label: '本会话允许', className: 'task-approval__btn--allow' },
+  { key: 'allow_session', label: '本会话允许', className: 'task-approval__btn--relax' },
   { key: 'deny', label: '拒绝', className: 'task-approval__btn--deny' },
 ]
 
@@ -32,6 +54,7 @@ export interface TaskApprovalPanelViewProps {
   items: ApprovalRecord[]
   loading: boolean
   error: string | null
+  olderError?: string | null
   hasMore: boolean
   loadingOlder: boolean
   /** 正在处理决策的审批 id；非空时对应卡片展示加载态并禁用所有按钮（防重复点击）。 */
@@ -61,13 +84,14 @@ function ApprovalCard({
     <li className={`task-approval__card task-approval__card--${record.status}`}>
       <div className="task-approval__card-head">
         <div className="task-approval__card-title">
-          <WrenchIcon size={13} />
+          <WrenchIcon size={12} />
           <strong>{approvalToolLabel(record)}</strong>
           <span className={`task-approval__badge ${approvalStatusClass(record.status)}`}>
             {approvalStatusLabel(record.status)}
           </span>
         </div>
         <span className="muted mono">{approvalClock(record.requestedAt)}</span>
+        {!terminal ? <ApprovalCountdown requestedAt={record.requestedAt} /> : null}
       </div>
 
       <div className="task-approval__card-meta">
@@ -94,16 +118,19 @@ function ApprovalCard({
             <span className="task-approval__busy">处理中…</span>
           ) : (
             DECISIONS.map((d) => (
-              <button
+              <BaseButton
                 type="button"
                 key={d.key}
                 className={`task-approval__btn ${d.className}`}
                 disabled={busy}
+                title={d.key === 'allow_session'
+                  ? '放宽授权：本任务后续同类操作将不再逐次确认，请确认可信后再用'
+                  : undefined}
                 onClick={() => onDecide(record.approvalId, d.key)}
               >
-                {d.key === 'allow' ? <CheckIcon size={13} /> : d.key === 'deny' ? <XIcon size={13} /> : <ClockIcon size={13} />}
+                {d.key === 'allow' ? <CheckIcon size={12} /> : d.key === 'deny' ? <XIcon size={12} /> : <ClockIcon size={12} />}
                 {d.label}
-              </button>
+              </BaseButton>
             ))
           )}
         </div>
@@ -120,6 +147,7 @@ export function TaskApprovalPanelView({
   items,
   loading,
   error,
+  olderError,
   hasMore,
   loadingOlder,
   decidingId,
@@ -129,31 +157,23 @@ export function TaskApprovalPanelView({
   onRetry,
 }: TaskApprovalPanelViewProps) {
   const { pending, history } = useMemo(() => splitApprovals(items), [items])
+  const [confirmSession, setConfirmSession] = useState<ApprovalRecord | null>(null)
+  const handleDecide = (approvalId: string, decision: 'allow' | 'allow_session' | 'deny') => {
+    if (decision === 'allow_session') {
+      const record = items.find((item) => item.approvalId === approvalId) ?? null
+      setConfirmSession(record)
+      return
+    }
+    onDecide(approvalId, decision)
+  }
 
   if (loading && items.length === 0) {
     return (
       <section className="task-approval" aria-busy="true">
         <div className="task-approval__head">
-          <WrenchIcon size={13} />
+          <WrenchIcon size={12} />
           <strong>审批管理</strong>
           <span className="muted">加载中…</span>
-        </div>
-      </section>
-    )
-  }
-
-  if (error && items.length === 0) {
-    return (
-      <section className="task-approval">
-        <div className="task-approval__head">
-          <AlertIcon size={13} />
-          <strong>审批管理</strong>
-        </div>
-        <div className="task-approval__error">
-          <span>审批记录加载失败：{error}</span>
-          <button type="button" className="task-approval__retry" onClick={onRetry}>
-            重试
-          </button>
         </div>
       </section>
     )
@@ -162,7 +182,7 @@ export function TaskApprovalPanelView({
   return (
     <section className="task-approval">
       <div className="task-approval__head">
-        <WrenchIcon size={13} />
+        <WrenchIcon size={12} />
         <strong>审批管理</strong>
         {pending.length > 0 ? (
           <span className="task-approval__count">{pending.length} 项待处理</span>
@@ -171,14 +191,31 @@ export function TaskApprovalPanelView({
         )}
       </div>
 
+      {/* 错误横幅不依赖 items 是否为空：已有数据时翻页/刷新失败也必须可见。 */}
+      {error ? (
+        <div className="task-approval__error" role="alert">
+          <AlertIcon size={12} />
+          <span>审批记录加载失败：{error}</span>
+          <BaseButton type="button" className="task-approval__retry" onClick={onRetry}>
+            重试
+          </BaseButton>
+        </div>
+      ) : null}
+      {olderError ? (
+        <div className="task-approval__error" role="alert">
+          <AlertIcon size={12} />
+          <span>加载更早审批失败：{olderError}</span>
+        </div>
+      ) : null}
+
       {decisionError ? (
-        <div className="task-approval__error">
-          <AlertIcon size={13} />
+        <div className="task-approval__error" role="alert">
+          <AlertIcon size={12} />
           <span>决策失败：{decisionError}</span>
         </div>
       ) : null}
 
-      {items.length === 0 ? (
+      {items.length === 0 && !error ? (
         <div className="task-approval__empty muted">该任务还没有审批记录。</div>
       ) : (
         <>
@@ -191,7 +228,7 @@ export function TaskApprovalPanelView({
                     key={record.approvalId}
                     record={record}
                     busy={decidingId === record.approvalId}
-                    onDecide={onDecide}
+                    onDecide={handleDecide}
                   />
                 ))}
               </ul>
@@ -215,17 +252,34 @@ export function TaskApprovalPanelView({
           ) : null}
 
           {hasMore ? (
-            <button
+            <BaseButton
               type="button"
               className="task-approval__more"
               onClick={onLoadOlder}
               disabled={loadingOlder}
             >
               {loadingOlder ? '加载中…' : '加载更早的记录'}
-            </button>
+            </BaseButton>
           ) : null}
         </>
       )}
+
+      <ConfirmDialog
+        open={confirmSession !== null}
+        onOpenChange={(open) => { if (!open) setConfirmSession(null) }}
+        title="放宽为本会话允许？"
+        description={confirmSession
+          ? `将允许「${approvalToolLabel(confirmSession)}」在本任务会话内后续同类操作不再逐次询问。作用域仅限当前任务，但期间模型可执行多次写操作或命令，请确认本次请求可信。`
+          : ''}
+        confirmText="确认本会话允许"
+        destructive={false}
+        tone="warning"
+        onConfirm={async () => {
+          if (!confirmSession) return
+          onDecide(confirmSession.approvalId, 'allow_session')
+          setConfirmSession(null)
+        }}
+      />
     </section>
   )
 }
@@ -238,6 +292,7 @@ export function TaskApprovalPanel({ taskId }: { taskId: string }) {
   const [hasMore, setHasMore] = useState(false)
   const [cursor, setCursor] = useState<string | null>(null)
   const [loadingOlder, setLoadingOlder] = useState(false)
+  const [olderError, setOlderError] = useState<string | null>(null)
   const [decidingId, setDecidingId] = useState<string | null>(null)
   const [decisionError, setDecisionError] = useState<string | null>(null)
   const [reloadToken, setReloadToken] = useState(0)
@@ -259,6 +314,7 @@ export function TaskApprovalPanel({ taskId }: { taskId: string }) {
     let cancelled = false
     setItems([])
     setError(null)
+    setOlderError(null)
     setDecisionError(null)
     setHasMore(false)
     setCursor(null)
@@ -295,6 +351,7 @@ export function TaskApprovalPanel({ taskId }: { taskId: string }) {
   const loadOlder = useCallback(async () => {
     if (!cursor || loadingOlder) return
     setLoadingOlder(true)
+    setOlderError(null)
     try {
       const page = await ipc.taskApprovalList(taskId, null, null, PAGE_SIZE, cursor)
       setItems((prev) => {
@@ -304,7 +361,7 @@ export function TaskApprovalPanel({ taskId }: { taskId: string }) {
       setHasMore(page.hasMore)
       setCursor(page.nextCursor ?? null)
     } catch (err) {
-      setError(errorMessage(err))
+      setOlderError(errorMessage(err))
     } finally {
       setLoadingOlder(false)
     }
@@ -336,6 +393,7 @@ export function TaskApprovalPanel({ taskId }: { taskId: string }) {
       items={items}
       loading={loading}
       error={error}
+      olderError={olderError}
       hasMore={hasMore}
       loadingOlder={loadingOlder}
       decidingId={decidingId}

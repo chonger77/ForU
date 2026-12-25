@@ -8,6 +8,7 @@ import type {
   CheckpointMeta,
 } from '../../lib/types'
 import { ArrowRightIcon, ChevronRightIcon, RefreshIcon, XIcon } from '../ui/icons'
+import { BaseButton } from "../ui/BaseButton"
 
 const WORKING = 'working'
 
@@ -201,9 +202,9 @@ export function CheckpointDiffView({
         <span className="cp-diff__head-hint">对比两个快照，或快照与当前工作区</span>
         <span className="cp-diff__spacer" />
         {onClose ? (
-          <button type="button" className="panel-link" onClick={onClose} title="收起对比">
+          <BaseButton type="button" className="panel-link" onClick={onClose} title="收起对比">
             <XIcon size={12} />
-          </button>
+          </BaseButton>
         ) : null}
       </header>
 
@@ -236,20 +237,20 @@ export function CheckpointDiffView({
       </div>
 
       <div className="cp-diff__toolbar">
-        <button
+        <BaseButton
           type="button"
           className={`cp-diff__mode${mode === 'unified' ? ' cp-diff__mode--active' : ''}`}
           onClick={() => setMode('unified')}
         >
           统一
-        </button>
-        <button
+        </BaseButton>
+        <BaseButton
           type="button"
           className={`cp-diff__mode${mode === 'split' ? ' cp-diff__mode--active' : ''}`}
           onClick={() => setMode('split')}
         >
           并排
-        </button>
+        </BaseButton>
         <label className="cp-diff__compact">
           <input
             type="checkbox"
@@ -259,15 +260,15 @@ export function CheckpointDiffView({
           只看改动行
         </label>
         <span className="cp-diff__spacer" />
-        <button type="button" className="panel-link" disabled={loading} onClick={() => load()}>
+        <BaseButton type="button" className="panel-link" disabled={loading} onClick={() => load()}>
           <RefreshIcon size={12} className={loading ? 'spin' : undefined} />
-        </button>
+        </BaseButton>
       </div>
 
       {same ? (
         <div className="cp-diff__empty">起点和终点相同，请选择两个不同的状态。</div>
       ) : error ? (
-        <div className="cp-diff__error">对比失败：{error}</div>
+        <div className="cp-diff__error" role="alert">对比失败：{error}</div>
       ) : !data ? (
         <div className="cp-diff__empty">正在计算差异…</div>
       ) : data.files.length === 0 ? (
@@ -276,7 +277,7 @@ export function CheckpointDiffView({
         <>
           <div className="cp-diff__summary">
             <span>{data.fromLabel}</span>
-            <ArrowRightIcon size={11} />
+            <ArrowRightIcon size={12} />
             <span>{data.toLabel}</span>
             <span className="cp-diff__spacer" />
             <span>{data.fileCount} 文件</span>
@@ -291,14 +292,14 @@ export function CheckpointDiffView({
               const isCollapsed = collapsed.has(file.path)
               return (
                 <section className="cp-diff__file" key={file.path}>
-                  <button
+                  <BaseButton
                     type="button"
                     className="cp-diff__filehead"
                     onClick={() => toggleFile(file.path)}
                     title={isCollapsed ? '展开文件' : '收起文件'}
                   >
                     <ChevronRightIcon
-                      size={11}
+                      size={12}
                       className={isCollapsed ? undefined : 'spin-180'}
                     />
                     <span className={`cp-diff__filekind cp-diff__filekind--${file.kind}`}>
@@ -307,7 +308,7 @@ export function CheckpointDiffView({
                     <span className="cp-diff__path" title={file.path}>{file.path}</span>
                     {file.added > 0 ? <span className="commit-check__add">+{file.added}</span> : null}
                     {file.removed > 0 ? <span className="commit-check__del">−{file.removed}</span> : null}
-                  </button>
+                  </BaseButton>
                   {!isCollapsed ? (
                     <>
                       {file.note ? <div className="cp-diff__note">{file.note}</div> : null}

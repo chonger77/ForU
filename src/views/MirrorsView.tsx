@@ -35,6 +35,7 @@ import { Badge, Button, EmptyState } from '../components/ui/primitives'
 import { PageFrame } from '../components/layout/PageFrame'
 import { Switch } from '../components/ui/Switch'
 import { ConfirmDialog } from '../components/ui/Dialog'
+import { BaseButton } from "../components/ui/BaseButton"
 
 const CATEGORY_ORDER = ['homebrew', 'github', 'python', 'node', 'rust', 'go', 'huggingface'] as const
 
@@ -74,11 +75,14 @@ function formatApplied(raw: string): string {
   return Number.isNaN(date.getTime()) ? raw : date.toLocaleString('zh-CN', { hour12: false, month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
 }
 
-/** 说明文字收进 title tooltip，行内只留标签，保持紧凑密度。 */
+/** 高级开关的说明直接可见：tooltip 对触摸/键盘用户不可达，容易误开写 ~/.zshrc 等选项。 */
 function ToggleRow({ label, desc, checked, onChange }: { label: string; desc?: string; checked: boolean; onChange: (v: boolean) => void }) {
   return (
-    <div className="mx-toggle" title={desc}>
-      <span className="mx-toggle__label">{label}</span>
+    <div className="mx-toggle">
+      <span className="mx-toggle__main">
+        <span className="mx-toggle__label">{label}</span>
+        {desc ? <span className="mx-toggle__desc">{desc}</span> : null}
+      </span>
       <Switch label={label} checked={checked} onCheckedChange={onChange} />
     </div>
   )
@@ -126,7 +130,7 @@ export function MirrorsView() {
   const [showPreview, setShowPreview] = useState(false)
   const [showConflicts, setShowConflicts] = useState(false)
   const [cleanDownloads, setCleanDownloads] = useState(false)
-  const [confirm, setConfirm] = useState<{ kind: 'official' | 'restore' | 'clean' } | null>(null)
+  const [confirm, setConfirm] = useState<{ kind: 'official' | 'restore' | 'clean' | 'full' } | null>(null)
   const [planSignature, setPlanSignature] = useState('')
   const [planPending, setPlanPending] = useState(false)
   const loadedRef = useRef(false)
@@ -175,14 +179,21 @@ export function MirrorsView() {
   const appliedSignature = useMemo(() => status ? configSignature(status.config) : '', [status])
   const dirty = !!config && !!status && signature !== appliedSignature
   const setViewGuard = useUiStore((s) => s.setViewGuard)
+  const setView = useUiStore((s) => s.setView)
+  const [leaveOpen, setLeaveOpen] = useState(false)
+  const [pendingLeaveView, setPendingLeaveView] = useState<Parameters<typeof setView>[0] | null>(null)
 
   useEffect(() => {
     if (!dirty) {
       setViewGuard(null)
       return
     }
-    const confirmLeave = () => window.confirm('还有未应用的网络配置更改，确定要离开吗？')
-    setViewGuard(confirmLeave)
+    // 有未应用更改时拦截切视图，用应用内确认框替代阻塞式 window.confirm。
+    setViewGuard((view) => {
+      setPendingLeaveView(view)
+      setLeaveOpen(true)
+      return false
+    })
     const beforeUnload = (event: BeforeUnloadEvent) => {
       event.preventDefault()
       event.returnValue = ''
@@ -293,7 +304,9 @@ export function MirrorsView() {
         toast('info', '配置已生效，但状态刷新失败，请稍后重试')
       }
       const failed = result.actions.filter((action) => action.status === 'failed')
-      if (failed.length) toast('error', `${label}部分失败：${failed[0].detail}`)
+      if (failed.length) {
+        toast('error', `${label}部分失败（${failed.length}/${result.actions.length}）：${failed[0].detail}${failed.length > 1 ? ` 等 ${failed.length} 项` : ''}`)
+      }
       else toast('success', `${label}已生效，新开终端窗口即可使用`)
       setConfirm(null)
     } catch (error) {
@@ -305,8 +318,12 @@ export function MirrorsView() {
 
   const runProbe = async (urls: string[]) => {
     if (busy) return
-    const unique = [...new Set(urls.filter(Boolean))].slice(0, 24)
-    if (unique.length === 0) return
+    const all = [...new Set(urls.filter(Boolean))]
+    if (all.length === 0) return
+    const unique = all.slice(0, 24)
+    if (all.length > unique.length) {
+      toast('info', `镜像较多，本次只测速前 ${unique.length} 个（共 ${all.length} 个）`)
+    }
     setBusy('probe')
     setProbing(true)
     try {
@@ -420,7 +437,7 @@ export function MirrorsView() {
     return (
       <PageFrame title="网络与换源" desc="GitHub 加速与开发工具国内源统一管理，只写入托管区块，随时可回滚。">
         <EmptyState
-          icon={<GlobeIcon size={22} />}
+          icon={<GlobeIcon size={20} />}
           title="暂时无法读取网络配置"
           description={loadError || '请稍后重试。已有配置不会被修改。'}
           action={<Button variant="primary" loading={loading} onClick={() => void loadBootstrap()}><RefreshIcon size={14} /> 重新加载</Button>}
@@ -435,7 +452,7 @@ export function MirrorsView() {
       desc="GitHub 加速与开发工具国内源统一管理，只写入托管区块，随时可回滚。"
       actions={
         <>
-          <Button variant="primary" loading={busy === 'full'} disabled={blocked} onClick={() => void applyWith(recommendedConfig(config), '一键全量配置')}>
+          <Button variant="primary" loading={busy === 'full'} disabled={blocked} onClick={() => setConfirm({ kind: 'full' })}>
             <ZapIcon size={14} /> 一键全量配置
           </Button>
           <Button variant="outline" disabled={blocked} onClick={() => setConfirm({ kind: 'official' })}>恢复官方源</Button>
@@ -445,22 +462,22 @@ export function MirrorsView() {
 
         <div className="mx-overview" aria-label="当前状态">
           <div className="mx-overview__card">
-            <span className="mx-overview__ico"><GlobeIcon size={15} /></span>
+            <span className="mx-overview__ico"><GlobeIcon size={14} /></span>
             <span className="mx-overview__key">GitHub 加速</span>
             <strong className={githubOn ? 'is-on' : ''}>{githubOn ? presetLabel('github') : '未启用'}</strong>
           </div>
           <div className="mx-overview__card">
-            <span className="mx-overview__ico"><ServerIcon size={15} /></span>
+            <span className="mx-overview__ico"><ServerIcon size={14} /></span>
             <span className="mx-overview__key">国内源已配置</span>
             <strong>{configuredCount} <small>/ 7</small></strong>
           </div>
           <div className="mx-overview__card">
-            <span className="mx-overview__ico"><BoxIcon size={15} /></span>
+            <span className="mx-overview__ico"><BoxIcon size={14} /></span>
             <span className="mx-overview__key">Homebrew</span>
             <strong>{status.brewInstalled ? (brewOn ? presetLabel('homebrew') : '官方源') : '未检测到'}</strong>
           </div>
           <div className="mx-overview__card">
-            <span className="mx-overview__ico"><ClockIcon size={15} /></span>
+            <span className="mx-overview__ico"><ClockIcon size={14} /></span>
             <span className="mx-overview__key">最近应用</span>
             <strong>{formatApplied(status.appliedAt)}</strong>
           </div>
@@ -485,7 +502,7 @@ export function MirrorsView() {
         <section className="mx-panel mx-panel--gh">
           <div className="mx-panel__head">
             <div className="mx-panel__title">
-              <span className="mx-panel__ico"><GlobeIcon size={15} /></span>
+              <span className="mx-panel__ico"><GlobeIcon size={14} /></span>
               <div>
                 <h2>GitHub 加速</h2>
                 <p>粘贴链接，走当前网关加速打开仓库、Release 与 Raw 文件。</p>
@@ -501,17 +518,17 @@ export function MirrorsView() {
                 onKeyDown={(event) => { if (event.key === 'Enter' && accelerated) openExternal(accelerated) }} />
             </div>
             <Button variant="primary" disabled={!accelerated || blocked} onClick={() => openExternal(accelerated)}>加速打开</Button>
-            <button type="button" className="mx-icon-btn" title="复制加速链接" aria-label="复制加速链接" disabled={!accelerated || blocked}
+            <BaseButton type="button" className="mx-icon-btn" title="复制加速链接" aria-label="复制加速链接" disabled={!accelerated || blocked}
               onClick={() => accelerated && void navigator.clipboard.writeText(accelerated).then(() => toast('success', '加速链接已复制')).catch(() => toast('error', '复制失败，请手动复制'))}>
               <CopyIcon size={14} />
-            </button>
+            </BaseButton>
           </div>
           {ghInput && accelerated ? (
             <div className="mx-gh__result"><span>加速地址</span><code title={accelerated}>{accelerated}</code></div>
           ) : ghInput && githubHomeInput ? (
-            <div className="mx-gh__error"><AlertIcon size={13} /> 网关不代理 GitHub 首页，请粘贴仓库 / Release / Raw 链接，或点「官网直连」。</div>
+            <div className="mx-gh__error" role="alert"><AlertIcon size={12} /> 网关不代理 GitHub 首页，请粘贴仓库 / Release / Raw 链接，或点「官网直连」。</div>
           ) : ghInput ? (
-            <div className="mx-gh__error"><AlertIcon size={13} /> 这不是 GitHub 链接，仅支持 github.com / raw / gist。</div>
+            <div className="mx-gh__error" role="alert"><AlertIcon size={12} /> 这不是 GitHub 链接，仅支持 github.com / raw / gist。</div>
           ) : (
             <div className="mx-gh__empty">支持仓库 / Release / Raw，也可输入 <code>octocat/Hello-World</code>。</div>
           )}
@@ -528,30 +545,30 @@ export function MirrorsView() {
               ) : null}
             </div>
             <div className="mx-gh__gateway-actions">
-              <Button size="sm" variant="outline" loading={busy === 'probe'} disabled={blocked || !githubProbeUrl} onClick={() => void runProbe([githubProbeUrl])}><ActivityIcon size={13} /> 测速</Button>
-              <Button size="sm" variant="outline" loading={busy === 'autoGithub'} disabled={blocked} onClick={() => void autoPickGithub()}><ZapIcon size={13} /> 自动优选</Button>
+              <Button size="sm" variant="outline" loading={busy === 'probe'} disabled={blocked || !githubProbeUrl} onClick={() => void runProbe([githubProbeUrl])}><ActivityIcon size={12} /> 测速</Button>
+              <Button size="sm" variant="outline" loading={busy === 'autoGithub'} disabled={blocked} onClick={() => void autoPickGithub()}><ZapIcon size={12} /> 自动优选</Button>
               {config.github !== status.config.github ? <Badge tone="warning">未应用</Badge> : null}
             </div>
           </div>
           <div className="mx-gh__links">
             <span>常用</span>
-            <button type="button" onClick={() => openExternal(accelerateGithubUrl('https://github.com/octocat/Hello-World', githubPrefix) ?? 'https://github.com/octocat/Hello-World')}>示例仓库</button>
-            <button type="button" onClick={() => openExternal(accelerateGithubUrl('https://raw.githubusercontent.com/octocat/Hello-World/master/README', githubPrefix) ?? '')}>Raw 示例</button>
-            <button type="button" onClick={() => openExternal(accelerateGithubUrl('https://github.com/octocat/Hello-World/releases', githubPrefix) ?? '')}>Release 示例</button>
-            <button type="button" onClick={() => openExternal('https://github.com')}>官网直连</button>
+            <BaseButton type="button" onClick={() => openExternal(accelerateGithubUrl('https://github.com/octocat/Hello-World', githubPrefix) ?? 'https://github.com/octocat/Hello-World')}>示例仓库</BaseButton>
+            <BaseButton type="button" onClick={() => openExternal(accelerateGithubUrl('https://raw.githubusercontent.com/octocat/Hello-World/master/README', githubPrefix) ?? '')}>Raw 示例</BaseButton>
+            <BaseButton type="button" onClick={() => openExternal(accelerateGithubUrl('https://github.com/octocat/Hello-World/releases', githubPrefix) ?? '')}>Release 示例</BaseButton>
+            <BaseButton type="button" onClick={() => openExternal('https://github.com')}>官网直连</BaseButton>
           </div>
         </section>
 
         <section className="mx-panel mx-panel--srcs">
           <div className="mx-panel__head">
             <div className="mx-panel__title">
-              <span className="mx-panel__ico"><ServerIcon size={15} /></span>
+              <span className="mx-panel__ico"><ServerIcon size={14} /></span>
               <div>
                 <h2>国内源</h2>
                 <p>为各开发工具选择国内镜像，配置只写入托管区块。</p>
               </div>
             </div>
-            <Button size="sm" variant="ghost" loading={busy === 'probe'} disabled={blocked} onClick={() => void runProbe(catalog.presets.map((preset) => preset.probe))}><ActivityIcon size={13} /> 测速全部</Button>
+            <Button size="sm" variant="ghost" loading={busy === 'probe'} disabled={blocked} onClick={() => void runProbe(catalog.presets.map((preset) => preset.probe))}><ActivityIcon size={12} /> 测速全部</Button>
           </div>
           <div className="mx-srcs">
             {catalog.categories.filter((category) => category.id !== 'github').map((category) => {
@@ -576,7 +593,7 @@ export function MirrorsView() {
                       {probe ? (probe.ok ? `${probe.latencyMs}ms` : '不可达') : busy === 'probe' && probing && preset ? '…' : ''}
                     </span>
                     {preset ? (
-                      <button type="button" className="mx-icon-btn" title={`测速 ${category.label}`} aria-label={`测速 ${category.label}`} disabled={blocked} onClick={() => void runProbe([preset.probe])}><WrenchIcon size={13} /></button>
+                      <BaseButton type="button" className="mx-icon-btn" title={`测速 ${category.label}`} aria-label={`测速 ${category.label}`} disabled={blocked} onClick={() => void runProbe([preset.probe])}><ActivityIcon size={12} /></BaseButton>
                     ) : <span className="mx-src__slot" aria-hidden="true" />}
                   </div>
                   {id === 'custom' ? (
@@ -592,7 +609,7 @@ export function MirrorsView() {
         <section className="mx-panel mx-panel--cache">
           <div className="mx-panel__head">
             <div className="mx-panel__title">
-              <span className="mx-panel__ico"><TrashIcon size={15} /></span>
+              <span className="mx-panel__ico"><TrashIcon size={14} /></span>
               <div>
                 <h2>Homebrew 缓存</h2>
                 <p>清理过期缓存可释放磁盘空间，下载残留会先移到废纸篓。</p>
@@ -608,17 +625,17 @@ export function MirrorsView() {
                 setBusy('cache')
                 void ipc.mirrorCacheScan().then((next) => { setCache(next); setCacheError('') }).catch((error) => setCacheError(errorMessage(error))).finally(() => setBusy(''))
               }}><RefreshIcon size={12} /> 刷新</Button>
-              <Button size="sm" variant="danger" disabled={!cache?.exists || blocked} onClick={() => setConfirm({ kind: 'clean' })}><TrashIcon size={13} /> 清理缓存</Button>
+              <Button size="sm" variant="danger" disabled={!cache?.exists || blocked} onClick={() => setConfirm({ kind: 'clean' })}><TrashIcon size={12} /> 清理缓存</Button>
             </span>
           </div>
           <ToggleRow label="同时清理下载残留" desc="移到废纸篓，可恢复；仅清理 Homebrew 判定过期的缓存。" checked={cleanDownloads} onChange={setCleanDownloads} />
         </section>
 
         <section className="mx-advanced">
-          <button type="button" className="mx-advanced__toggle" onClick={() => setAdvancedOpen((value) => !value)} aria-expanded={advancedOpen}>
+          <BaseButton type="button" className="mx-advanced__toggle" onClick={() => setAdvancedOpen((value) => !value)} aria-expanded={advancedOpen}>
             <span><WrenchIcon size={14} /> 高级设置</span>
             <ChevronRightIcon size={14} className={advancedOpen ? 'is-open' : ''} />
-          </button>
+          </BaseButton>
           {advancedOpen ? (
             <div className="mx-advanced__body">
               <div className="mx-advanced__group">
@@ -645,24 +662,23 @@ export function MirrorsView() {
               </div>
               {plan?.conflicts.length ? (
                 <div className="mx-advanced__group">
-                  <button type="button" className="mx-conflict__toggle" onClick={() => setShowConflicts((value) => !value)}>
+                  <BaseButton type="button" className="mx-conflict__toggle" onClick={() => setShowConflicts((value) => !value)}>
                     <AlertIcon size={14} /> 检测到 {plan.conflicts.length} 项已手动配置，应用后由托管区块接管（原值已备份）
-                    <ChevronRightIcon size={13} className={showConflicts ? 'is-open' : ''} />
-                  </button>
+                    <ChevronRightIcon size={12} className={showConflicts ? 'is-open' : ''} />
+                  </BaseButton>
                   {showConflicts ? <ul className="mx-conflict__list">{plan.conflicts.map((item) => <li key={item}>{item}</li>)}</ul> : null}
                 </div>
               ) : null}
               <div className="mx-advanced__group">
-                <button type="button" className="mx-preview__toggle" onClick={() => setShowPreview((value) => !value)}>
-                  <ChevronRightIcon size={13} className={showPreview ? 'is-open' : ''} /> 查看将要执行的命令（{plan?.envLines.length ?? 0} 项环境变量）
-                </button>
+                <BaseButton type="button" className="mx-preview__toggle" onClick={() => setShowPreview((value) => !value)}>
+                  <ChevronRightIcon size={12} className={showPreview ? 'is-open' : ''} /> 查看将要执行的命令（{plan?.envLines.length ?? 0} 项环境变量）
+                </BaseButton>
                 {showPreview ? <pre className="mx-preview__code">{planStale || planPending ? '正在生成最新计划…' : plan?.preview ?? '展开高级设置后自动生成'}</pre> : null}
               </div>
               <div className="mx-advanced__actions">
                 <Button variant="primary" size="sm" loading={busy === 'apply'} disabled={!dirty || blocked} onClick={() => void applyWith(config, '应用更改')}>应用更改</Button>
-                <Button size="sm" disabled={!plan || planStale || planPending || blocked} onClick={() => void exportScript()}><DownloadIcon size={13} /> 导出脚本</Button>
-                <Button size="sm" disabled={blocked} onClick={() => setConfirm({ kind: 'official' })}>恢复官方源</Button>
-                <Button size="sm" disabled={blocked} onClick={() => setConfirm({ kind: 'restore' })}><RefreshIcon size={13} /> 回滚上次</Button>
+                <Button size="sm" disabled={!plan || planStale || planPending || blocked} onClick={() => void exportScript()}><DownloadIcon size={12} /> 导出脚本</Button>
+                <Button size="sm" disabled={blocked} onClick={() => setConfirm({ kind: 'restore' })}><RefreshIcon size={12} /> 回滚上次</Button>
               </div>
             </div>
           ) : null}
@@ -688,18 +704,41 @@ export function MirrorsView() {
           </section>
         ) : null}
 
-        <div className="mx-footnote"><InfoIcon size={13} /> 配置只写入托管区块并自动备份；加速网关是第三方公益服务，请勿用于登录账号或传输敏感信息。</div>
+        <div className="mx-footnote"><InfoIcon size={12} /> 配置只写入托管区块并自动备份；加速网关是第三方公益服务，请勿用于登录账号或传输敏感信息。</div>
 
+      <ConfirmDialog open={confirm?.kind === 'full'} onOpenChange={(open) => { if (!open) setConfirm(null) }}
+        title="一键全量配置" description="将把推荐配置写入 Shell（~/.zshrc）、Git 与 Homebrew 远端，并备份现有配置。随时可回滚或恢复官方源。"
+        confirmText="确认应用" destructive={false} tone="info" onConfirm={() => applyWith(recommendedConfig(config), '一键全量配置')} />
       <ConfirmDialog open={confirm?.kind === 'official'} onOpenChange={(open) => { if (!open) setConfirm(null) }}
         title="恢复官方源" description="移除写入的 Shell / Git / Homebrew 配置，恢复直连。备份会保留，可随时重新应用。"
-        confirmText="确认恢复" destructive onConfirm={() => void applyWith(officialConfig(config), '恢复官方源')} />
+        confirmText="确认恢复" destructive onConfirm={() => applyWith(officialConfig(config), '恢复官方源')} />
       <ConfirmDialog open={confirm?.kind === 'restore'} onOpenChange={(open) => { if (!open) setConfirm(null) }}
         title="回滚上次配置" description="移除托管区块，并恢复上次应用时的 Shell、Git 与 Homebrew 远端。"
-        confirmText="确认回滚" destructive onConfirm={() => void doRestore()} />
+        confirmText="确认回滚" destructive onConfirm={() => doRestore()} />
       <ConfirmDialog open={confirm?.kind === 'clean'} onOpenChange={(open) => { if (!open) setConfirm(null) }}
         title="清理 Homebrew 缓存"
         description={cleanDownloads ? `执行 brew cleanup --prune=all，并把 ${cache?.path ?? '缓存目录'}/downloads 移到废纸篓（可恢复）。` : '执行 brew cleanup --prune=all，只清理过期缓存，不触碰下载缓存。'}
-        confirmText="确认清理" destructive onConfirm={() => void doClean()} />
+        confirmText="确认清理" destructive onConfirm={() => doClean()} />
+      <ConfirmDialog
+        open={leaveOpen}
+        onOpenChange={(open) => {
+          setLeaveOpen(open)
+          if (!open) setPendingLeaveView(null)
+        }}
+        title="放弃未应用的网络配置？"
+        description="当前修改尚未保存，离开后这些更改将丢失。"
+        confirmText="放弃并离开"
+        tone="warning"
+        onConfirm={async () => {
+          setLeaveOpen(false)
+          const target = pendingLeaveView
+          setPendingLeaveView(null)
+          // 先撤销未应用修改并解除守卫，再执行跳转，避免守卫再次拦截。
+          if (status) setConfig(status.config)
+          setViewGuard(null)
+          if (target) setView(target)
+        }}
+      />
     </PageFrame>
   )
 }

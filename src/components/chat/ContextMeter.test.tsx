@@ -12,6 +12,7 @@ type Seg = { label: string; tokens: number }
 
 const mocks = vi.hoisted(() => ({
   state: {
+    currentId: 'test-session',
     promptTokens: null as number | null,
     cachedTokens: null as number | null,
     contextTrend: [] as number[],
@@ -35,6 +36,9 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock('../../stores/chat', () => ({
   useChatStore: (selector: (s: typeof mocks.state) => unknown) => selector(mocks.state),
+  COMPRESS_MIN_MESSAGES: 8,
+  selectCanCompress: (s: typeof mocks.state) =>
+    !!s.currentId && !s.streaming && !s.compressing && s.messages.length >= 8,
 }))
 vi.mock('../../stores/models', () => ({
   useModelsStore: (selector: (s: { engine: { activeCtx: number; ctxLimit: number } }) => unknown) =>

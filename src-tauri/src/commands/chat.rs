@@ -18,7 +18,7 @@ use tauri::{AppHandle, Emitter, State};
 
 use crate::constants::{
     ENGINE_READY_POLL_MS, HISTORY_MESSAGES_LIMIT, IPC_THROTTLE_MS, MAX_MESSAGE_CHARS,
-    MLX_DEFAULT_MAX_TOKENS, RAG_TOP_K,
+    MLX_DEFAULT_MAX_TOKENS, RAG_TOP_K, STREAM_RETRY_BASE_MS, STREAM_RETRY_MAX,
 };
 use crate::engine::adapter::{
     cancellable, stream_is_corrupted, CancelToken, ChatDone, ChatMessage, ChatReq, Delta,
@@ -725,6 +725,12 @@ impl SinkState {
 
     fn take_all(&mut self) -> (String, String) {
         (std::mem::take(&mut self.pending_text), std::mem::take(&mut self.pending_thinking))
+    }
+
+    /// 是否已收到过任何 token（含思考）。流式重试只允许在未输出时进行：
+    /// 一旦推过内容，重复请求会让前端收到两段正文。
+    fn has_output(&self) -> bool {
+        self.first_delta_at.is_some()
     }
 
     /// 非流式重试成功后，用干净文本覆盖已推送/待推送的乱码内容。
@@ -2885,6 +2891,50 @@ fn is_transient_tool_error(result: &Value) -> bool {
         "os error 35",
     ];
     NEEDLES.iter().any(|needle| lower.contains(needle))
+}
+
+/// 流式推理失败是否值得自动重试一次：只针对「未输出任何 token」时的瞬时故障
+/// （连接被拒绝、HTTP 5xx、超时），参数类错误（400 / 上下文超限 / 模型不存在）
+/// 重试毫无意义。取消与 TaskBusy 绝不重试。
+///
+/// 适配器层把 reqwest / 状态码错误翻译成中文 `AppError::Engine(String)`，
+/// 这里只能按消息特征判定；消息里保留了 HTTP 状态码与连接类关键词，
+/// 判定与 `is_transient_tool_error` 同风格。
+fn is_retryable_engine_error(err: &AppError) -> bool {
+    let AppError::Engine(message) = err else {
+        return false;
+    };
+    let lower = message.to_ascii_lowercase();
+    // 明确的瞬时故障信号。
+    const TRANSIENT: &[&str] = &[
+        "连接失败",
+        "连接超时",
+        "connection refused",
+        "tcp connect error",
+        "connection reset",
+        "connection aborted",
+        "timed out",
+        "timeout",
+        "流式响应超时",
+        "http 500",
+        "http 502",
+        "http 503",
+        "http 504",
+        "http 429",
+        "服务不可用",
+        "too many requests",
+    ];
+    if TRANSIENT.iter().any(|needle| lower.contains(needle)) {
+        return true;
+    }
+    // 5xx 状态码兜底：`返回 5xx` / `HTTP 5xx` / `状态 5xx` 等表述。
+    // 400/404/422 等客户端错误不重试。
+    for code in ["500", "502", "503", "504"] {
+        if lower.contains(&format!("http {code}")) || lower.contains(&format!("返回 {code}")) {
+            return true;
+        }
+    }
+    false
 }
 
 /// 递归归一化 JSON：对象按键排序、数组保序，确保语义相同的参数得到相同签名。
@@ -7633,10 +7683,52 @@ pub async fn chat_send(
                         message: "前面的回复仍在生成，正在排队…".into(),
                     });
                 }
-                let _infer_guard = state.engine.acquire_chat().await;
-                adapter
-                    .chat_stream(&request, &mut delta_sink, &cancel_token)
-                    .await?
+                // 瞬时故障自动重试：引擎偶发连接拒绝 / 5xx / 超时时，未输出任何
+                // token 的轮次可以安全重发（前端尚未看到内容，不会重复正文）。
+                // 已输出过 token、用户取消、参数类错误一律不重试，直接上抛。
+                let mut attempt: u32 = 0;
+                loop {
+                    let _infer_guard = state.engine.acquire_chat().await;
+                    match adapter
+                        .chat_stream(&request, &mut delta_sink, &cancel_token)
+                        .await
+                    {
+                        Ok(done) => break done,
+                        Err(err) => {
+                            let produced = sink
+                                .lock()
+                                .map(|state| state.has_output())
+                                .unwrap_or(true);
+                            if produced
+                                || attempt >= STREAM_RETRY_MAX
+                                || !is_retryable_engine_error(&err)
+                                || cancel_token.is_cancelled()
+                            {
+                                return Err(err);
+                            }
+                            attempt += 1;
+                            let backoff_ms = STREAM_RETRY_BASE_MS << (attempt - 1);
+                            log::warn!(
+                                "流式推理瞬时失败，{}ms 后第 {}/{} 次重试: {err}",
+                                backoff_ms,
+                                attempt,
+                                STREAM_RETRY_MAX
+                            );
+                            let _ = on_event.send(ChatEvent::Notice {
+                                meta: event_meta.clone(),
+                                message: format!("连接波动，正在自动重试（{attempt}/{STREAM_RETRY_MAX}）…"),
+                            });
+                            // 退避期间响应取消：用户点停止不应再等满退避时长。
+                            let mut cancel_rx = cancel_token.subscribe();
+                            tokio::select! {
+                                _ = cancel_rx.changed() => {
+                                    return Err(AppError::Cancelled);
+                                }
+                                _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                            }
+                        }
+                    }
+                }
             };
             // byte-level BPE 模型（典型：GPT-2）逐 token 流式输出时，服务端可能在
             // 单个 token 内就对半个 UTF-8 做 lossy 解码，客户端收到的是已成型的
@@ -9247,13 +9339,47 @@ async fn save_assistant(
 
 #[cfg(test)]
 mod tests {
-    use super::{add_usage, agent_tool_defs, build_compression_transcript, calls_mutate_workspace, allowed_tool_names, approval_category, approval_payload, builtin_allowed_names, builtin_results_payload, builtin_tool_prompt, build_rag_block, build_system_prompt, build_workspace_refs_block, clean_generated_title, count_round_failures, detect_tool_stall, eval_arithmetic, exec_tool, execute_tools, failure_streak_hint, format_number, has_tool_calls, history_images_for_message, is_fs_tool, is_read_only_tool, merge_workspace_refs,
+    use super::{add_usage, agent_tool_defs, build_compression_transcript, calls_mutate_workspace, allowed_tool_names, approval_category, approval_payload, builtin_allowed_names, builtin_results_payload, builtin_tool_prompt, build_rag_block, build_system_prompt, build_workspace_refs_block, clean_generated_title, count_round_failures, detect_tool_stall, eval_arithmetic, exec_tool, execute_tools, failure_streak_hint, format_number, has_tool_calls, history_images_for_message, is_fs_tool, is_read_only_tool, is_retryable_engine_error, merge_workspace_refs,
     build_inferred_records, build_precise_record, capture_states_sync, needs_inference, precise_targets, PreciseTarget, needs_tool_intent_nudge, normalize_json_for_signature, normalize_tool_name, parse_builtin_tool_calls, parse_ref_range, parse_tool_arguments, plan_block, record_tool_finished, record_tool_started, repair_json_loose, response_is_corrupted, restore_tool_context, restore_tool_rounds, sanitize_history_text, select_history_images, subagent_tool_defs, tool_call_target, tool_defs, tool_args_example, tool_display_label, tool_results_for_storage, tool_round_signature, trim_history_to_soft_limit, validate_tool_args, vision_input_error, web_search_tool_def, AgentPermission, ChatEvent, ChatEventMeta, FAILURE_STREAK_HARD_LIMIT, FAILURE_STREAK_LIMIT, HistoryImageBudget, Workspace, HISTORY_IMAGE_MAX_BYTES};
     use crate::engine::adapter::{CancelToken, ChatDone, ChatMessage, ChatReq, EngineAdapter};
     use crate::engine::context_budget::{self, BudgetAction, WindowInfo};
+    use crate::error::AppError;
     use crate::infra::file_changes as fc;
     use crate::types::{ChatSummaryRecord, MessageRecord};
     use serde_json::json;
+
+    /// 流式重试判定：连接类与 5xx 可重试；4xx、上下文超限、取消不可重试。
+    #[test]
+    fn retryable_engine_error_classifies_transient_failures() {
+        let transient = [
+            "本地模型 连接失败：本地推理服务未响应。原始错误: Connection refused",
+            "本地模型 连接超时：本地推理服务响应过慢。原始错误: timed out",
+            "OpenAI Compatible 返回 HTTP 503 Service Unavailable",
+            "Ollama 流式响应超时（60秒未收到数据），已中止",
+            "HTTP 502 Bad Gateway",
+        ];
+        for message in transient {
+            assert!(
+                is_retryable_engine_error(&AppError::Engine(message.into())),
+                "应判定为可重试: {message}"
+            );
+        }
+        let permanent = [
+            "HTTP 400: context length exceeded",
+            "HTTP 404 Not Found: model not found",
+            "HTTP 422 Unprocessable Entity",
+            "上下文超限，请压缩或新建会话",
+            "引擎错误: 尚未选择模型，请先加载模型",
+        ];
+        for message in permanent {
+            assert!(
+                !is_retryable_engine_error(&AppError::Engine(message.into())),
+                "不应判定为可重试: {message}"
+            );
+        }
+        assert!(!is_retryable_engine_error(&AppError::Cancelled));
+        assert!(!is_retryable_engine_error(&AppError::Db("x".into())));
+    }
 
     // ===== P3.2 B2：Activity 事件采集 =====
 

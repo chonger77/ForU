@@ -42,8 +42,9 @@ for (const file of cssFiles) {
     const line = lines[i]
     // 功能性豁免优先判定
     if (functionalAllowlist.some((re) => re.test(line))) continue
-    // 去掉 var(--x, fallback) 里的 fallback 后再判断，避免误报防御性写法。
-    const cleaned = line.replace(/var\([^)]*\)/g, 'var()')
+    // 去掉 var(--x, fallback) 里的 fallback 后再判断，避免误报防御性写法；
+    // 允许 fallback 内含 rgba(...) 这类嵌套括号。
+    const cleaned = line.replace(/var\((?:[^()]|\([^()]*\))*\)/g, 'var()')
     // 匹配独立出现的 hex 颜色（3/4/6/8 位）
     const hexMatches = cleaned.match(/#[0-9a-fA-F]{3,8}\b/g)
     if (hexMatches) {

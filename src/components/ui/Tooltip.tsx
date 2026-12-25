@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react'
+import { cloneElement, isValidElement, useState, type ReactElement, type ReactNode } from 'react'
 import * as RadixTooltip from '@radix-ui/react-tooltip'
 
 /**
@@ -31,21 +31,34 @@ export function Tooltip({
 }) {
   // 受控 open：点击 / 指针按下时关闭，且本次悬停不再自动弹出（防止挡按钮）。
   const [open, setOpen] = useState(false)
+  const close = () => setOpen(false)
+
+  // 禁用按钮不会触发指针事件，需要外层 span 兜住 tooltip；
+  // 普通元素直接作为 Trigger，避免多余的 span 破坏 flex/grid 布局。
+  const childProps = isValidElement(children)
+    ? (children.props as {
+        disabled?: boolean
+        onClick?: (event: React.MouseEvent) => void
+        onPointerDown?: (event: React.PointerEvent) => void
+      })
+    : null
+  const trigger = childProps && !childProps.disabled && isValidElement(children)
+    ? cloneElement(children as ReactElement<typeof childProps>, {
+        onClick: (event: React.MouseEvent) => { close(); childProps.onClick?.(event) },
+        onPointerDown: (event: React.PointerEvent) => { close(); childProps.onPointerDown?.(event) },
+      })
+    : (
+      <span className="tooltip-trigger" onClick={close} onPointerDown={close}>
+        {children}
+      </span>
+    )
 
   return (
     <RadixTooltip.Root
       open={open}
       onOpenChange={setOpen}
     >
-      <RadixTooltip.Trigger asChild>
-        <span
-          className="tooltip-trigger"
-          onClick={() => setOpen(false)}
-          onPointerDown={() => setOpen(false)}
-        >
-          {children}
-        </span>
-      </RadixTooltip.Trigger>
+      <RadixTooltip.Trigger asChild>{trigger}</RadixTooltip.Trigger>
       <RadixTooltip.Portal>
         <RadixTooltip.Content
           className="tooltip-content"

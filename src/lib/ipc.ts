@@ -89,13 +89,36 @@ import type {
 } from './types'
 import { compactImageDataUrl, compactImageMap } from './utils'
 
-/** 从标题栏空白处拖动窗口；比 data-tauri-drag-region 更可靠（子元素无需逐个标注）。 */
+/** 顶栏统一高度（与 CSS --topbar-height 一致）：整个窗口顶部 52px 都是可拖拽区。 */
+export const TOPBAR_HEIGHT = 52
+
+/** 交互控件始终保留点击 / 输入 / 选择，不参与拖窗。 */
+const DRAG_BLOCK_SELECTOR =
+  'button, a, input, textarea, select, [contenteditable="true"], [role="button"], [role="tab"], [data-no-drag]'
+
+/** 从标题栏拖动窗口；比 data-tauri-drag-region 更可靠（子元素无需逐个标注）。 */
 export function startWindowDrag(e: { button: number; target: EventTarget | null }): void {
   if (e.button !== 0) return
   if (!(e.target instanceof HTMLElement)) return
   // 交互元素不触发拖动
-  if (e.target.closest('button, a, input, textarea, select, [data-no-drag]')) return
+  if (e.target.closest(DRAG_BLOCK_SELECTOR)) return
   void getCurrentWindow().startDragging().catch(() => undefined)
+}
+
+/**
+ * 整条顶部的拖拽兜底：挂在外壳根节点上，只要落点在窗口顶部 52px 内
+ * （左栏 / 主区 / 右栏任意位置，包括面板间隙与标题文字），且不在交互控件上，
+ * 就启动窗口拖动；这样每个界面都复用同一套拖拽规则，无需逐页标注。
+ */
+export function startTopBarDrag(e: {
+  button: number
+  clientY: number
+  currentTarget: EventTarget | null
+  target: EventTarget | null
+}): void {
+  if (e.button !== 0 || !(e.currentTarget instanceof HTMLElement)) return
+  if (e.clientY - e.currentTarget.getBoundingClientRect().top > TOPBAR_HEIGHT) return
+  startWindowDrag(e)
 }
 
 export function errorMessage(error: unknown): string {
@@ -222,6 +245,10 @@ export const ipc = {
   chatGetDraft: (sessionId: string) => invoke<string | null>('chat_get_draft', { sessionId }),
   chatSetDraft: (sessionId: string, content: string) =>
     invoke<void>('chat_set_draft', { sessionId, content }),
+  /** 读取某会话未发送的暂存（待发送图片 / 附件勾选 / 文件夹标签）JSON。 */
+  chatGetStaged: (sessionId: string) => invoke<string | null>('chat_get_staged', { sessionId }),
+  chatSetStaged: (sessionId: string, content: string) =>
+    invoke<void>('chat_set_staged', { sessionId, content }),
   /** 压缩会话上下文：保留最近 keepRecent 条，把更早的消息交给模型生成摘要。
    *  返回 null 表示消息太少或没有新增可压缩内容。 */
   chatCompress: (sessionId: string, keepRecent?: number, background?: boolean) =>
@@ -367,7 +394,11 @@ export const ipc = {
   /** 复制会话为独立副本（无血缘），区别于派生分支。 */
   sessionCopy: (sourceId: string) =>
     invoke<SessionRecord>('session_copy', { sourceId, title: null }),
-  sessionDetail: (sessionId: string) => invoke<SessionDetail>('session_detail', { sessionId }),
+  sessionDetail: (sessionId: string, limit?: number) =>
+    invoke<SessionDetail>('session_detail', { sessionId, limit: limit ?? null }),
+  /** 读取锚点消息之前的更早一页（上滑加载历史）。 */
+  sessionMessagesBefore: (sessionId: string, beforeId: string, limit?: number) =>
+    invoke<MessageRecord[]>('session_messages_before', { sessionId, beforeId, limit: limit ?? 200 }),
   sessionRename: (sessionId: string, title: string) =>
     invoke<void>('session_rename', { sessionId, title }),
   /** 用当前已加载模型为会话生成 AI 标题；返回 null 表示无需生成或失败。 */
@@ -596,6 +627,8 @@ export const ipc = {
   exportSession: (sessionId: string) => invoke<string>('session_export', { sessionId }),
   exportSessionSave: (sessionId: string, path: string) =>
     invoke<void>('session_export_save', { sessionId, path }),
+  exportSessionsBatchSave: (sessionIds: string[], path: string) =>
+    invoke<number>('session_export_batch_save', { sessionIds, path }),
   ragPreview: (sessionId: string, query: string) =>
     invoke<Array<{ text: string; score: number }>>('rag_preview', { sessionId, query }),
 
@@ -683,10 +716,19 @@ export const ipc = {
     return invoke<RuntimeInfo>('runtime_install', { id, version: version ?? null, onEvent: channel })
   },
   runtimeProbeService: (id: string) => invoke<ServiceProbeResult>('runtime_probe_service', { id }),
+  runtimeRestartService: (
+    id: string,
+    onEvent?: (event: RuntimeInstallEvent) => void,
+  ) => {
+    const channel = new Channel<RuntimeInstallEvent>()
+    if (onEvent) channel.onmessage = onEvent
+    return invoke<ServiceProbeResult>('runtime_restart_service', { id, onEvent: channel })
+  },
   runtimeArchSupport: () => invoke<ArchSupport[]>('runtime_arch_support'),
 
   selfcheck: () => invoke<SelfCheck>('diagnostics_selfcheck'),
   exportDiagnostics: () => invoke<DiagnosticsExport>('diagnostics_export'),
+  revealExport: (path: string) => invoke<void>('diagnostics_reveal_export', { path }),
   logs: () => invoke<string[]>('diagnostics_logs'),
   traces: () => invoke<RequestTrace[]>('diagnostics_traces'),
 }

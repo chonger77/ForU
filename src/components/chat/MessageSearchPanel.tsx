@@ -2,8 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { highlight, searchMessages } from '../../lib/messageSearch'
 import { useChatStore } from '../../stores/chat'
 import { useUiStore } from '../../stores/ui'
-import { ArrowDownIcon, ChevronDownIcon, XIcon } from '../ui/icons'
+import { ArrowDownIcon, XIcon } from '../ui/icons'
 import type { MessageRecord } from '../../lib/types'
+import { BaseButton } from "../ui/BaseButton"
 
 /** 面板关闭时订阅用的稳定空数组：引用恒定 → 关闭状态下不触发任何重渲染。 */
 const NO_MESSAGES: MessageRecord[] = []
@@ -17,6 +18,8 @@ export function MessageSearchPanel() {
   const setOpen = useUiStore((s) => s.setMessageSearchOpen)
   const focusTick = useUiStore((s) => s.messageSearchFocusTick)
   const requestJump = useUiStore((s) => s.requestJump)
+  const requestThinkingSearch = useUiStore((s) => s.requestThinkingSearch)
+  const clearThinkingSearch = useUiStore((s) => s.clearThinkingSearch)
   // 只订阅 store 里的原始数组引用（稳定），字段投影放到 useMemo 里做。
   // 不能在这里用 useShallow + map 生成新对象数组：浅比较只比元素引用，
   // 每次 getSnapshot 都是全新对象，React 19 会判定快照一直在变而无限重渲染
@@ -60,7 +63,9 @@ export function MessageSearchPanel() {
     if (!hit) return
     setActive(hitIndex)
     requestJump(hit.id)
-  }, [hits, requestJump])
+    if (hit.source === 'thinking') requestThinkingSearch(hit.id, trimmed)
+    else clearThinkingSearch()
+  }, [hits, requestJump, requestThinkingSearch, clearThinkingSearch, trimmed])
 
   const move = useCallback((delta: number) => {
     if (hits.length === 0) return
@@ -73,8 +78,9 @@ export function MessageSearchPanel() {
   const close = useCallback(() => {
     setQuery('')
     setActive(0)
+    clearThinkingSearch()
     setOpen(false)
-  }, [setOpen])
+  }, [setOpen, clearThinkingSearch])
 
   const onQueryChange = (value: string) => {
     setQuery(value)
@@ -111,7 +117,7 @@ export function MessageSearchPanel() {
         <span className="msg-search__count" aria-live="polite">
           {trimmed ? (hits.length ? `${safeActive + 1} / ${hits.length}` : '无结果') : '输入关键词'}
         </span>
-        <button
+        <BaseButton
           type="button"
           className="msg-search__nav"
           disabled={hits.length === 0}
@@ -119,9 +125,9 @@ export function MessageSearchPanel() {
           aria-label="上一条"
           onClick={() => move(-1)}
         >
-          <ChevronDownIcon size={15} style={{ transform: 'rotate(180deg)' }} />
-        </button>
-        <button
+          <ArrowDownIcon size={14} style={{ transform: 'rotate(180deg)' }} />
+        </BaseButton>
+        <BaseButton
           type="button"
           className="msg-search__nav"
           disabled={hits.length === 0}
@@ -129,17 +135,17 @@ export function MessageSearchPanel() {
           aria-label="下一条"
           onClick={() => move(1)}
         >
-          <ArrowDownIcon size={15} />
-        </button>
-        <button
+          <ArrowDownIcon size={14} />
+        </BaseButton>
+        <BaseButton
           type="button"
           className="msg-search__nav msg-search__nav--close"
           title="关闭 (Esc)"
           aria-label="关闭搜索"
           onClick={close}
         >
-          <XIcon size={15} />
-        </button>
+          <XIcon size={14} />
+        </BaseButton>
       </div>
       {trimmed && hits.length > 0 ? (
         <ul className="msg-search__results">
@@ -147,7 +153,7 @@ export function MessageSearchPanel() {
             const parts = highlight(hit.snippet, trimmed)
             return (
               <li key={hit.id}>
-                <button
+                <BaseButton
                   type="button"
                   className={`msg-search__result${i === safeActive ? ' msg-search__result--active' : ''}`}
                   onClick={() => goTo(i)}
@@ -158,7 +164,7 @@ export function MessageSearchPanel() {
                   <span className="msg-search__snippet">
                     {parts ? <>{parts[0]}<mark>{parts[1]}</mark>{parts[2]}</> : hit.snippet}
                   </span>
-                </button>
+                </BaseButton>
               </li>
             )
           })}
@@ -166,6 +172,8 @@ export function MessageSearchPanel() {
       ) : null}
       {!currentId ? (
         <div className="msg-search__empty">当前没有打开的对话</div>
+      ) : trimmed && hits.length === 0 ? (
+        <div className="msg-search__empty">当前对话里没有包含「{trimmed}」的消息，试试更短的关键词</div>
       ) : null}
     </div>
   )

@@ -3,7 +3,7 @@ import { baseModelName, basenameOf, canonicalRepoUrl, displayModelName, download
 
 describe('shortModelName', () => {
   it('keeps Ollama namespace:tag fully visible', () => {
-    // 回归：旧实现用 /^[^:]+:/ 把 gemma4: 误当成服务商前缀剥掉，只剩 e4b-mlx。
+    // 回归：旧实现用 /^[^:]+:/ 把 gemma4: 误当成外部服务前缀剥掉，只剩 e4b-mlx。
     expect(shortModelName('gemma4:e4b-mlx')).toBe('gemma4:e4b-mlx')
     expect(shortModelName('qwen2.5:7b-instruct')).toBe('qwen2.5:7b-instruct')
     expect(shortModelName('library/llama3.2:1b')).toBe('library/llama3.2:1b')

@@ -1,22 +1,25 @@
-import { Component, Suspense, lazy, useEffect, useRef, type CSSProperties, type ReactNode } from 'react'
+import { Component, Suspense, lazy, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { listen } from '@tauri-apps/api/event'
 import type { Capabilities, EngineStatus } from './lib/types'
-import { errorMessage, ipc } from './lib/ipc'
+import { errorMessage, ipc, startTopBarDrag } from './lib/ipc'
+import { createNewSession } from './lib/newSession'
 import { ChatView } from './components/chat/ChatView'
 import { Sidebar } from './components/layout/Sidebar'
 import { RightPanel } from './components/layout/RightPanel'
 import { ChatHeader } from './components/chat/ChatHeader'
 import { ConversationTimeline } from './components/chat/ConversationTimeline'
 import { Toasts } from './components/ui/Toasts'
+import { Resizer } from './components/ui/Resizer'
+import { ShortcutsHelp } from './components/ui/ShortcutsHelp'
 import { TooltipProvider } from './components/ui/Tooltip'
 import { AlertIcon } from './components/ui/icons'
-import { Button, Spinner } from './components/ui/primitives'
+import { Button, LoadingState } from './components/ui/primitives'
 import { useChatStore } from './stores/chat'
 import { useGithubAccelStore } from './stores/githubAccel'
 import { useModelsStore } from './stores/models'
 import { useRuntimeStore } from './stores/runtime'
 import { useSettingsStore } from './stores/settings'
-import { useUiStore } from './stores/ui'
+import { dispatchEsc, RIGHT_PANEL_WIDTH, SIDEBAR_WIDTH, useUiStore } from './stores/ui'
 import { OnboardingView } from './views/OnboardingView'
 
 // 非对话视图按需加载：这些页面首屏用不到，拆成独立 chunk 后首屏主包明显变小。
@@ -42,14 +45,9 @@ const VIEW_LABELS: Record<string, string> = {
   mirrors: '网络与换源',
 }
 
-/** 懒加载视图的兜底：沿用 empty-state 视觉风格，避免切页时白屏。 */
+/** 懒加载视图的兜底：沿用共享加载骨架，避免切页时白屏。 */
 function ViewLoading({ label }: { label: string }) {
-  return (
-    <div className="empty-state">
-      <div className="empty-state__icon"><Spinner size={18} /></div>
-      <div className="empty-state__title">{label}加载中…</div>
-    </div>
-  )
+  return <LoadingState label={`${label}加载中…`} compact />
 }
 
 /** 读取最近一次渲染异常的组件栈（componentDidCatch 落盘），供错误页展示。 */
@@ -123,6 +121,8 @@ export default function App() {
   const view = useUiStore((s) => s.view)
   const setView = useUiStore((s) => s.setView)
   const sidebarOpen = useUiStore((s) => s.sidebarOpen)
+  const shortcutsOpen = useUiStore((s) => s.shortcutsOpen)
+  const setShortcutsOpen = useUiStore((s) => s.setShortcutsOpen)
   const sidebarHover = useUiStore((s) => s.sidebarHover)
   const rightOpen = useUiStore((s) => s.rightOpen)
   const toggleSidebar = useUiStore((s) => s.toggleSidebar)
@@ -131,7 +131,6 @@ export default function App() {
   const openOnboarding = useUiStore((s) => s.openOnboarding)
   const toast = useUiStore((s) => s.toast)
 
-  const createSession = useChatStore((s) => s.createSession)
   const stop = useChatStore((s) => s.stop)
   const streaming = useChatStore((s) => s.streaming)
   const setEngine = useModelsStore((s) => s.setEngine)
@@ -185,10 +184,10 @@ export default function App() {
     })
     subscribe<{ kind: string; phase: string; running?: boolean }>('service:status', scheduleServiceRefresh)
     subscribe<{ retries: number; message?: string }>('engine:crashed', (event) => {
-      toast('error', event.message ?? `推理引擎反复退出（重试 ${event.retries} 次）`)
+      toast('error', event.message ?? `内置引擎反复退出（重试 ${event.retries} 次）`)
     })
     subscribe<unknown>('engine:restarting', () => {
-      toast('info', '推理引擎意外退出，正在自动重启…')
+      toast('info', '内置引擎意外退出，正在自动重启…')
     })
     subscribe<{ minutes: number }>('engine:idle-unloaded', (event) => {
       toast('info', `引擎已空闲 ${event.minutes} 分钟，已自动卸载以节省内存`)
@@ -289,28 +288,45 @@ export default function App() {
   }, [view])
 
   // 收起的左窄轨悬浮在对话内容之上，滚轮落在窄轨上时事件被它吞掉，
-  // 下方 .message-list 收不到，表现为「左侧区域无法滚动对话」。
-  // 这里在窄轨上把滚轮转发给消息列表；侧栏展开时它自身可滚动，不转发。
+  // 下方消息列表收不到，表现为「左侧区域无法滚动对话」。
+  // 由 MessageList 注册真实滚动容器，这里直接转发，不再按类名查询 DOM；
+  // 侧栏展开或悬浮展开时它自身可滚动，不转发。
   const onDockWheel = (event: React.WheelEvent<HTMLDivElement>) => {
     if (sidebarOpen || view !== 'chat') return
-    // 悬浮展开的侧栏有自己的滚动容器，滚轮应交由它处理，避免双重滚动。
     if (event.target instanceof Element && event.target.closest('.rail')) return
-    const list = shellRef.current?.querySelector<HTMLElement>('.message-list')
-    if (!list) return
-    list.scrollTop += event.deltaY
+    const list = useUiStore.getState().dockScrollTarget
+    if (!list || list.scrollHeight <= list.clientHeight) return
+    const before = list.scrollTop
+    const delta = event.deltaMode === 1 ? event.deltaY * 16 : event.deltaY
+    list.scrollTop += delta
+    if (list.scrollTop !== before) event.preventDefault()
   }
+
+  // 从宽屏缩到 <1180px 时，若两个抽屉同时处于打开态，收起左栏保留主动打开的检查器。
+  useEffect(() => {
+    const enforceExclusiveDrawers = () => {
+      if (window.innerWidth >= 1180) return
+      const state = useUiStore.getState()
+      if (state.sidebarOpen && state.rightOpen) state.toggleSidebar()
+    }
+    enforceExclusiveDrawers()
+    window.addEventListener('resize', enforceExclusiveDrawers)
+    return () => window.removeEventListener('resize', enforceExclusiveDrawers)
+  }, [])
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       const meta = event.metaKey || event.ctrlKey
       if (meta && event.key.toLowerCase() === 'n') {
-        event.preventDefault(); setView('chat'); void createSession()
+        event.preventDefault(); setView('chat'); void createNewSession()
       } else if (meta && event.key === ',') {
         event.preventDefault(); setView('settings')
       } else if (meta && event.key.toLowerCase() === 'k') {
         event.preventDefault(); setView('chat'); useUiStore.getState().focusSearch()
       } else if (meta && event.key.toLowerCase() === 'b') {
         event.preventDefault(); toggleSidebar()
+      } else if (meta && (event.key === '?' || (event.shiftKey && event.key === '/'))) {
+        event.preventDefault(); useUiStore.getState().setShortcutsOpen(true)
       } else if (meta && event.key.toLowerCase() === 'f') {
         // 在当前会话消息里查找（区别于 Cmd+K 的会话列表搜索）。
         // 仅对话视图生效，避免抢走其它视图输入框的浏览器默认查找。
@@ -318,43 +334,62 @@ export default function App() {
           event.preventDefault()
           useUiStore.getState().focusMessageSearch()
         }
-      } else if (event.key === 'Escape' && streaming && !event.defaultPrevented) {
-        // Esc 先给弹窗/编辑框等浮层：它们在自己的处理器里 preventDefault，
-        // 全局「停止生成」只在没有浮层消费该按键时生效。
+      } else if (event.key === 'Escape' && !event.defaultPrevented) {
+        // Esc 栈按打开顺序派发，最顶层浮层优先消费；只有无人消费时才停止生成。
+        if (dispatchEsc(event)) return
+        // 仅对未注册 Esc 栈的 dialog 做防御性兜底，避免误停生成；
+        // 浮层自身的状态关闭统一由 Esc 栈负责，不再按类名查询 DOM。
         const target = event.target
-        const inOverlay = (target instanceof Element && target.closest(
-          '[role="dialog"], .composer__model-popover, .message-edit, [data-popover-open]',
-        )) || document.querySelector('.composer__model-popover')
+        const inDialog = target instanceof Element && !!target.closest('[role="dialog"]')
         // 只停「当前会话」的生成：别的会话在后台续写时，Esc 不应误杀它。
         const chat = useChatStore.getState()
-        if (!inOverlay && chat.streamSessionId === chat.currentId) void stop()
+        if (streaming && !inDialog && chat.streamSessionId === chat.currentId) void stop()
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [createSession, setView, stop, streaming, toggleSidebar, view])
+  }, [setView, stop, streaming, toggleSidebar, view])
 
-  // V10：三栏并排；悬浮只在「展开按钮」上触发，鼠标可自然滑入浮层侧栏，
-  // 移开整个 dock 后自动退场。对话内容用 translateX 补偿，使三种组合下
-  // 都相对「可见区域」居中（收起的窄轨视觉上不算宽度）。
+  // 三栏并排；悬浮只在「展开按钮」上触发，鼠标可自然滑入浮层侧栏，
+  // 移开整个 dock 后自动退场。
   const sidebarClosing = useUiStore((s) => s.sidebarClosing)
   const finishSidebarClose = useUiStore((s) => s.finishSidebarClose)
   // 退出动画期间 sidebarHover 仍为 true（由 sidebarClosing 标记），侧栏保持挂载，
-  // 等 v10-fly-out 播放结束再真正卸载，避免「瞬间消失」没有推出动画。
+  // 等 fly-out 播放结束再真正卸载，避免「瞬间消失」没有推出动画。
   const flyout = !sidebarOpen && sidebarHover
   const showInspector = view === 'chat' && rightOpen
-  const contentShift = (sidebarOpen ? 0 : -84) + (showInspector ? 0 : 22) + 14
+  const panelWidths = useUiStore((s) => s.panelWidths)
+  const setPanelWidth = useUiStore((s) => s.setPanelWidth)
+  const resetPanelWidth = useUiStore((s) => s.resetPanelWidth)
+  const [resizing, setResizing] = useState(false)
+  // 用户拖拽的宽度存为 *-user 变量，由 CSS 中等宽断点决定最终宽度；
+  // 直接内联 --sidebar-width 会盖掉媒体查询，导致窄屏时无法压缩或转抽屉。
+  const shellStyle = {
+    '--sidebar-width-user': `${panelWidths.sidebar}px`,
+    '--rightpanel-width-user': `${panelWidths.right}px`,
+  } as CSSProperties
 
   return (
     <ErrorBoundary>
       <TooltipProvider>
       <div
         ref={shellRef}
+        style={shellStyle}
+        onMouseDown={startTopBarDrag}
         className={`fu-shell${sidebarOpen ? ' fu-shell--sessions-docked' : ' fu-shell--no-sessions'}${
           showInspector ? ' fu-shell--inspector-open' : ' fu-shell--no-inspector'
-        }`}
-        style={{ '--content-shift': `${contentShift}px` } as CSSProperties}
+        }${resizing ? ' fu-shell--resizing' : ''}`}
       >
+        {/* 窄屏抽屉态的可点击遮罩：一次只关闭当前打开的抽屉，不连带收起常驻侧栏。 */}
+        <div
+          className="fu-drawer-scrim"
+          data-no-drag
+          aria-hidden="true"
+          onClick={() => {
+            if (rightOpen) useUiStore.getState().closeRight()
+            else if (sidebarOpen) toggleSidebar()
+          }}
+        />
         {/* 收起态鼠标滑到左边缘即展开浮层侧栏，移开后延迟退场；
             dock 内已经包含浮层，鼠标可以自然滑进侧栏继续操作。 */}
         <div
@@ -375,6 +410,20 @@ export default function App() {
           {/* 折叠态窄轨已删除：边缘滑出改由 .sb-dock 上的透明热区承担（见 CSS），
               不占布局宽度，主对话区贴左全宽。 */}
         </div>
+        {/* 收起态展开入口统一由各页面顶栏左上角的「展开侧栏」按钮承担，
+            同时保留鼠标贴左缘呼出浮层侧栏；不再额外挂边缘悬浮小方块。 */}
+        {sidebarOpen && !flyout ? (
+          <Resizer
+            label="调整侧栏宽度"
+            side="left"
+            value={panelWidths.sidebar}
+            min={SIDEBAR_WIDTH.min}
+            max={SIDEBAR_WIDTH.max}
+            onResize={(width) => setPanelWidth('sidebar', width)}
+            onReset={() => resetPanelWidth('sidebar')}
+            onDragChange={setResizing}
+          />
+        ) : null}
 
         <main className="fu-main">
           {/* 非对话页自带 PageFrame（单层标题栏），这里不再叠一层 ViewHeader。 */}
@@ -394,11 +443,24 @@ export default function App() {
           {view === 'chat' ? <ConversationTimeline /> : null}
         </main>
 
-        {/* 检查器收起时不再留窄轨空洞：整个右栏卸载，开合由顶栏检查器按钮接管。 */}
-        {view === 'chat' && rightOpen ? <RightPanel /> : null}
+        {showInspector ? (
+          <Resizer
+            label="调整检查器宽度"
+            side="right"
+            value={panelWidths.right}
+            min={RIGHT_PANEL_WIDTH.min}
+            max={RIGHT_PANEL_WIDTH.max}
+            onResize={(width) => setPanelWidth('right', width)}
+            onReset={() => resetPanelWidth('right')}
+            onDragChange={setResizing}
+          />
+        ) : null}
+        {/* 检查器保持挂载：收起只用 hidden 隐藏，保留 tab / 工作区扫描 / 磁盘缓存等本地状态。 */}
+        {view === 'chat' ? <RightPanel visible={rightOpen} /> : null}
       </div>
 
       {onboardingOpen ? <OnboardingView /> : null}
+      <ShortcutsHelp open={shortcutsOpen} onOpenChange={setShortcutsOpen} />
       <Toasts />
       </TooltipProvider>
     </ErrorBoundary>

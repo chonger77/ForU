@@ -2,13 +2,14 @@ import { useEffect, useRef, useState } from 'react'
 import { useChatStore } from '../../stores/chat'
 import { BrainIcon, ChevronDownIcon, XIcon } from '../ui/icons'
 import { Markdown } from './Markdown'
+import { BaseButton } from "../ui/BaseButton"
 
 /**
  * 上下文压缩摘要横幅。
  *
- * 设计原则：它是一条「一次性告知」，不是常驻通知——看完就该退场。
+ * 设计原则：它说明「模型实际收到的上下文已被替换」，不应在用户读到之前自动消失。
  *   · 手动关闭：右侧 ×；本次会话记住，切回不再冒出来。
- *   · 自动退场：停留 30 秒后淡出消失，无需用户操作。
+ *   · 不自动退场：由用户主动关闭；换会话/重新压缩会按指纹重新提示。
  *   · 展开：点标题看模型实际收到的摘要全文（完整原文仍在下方列表）。
  * sessionStorage 按摘要指纹记忆关闭态：摘要内容更新（再次压缩）会重新提示一次。
  *
@@ -16,7 +17,6 @@ import { Markdown } from './Markdown'
  * 容易出现「标题挤成竖排、正文飘到右边」的问题。
  */
 const STORAGE_PREFIX = 'foru-summary-notice-dismissed:'
-const AUTO_DISMISS_MS = 30_000
 
 export function SummaryNotice() {
   const summary = useChatStore((s) => s.summary)
@@ -64,40 +64,31 @@ export function SummaryNotice() {
     setOpen(false)
   }, [storageKey, summary])
 
-  // 自动退场：30 秒后走同一条淡出逻辑，和手动关闭完全一致。
-  useEffect(() => {
-    if (!visible || leaving) return
-    const timer = window.setTimeout(dismiss, AUTO_DISMISS_MS)
-    return () => window.clearTimeout(timer)
-    // dismiss 仅依赖渲染期稳定的 storageKey；用 ref 固化以免定时器被反复重建。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [visible, leaving, storageKey])
-
   if (!summary || !visible) return null
 
   return (
     <div className={`memnote${open ? ' memnote--open' : ''}${leaving ? ' memnote--leaving' : ''}`}>
       <div className="memnote__head">
-        <button
+        <BaseButton
           type="button"
           className="memnote__toggle"
           aria-expanded={open}
           onClick={() => setOpen((v) => !v)}
         >
-          <span className="memnote__mark" aria-hidden><BrainIcon size={13} /></span>
+          <span className="memnote__mark" aria-hidden><BrainIcon size={12} /></span>
           <span className="memnote__title">记忆摘要</span>
           <span className="memnote__meta">已凝练 {summary.compressedCount} 条早期对话</span>
-          <ChevronDownIcon size={13} className="memnote__chevron" aria-hidden />
-        </button>
-        <button
+          <ChevronDownIcon size={12} className="memnote__chevron" aria-hidden />
+        </BaseButton>
+        <BaseButton
           type="button"
           className="memnote__close"
           aria-label="关闭此提示"
           title="关闭此提示"
           onClick={dismiss}
         >
-          <XIcon size={13} />
-        </button>
+          <XIcon size={12} />
+        </BaseButton>
       </div>
       {open ? (
         <>

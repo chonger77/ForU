@@ -4,6 +4,7 @@ import { useModelsStore } from '../../stores/models'
 import { useSettingsStore } from '../../stores/settings'
 import { useUiStore } from '../../stores/ui'
 import { GlobeIcon, WrenchIcon, XIcon } from '../ui/icons'
+import { BaseButton } from "../ui/BaseButton"
 
 /**
  * 图四：联网搜索 / 工具调用开启后，在输入框内冒出可点掉的小标签。
@@ -36,18 +37,18 @@ export function CapabilityChips() {
   return (
     <span className="cap-chips" aria-label="已开启的本轮能力">
       {searchEnabled ? (
-        <button type="button" className="cap-chip" title="点击关闭联网搜索" onClick={turnOffSearch}>
+        <BaseButton type="button" className="cap-chip" title="点击关闭联网搜索" onClick={turnOffSearch}>
           <GlobeIcon size={12} />
           <span>联网</span>
-          <XIcon size={10} />
-        </button>
+          <XIcon size={12} />
+        </BaseButton>
       ) : null}
       {toolsOn ? (
-        <button type="button" className="cap-chip" title="点击关闭工具调用" onClick={() => void turnOffTools()}>
+        <BaseButton type="button" className="cap-chip" title="点击关闭工具调用" onClick={() => void turnOffTools()}>
           <WrenchIcon size={12} />
           <span>工具</span>
-          <XIcon size={10} />
-        </button>
+          <XIcon size={12} />
+        </BaseButton>
       ) : null}
     </span>
   )

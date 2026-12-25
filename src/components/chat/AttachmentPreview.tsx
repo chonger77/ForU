@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useState } from 'react'
-import { createPortal } from 'react-dom'
+import * as RadixDialog from '@radix-ui/react-dialog'
 import { errorMessage, ipc } from '../../lib/ipc'
 import { formatBytes } from '../../lib/utils'
 import { fileKind, isPreviewable, type FileKind } from '../../lib/fileKind'
 import { useUiStore } from '../../stores/ui'
 import { FileTextIcon, XIcon } from '../ui/icons'
 import { Markdown } from './Markdown'
+import { BaseButton } from "../ui/BaseButton"
 
 export type PreviewTarget = {
   /** 展示名。 */
@@ -39,46 +40,39 @@ export function AttachmentPreview({
   const toast = useUiStore((s) => s.toast)
   const kind = useMemo(() => fileKind(target?.name ?? ''), [target?.name])
 
-  useEffect(() => {
-    if (!target) return
-    // 捕获阶段拦截 Esc：应用的全局 Esc 是「停止生成」，预览打开时只能关预览。
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return
-      event.preventDefault()
-      event.stopPropagation()
-      onClose()
-    }
-    window.addEventListener('keydown', onKey, true)
-    return () => window.removeEventListener('keydown', onKey, true)
-  }, [target, onClose])
-
-  if (!target) return null
-
-  const openExternally = () => {
-    if (!target.path) return
-    void ipc.openLocalFile(target.path).catch((e) => toast('error', `打开失败：${errorMessage(e)}`))
+  const openExternally = (path?: string) => {
+    if (!path) return
+    void ipc.openLocalFile(path).catch((e) => toast('error', `打开失败：${errorMessage(e)}`))
   }
 
-  return createPortal(
-    <div className="filepreview" role="dialog" aria-modal="true" aria-label="文件预览" onClick={onClose}>
-      <div className="filepreview__panel" onClick={(event) => event.stopPropagation()}>
-        <div className="filepreview__head">
-          <span className="filepreview__icon"><FileTextIcon size={14} /></span>
-          <span className="filepreview__title" title={target.name}>{target.name}</span>
-          {target.sizeBytes ? <span className="filepreview__size">{formatBytes(target.sizeBytes)}</span> : null}
-          {target.path ? (
-            <button type="button" className="filepreview__action" title="用系统应用打开" onClick={openExternally}>
-              用系统应用打开
-            </button>
+  return (
+    <RadixDialog.Root open={target !== null} onOpenChange={(open) => { if (!open) onClose() }}>
+      <RadixDialog.Portal>
+        <RadixDialog.Overlay className="filepreview" />
+        <RadixDialog.Content className="filepreview__panel" aria-label="文件预览">
+          {target ? (
+            <>
+              <div className="filepreview__head">
+                <span className="filepreview__icon"><FileTextIcon size={14} /></span>
+                <RadixDialog.Title className="filepreview__title" title={target.name}>{target.name}</RadixDialog.Title>
+                {target.sizeBytes ? <span className="filepreview__size">{formatBytes(target.sizeBytes)}</span> : null}
+                {target.path ? (
+                  <BaseButton type="button" className="filepreview__action" title="用系统应用打开" onClick={() => openExternally(target.path)}>
+                    用系统应用打开
+                  </BaseButton>
+                ) : null}
+                <RadixDialog.Close asChild>
+                  <BaseButton type="button" className="filepreview__close" aria-label="关闭预览">
+                    <XIcon size={14} />
+                  </BaseButton>
+                </RadixDialog.Close>
+              </div>
+              <PreviewBody key={target.name + (target.path ?? target.dataUrl ?? '')} target={target} kind={kind} />
+            </>
           ) : null}
-          <button type="button" className="filepreview__close" aria-label="关闭预览" onClick={onClose}>
-            <XIcon size={15} />
-          </button>
-        </div>
-        <PreviewBody target={target} kind={kind} />
-      </div>
-    </div>,
-    document.body,
+        </RadixDialog.Content>
+      </RadixDialog.Portal>
+    </RadixDialog.Root>
   )
 }
 

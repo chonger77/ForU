@@ -799,7 +799,7 @@ export const BUILTIN_PARAM_SCHEMAS: ParamSchema[] = [
   },
   {
     id: "agentSubagentProvider",
-    label: "子智能体服务商",
+    label: "子智能体外部服务",
     description: "留空 = 子智能体跟随主对话模型",
     valueType: "string",
     default: "",
@@ -816,7 +816,7 @@ export const BUILTIN_PARAM_SCHEMAS: ParamSchema[] = [
   {
     id: "agentSubagentModel",
     label: "子智能体模型",
-    description: "走上面服务商的协议",
+    description: "走上面外部服务的协议",
     valueType: "string",
     default: "",
     required: false,

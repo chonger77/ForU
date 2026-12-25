@@ -1,5 +1,6 @@
 import { memo, useState } from 'react'
 import { useChatStore } from '../../stores/chat'
+import { useUiStore } from '../../stores/ui'
 import {
   ChevronDownIcon,
   ImageIcon,
@@ -8,6 +9,7 @@ import {
   RefreshIcon,
   TrashIcon,
 } from '../ui/icons'
+import { BaseButton } from "../ui/BaseButton"
 
 /**
  * 排队面板。
@@ -38,9 +40,12 @@ export const ComposerQueue = memo(function ComposerQueue() {
   }
   const commitEdit = () => {
     if (editingId) {
-      // 改成空内容等于这条消息没了：直接删掉，避免发出一句空话。
+      // 改成空内容等于这条消息没了：直接删掉，并给轻提示，避免发出一句空话。
       if (editText.trim()) updateQueued(editingId, editText)
-      else removeQueued(editingId)
+      else {
+        removeQueued(editingId)
+        useUiStore.getState().toast('info', '已删除该条排队消息')
+      }
     }
     setEditingId(null)
     setEditText('')
@@ -49,7 +54,7 @@ export const ComposerQueue = memo(function ComposerQueue() {
   return (
     <div className={`cqueue${open ? ' cqueue--open' : ''}`}>
       <div className="cqueue__head">
-        <button
+        <BaseButton
           type="button"
           className="cqueue__toggle"
           aria-expanded={open}
@@ -62,20 +67,20 @@ export const ComposerQueue = memo(function ComposerQueue() {
           {!open ? (
             <span className="cqueue__preview">{queued[0]?.content || '（仅图片/附件）'}</span>
           ) : null}
-          <ChevronDownIcon size={13} className="cqueue__chevron" />
-        </button>
+          <ChevronDownIcon size={12} className="cqueue__chevron" />
+        </BaseButton>
         <span className="cqueue__head-actions">
-          <button
+          <BaseButton
             type="button"
             className="cqueue__clear"
             title="立即尝试发送队列中的消息（引擎就绪且当前空闲时才会真正发出）"
             onClick={() => void retryQueued()}
           >
-            <RefreshIcon size={12} />重试
-          </button>
-          <button type="button" className="cqueue__clear" title="清空全部排队消息" onClick={cancelQueued}>
+            <RefreshIcon size={12} />立即发送
+          </BaseButton>
+          <BaseButton type="button" className="cqueue__clear" title="清空全部排队消息" onClick={cancelQueued}>
             全部清空
-          </button>
+          </BaseButton>
         </span>
       </div>
 
@@ -106,17 +111,17 @@ export const ComposerQueue = memo(function ComposerQueue() {
               ) : (
                 <span className="cqueue__body">
                   <span className="cqueue__text" title={item.content}>
-                    {item.content || '（仅图片）'}
+                    {item.content || '（仅图片/附件）'}
                   </span>
                   <span className="cqueue__meta">
                     {item.imageNames.length > 0 ? (
                       <span title={item.imageNames.join('、')}>
-                        <ImageIcon size={11} /> {item.imageNames.length} 张图
+                        <ImageIcon size={12} /> {item.imageNames.length} 张图
                       </span>
                     ) : null}
                     {item.attachmentNames.length > 0 ? (
                       <span title={item.attachmentNames.join('、')}>
-                        <PaperclipIcon size={11} /> {item.attachmentNames.length} 个文件
+                        <PaperclipIcon size={12} /> {item.attachmentNames.length} 个文件
                       </span>
                     ) : null}
                     {item.sessionTitle ? (
@@ -129,7 +134,7 @@ export const ComposerQueue = memo(function ComposerQueue() {
               )}
 
               <span className="cqueue__actions">
-                <button
+                <BaseButton
                   type="button"
                   className="cqueue__act"
                   title={index === 0 ? '已在队首' : '插队：提到队首，下一轮先发'}
@@ -137,24 +142,24 @@ export const ComposerQueue = memo(function ComposerQueue() {
                   onClick={() => promoteQueued(item.id)}
                 >
                   <ArrowUpIcon />
-                </button>
-                <button
+                </BaseButton>
+                <BaseButton
                   type="button"
                   className="cqueue__act"
                   title="编辑这条排队消息"
                   disabled={editingId === item.id}
                   onClick={() => startEdit(item.id, item.content)}
                 >
-                  <PencilIcon size={13} />
-                </button>
-                <button
+                  <PencilIcon size={12} />
+                </BaseButton>
+                <BaseButton
                   type="button"
                   className="cqueue__act cqueue__act--danger"
                   title="删除这条排队消息"
                   onClick={() => removeQueued(item.id)}
                 >
-                  <TrashIcon size={13} />
-                </button>
+                  <TrashIcon size={12} />
+                </BaseButton>
               </span>
             </div>
           ))}
@@ -166,5 +171,5 @@ export const ComposerQueue = memo(function ComposerQueue() {
 
 /** 上箭头：插队图标（复用 ChevronDownIcon 旋转，避免再加一个图标资源）。 */
 function ArrowUpIcon() {
-  return <ChevronDownIcon size={13} className="cqueue__arrow-up" />
+  return <ChevronDownIcon size={12} className="cqueue__arrow-up" />
 }

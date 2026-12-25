@@ -11,6 +11,7 @@ import {
 } from '../../lib/taskFileDiff'
 import type { FileDiffDetail, FileDiffHunk, FileDiffLine } from '../../lib/types'
 import { AlertIcon, EyeIcon, RefreshIcon, XIcon } from '../ui/icons'
+import { BaseButton } from "../ui/BaseButton"
 
 function MarkedText({ text, range }: { text: string; range: [number, number] | null }) {
   if (!range || range[0] >= range[1]) return <>{text || ' '}</>
@@ -149,23 +150,23 @@ export function TaskFileDiffPanel({ taskId, changeId, onClose }: TaskFileDiffPan
   return (
     <section className="task-fd">
       <header className="task-fd__head">
-        <EyeIcon size={13} />
+        <EyeIcon size={12} />
         <strong>文件差异</strong>
         <span className="cp-diff__spacer" />
-        <button type="button" className="panel-link" onClick={() => setReloadToken((v) => v + 1)} disabled={loading} title="重新加载">
+        <BaseButton type="button" className="panel-link" onClick={() => setReloadToken((v) => v + 1)} disabled={loading} title="重新加载" aria-label="重新加载文件差异">
           <RefreshIcon size={12} className={loading ? 'spin' : undefined} />
-        </button>
+        </BaseButton>
         {onClose ? (
-          <button type="button" className="panel-link" onClick={onClose} title="收起差异">
+          <BaseButton type="button" className="panel-link" onClick={onClose} title="收起差异" aria-label="收起文件差异">
             <XIcon size={12} />
-          </button>
+          </BaseButton>
         ) : null}
       </header>
 
       {error ? (
-        <div className="task-fd__error"><AlertIcon size={13} /> 加载差异失败：{error}</div>
+        <div className="task-fd__error" role="alert"><AlertIcon size={12} /> 加载差异失败：{error}</div>
       ) : loading ? (
-        <div className="task-fd__state"><span className="spin" /> 正在计算差异…</div>
+        <div className="task-fd__state" role="status"><span className="spin" /> 正在计算差异…</div>
       ) : !detail ? (
         <div className="task-fd__state">暂无差异数据</div>
       ) : (
@@ -188,7 +189,7 @@ export function TaskFileDiffPanel({ taskId, changeId, onClose }: TaskFileDiffPan
             )}
           </div>
           {detail.current.state === 'changed' && (
-            <div className="task-fd__warning">
+            <div className="task-fd__warning" role="status">
               <AlertIcon size={12} /> 当前文件已被再次修改，下方历史差异可能与当前内容不一致。
             </div>
           )}
@@ -198,9 +199,9 @@ export function TaskFileDiffPanel({ taskId, changeId, onClose }: TaskFileDiffPan
             </div>
           ) : (
             <>
-              <div className="cp-diff__toolbar">
-                <button type="button" className={`cp-diff__mode${mode === 'unified' ? ' cp-diff__mode--active' : ''}`} onClick={() => setMode('unified')}>统一</button>
-                <button type="button" className={`cp-diff__mode${mode === 'split' ? ' cp-diff__mode--active' : ''}`} onClick={() => setMode('split')}>并排</button>
+              <div className="cp-diff__toolbar" role="group" aria-label="差异展示模式">
+                <BaseButton type="button" className={`cp-diff__mode${mode === 'unified' ? ' cp-diff__mode--active' : ''}`} aria-pressed={mode === 'unified'} onClick={() => setMode('unified')}>统一</BaseButton>
+                <BaseButton type="button" className={`cp-diff__mode${mode === 'split' ? ' cp-diff__mode--active' : ''}`} aria-pressed={mode === 'split'} onClick={() => setMode('split')}>并排</BaseButton>
                 <label className="cp-diff__compact">
                   <input type="checkbox" checked={compact} onChange={(e) => setCompact(e.target.checked)} />
                   只看改动行
@@ -219,7 +220,7 @@ export function TaskFileDiffPanel({ taskId, changeId, onClose }: TaskFileDiffPan
 
 /**
  * 文件变更卡片中的「查看差异」按钮 + 展开面板。
- * 只展示后端下发的差异；不提供恢复 / 回滚按钮（属于 B6）。
+ * 只展示后端下发的差异；不提供恢复 / 回滚按钮。
  */
 export function TaskFileDiffToggle({
   taskId,
@@ -234,9 +235,10 @@ export function TaskFileDiffToggle({
 }) {
   return (
     <>
-      <button
+      <BaseButton
         type="button"
         className="task-fc__diff-toggle"
+        aria-expanded={open}
         onClick={(event) => {
           event.stopPropagation()
           onToggle()
@@ -244,7 +246,7 @@ export function TaskFileDiffToggle({
         title="查看该变更的文件差异（只读）"
       >
         <EyeIcon size={12} /> 差异
-      </button>
+      </BaseButton>
       {open && <TaskFileDiffPanel taskId={taskId} changeId={changeId} onClose={onToggle} />}
     </>
   )

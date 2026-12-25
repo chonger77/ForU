@@ -1,13 +1,16 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { formatBytes, modelDisplayName, modelSourceName, shortModelName } from '../../lib/utils'
+import { createPortal } from 'react-dom'
+import { formatBytes, formatGb, modelDisplayName, modelSourceName, shortModelName } from '../../lib/utils'
+import { estimateLoadMemory, type LoadMemoryLevel } from '../../lib/kvEstimate'
+import { ipc } from '../../lib/ipc'
 import { phaseLabel } from '../../lib/servicePhase'
 import { modelSupports } from '../../lib/capabilities'
 import { useChatStore } from '../../stores/chat'
 import { useModelsStore } from '../../stores/models'
-import { useUiStore } from '../../stores/ui'
+import { pushEscHandler, useUiStore } from '../../stores/ui'
 import { ConfirmDialog, Dialog } from '../ui/Dialog'
 import { Button } from '../ui/primitives'
-import type { ModelRecord } from '../../lib/types'
+import type { HwInfo, ModelRecord } from '../../lib/types'
 import {
   CheckIcon,
   ChevronDownIcon,
@@ -16,6 +19,7 @@ import {
   RefreshIcon,
   StopIcon,
 } from '../ui/icons'
+import { BaseButton } from "../ui/BaseButton"
 
 /** 加载参数：与模型库页共用同一份「上次使用」记忆，切换入口不会互相覆盖。 */
 const MODEL_CTX_KEY = 'foru.modelCtx.v1'
@@ -54,9 +58,22 @@ const CTX_CHOICES = [
 /** 生成风格预设：加载时顺手把采样参数调成对应档位，避免加载完再翻一遍设置。 */
 const STYLE_PRESETS = [
   { id: 'precise', label: '精确', hint: '低温度，答案更稳', temperature: 0.2, topP: 0.9, topK: 20 },
-  { id: 'balanced', label: '平衡', hint: '默认，通用对话', temperature: 0.7, topP: 0.95, topK: 40 },
+  { id: 'balanced', label: '平衡', hint: '恢复默认参数', temperature: 0.7, topP: 0.95, topK: 0 },
   { id: 'creative', label: '创意', hint: '更发散，适合写作', temperature: 1.0, topP: 0.98, topK: 60 },
 ] as const
+
+const MEMORY_LABELS: Record<LoadMemoryLevel, string> = {
+  unknown: '内存估算',
+  easy: '余量充足',
+  comfortable: '可以运行',
+  tight: '运行吃紧',
+  impossible: '可能无法加载',
+}
+
+/** 体积只在 ≥1MB 时展示：旧库里的 KB 级占位值会误导成错误的模型大小。 */
+function displaySize(bytes: number | undefined): string | null {
+  return bytes && bytes >= 1024 * 1024 ? formatBytes(bytes) : null
+}
 
 type ProviderConfig = ReturnType<typeof useModelsStore.getState>['providers'][number]
 
@@ -89,29 +106,27 @@ function ModelRow({
   record,
   active,
   busy,
-  disabled,
   onPick,
 }: {
   record: ModelRecord
   active: boolean
   busy: boolean
-  disabled: boolean
   onPick: () => void
 }) {
   const name = modelDisplayName(record)
   const source = modelSourceName(record)
   const formatKey = (record.format || '').toLowerCase()
   const badge = FORMAT_BADGE[formatKey] ?? (record.format || 'MODEL').toUpperCase().slice(0, 6)
-  const size = record.sizeBytes >= 1024 * 1024 ? formatBytes(record.sizeBytes) : null
+  const size = displaySize(record.sizeBytes)
   // 名称可能被省略，把完整名称 / 仓库 / 量化都留在 tooltip 里。
   const fullTitle = [record.name, source && source !== record.name ? source : null,
     record.quant, size, record.hasProjector ? '含视觉投影' : null].filter(Boolean).join(' · ')
   return (
-    <button
+    <BaseButton
       type="button"
       className={`cmp-model${active && !busy ? ' cmp-model--active' : ''}${busy ? ' cmp-model--busy' : ''}`}
-      disabled={disabled || busy}
-      title={disabled ? '正在生成，暂时不能切换模型' : fullTitle}
+      disabled={busy}
+      title={fullTitle}
       onClick={onPick}
     >
       <span className={`cmp-model__badge cmp-model__badge--${formatKey}`}>{badge}</span>
@@ -119,8 +134,8 @@ function ModelRow({
       {record.quant ? <span className="cmp-model__quant">{record.quant}</span> : null}
       {record.hasProjector ? <span className="cmp-model__vision">多模态</span> : null}
       {size ? <span className="cmp-model__size">{size}</span> : null}
-      {busy ? <RefreshIcon size={13} className="spin" /> : active ? <CheckIcon size={13} /> : null}
-    </button>
+      {busy ? <RefreshIcon size={12} className="spin" /> : active ? <CheckIcon size={12} /> : null}
+    </BaseButton>
   )
 }
 
@@ -150,6 +165,7 @@ export function ChatModelPicker() {
   const syncAllServices = useModelsStore((s) => s.syncAllServices)
   const syncAndRefreshLocal = useModelsStore((s) => s.syncAndRefreshLocal)
   const stopEngine = useModelsStore((s) => s.stopEngine)
+  const engineBusy = useModelsStore((s) => s.engineBusy)
   const stopAll = useModelsStore((s) => s.stopAll)
   const providers = useModelsStore((s) => s.providers)
   const providerModelsById = useModelsStore((s) => s.providerModelsById)
@@ -163,6 +179,7 @@ export function ChatModelPicker() {
   /** 点某个本地模型后的「二级加载面板」：先定上下文窗口，再真正加载。 */
   const [loadTarget, setLoadTarget] = useState<ModelRecord | null>(null)
   const [ctxDraft, setCtxDraft] = useState(8192)
+  const [hw, setHw] = useState<HwInfo | null>(null)
   const [customCtx, setCustomCtx] = useState('')
   const [stylePreset, setStylePreset] = useState<'precise' | 'balanced' | 'creative'>('balanced')
   const modelPopoverRef = useRef<HTMLSpanElement>(null)
@@ -214,6 +231,8 @@ export function ChatModelPicker() {
     const saved = readSavedCtx(record.id)
     setCtxDraft(saved ?? 8192)
     setCustomCtx(String(saved ?? 8192))
+    // 每次打开加载面板都从「平衡（默认）」起步，避免上一个模型的风格残留。
+    setStylePreset('balanced')
     setLoadTarget(record)
     setModelOpen(false)
   }
@@ -223,9 +242,9 @@ export function ChatModelPicker() {
     if (!loadTarget) return
     const ctx = Math.max(512, Math.min(1_048_576, Math.floor(ctxDraft) || 8192))
     writeSavedCtx(loadTarget.id, ctx)
-    // 采样参数属于会话级设置：按所选风格一并写入，减少加载后再调一遍。
+    // 采样参数属于会话级设置：按所选风格一并写入，选「平衡」即恢复默认参数。
     const preset = STYLE_PRESETS.find((item) => item.id === stylePreset)
-    if (preset && preset.id !== 'balanced') {
+    if (preset) {
       void useChatStore.getState().updateSessionConfig({
         temperature: preset.temperature,
         topP: preset.topP,
@@ -236,7 +255,7 @@ export function ChatModelPicker() {
     void switchTo(loadTarget, true, ctx)
   }
 
-  /** 启动服务但保持弹窗打开：服务进入运行态后会自动平铺出它的模型。 */
+  /** 启动外部服务但保持弹窗打开：外部服务进入运行态后会自动平铺出它的模型。 */
   const launchServiceInPlace = (svc: ServiceEntry) => {
     const task = svc.id === 'ollama' || svc.id === 'lmstudio'
       ? startService(svc.id as 'ollama' | 'lmstudio')
@@ -265,7 +284,7 @@ export function ChatModelPicker() {
   // 上次的残留值，加载后反而变化/消失，误导严重。窗口信息统一在弹层详情里看。
   const modelPillMeta = activeModel?.record.quant ?? null
   const modelMetaLine = [
-    activeModel?.record.sizeBytes ? formatBytes(activeModel.record.sizeBytes) : null,
+    displaySize(activeModel?.record.sizeBytes),
     engine.activeCtx ? `窗口 ${engine.activeCtx.toLocaleString()}` : null,
   ].filter(Boolean).join(' · ')
 
@@ -297,45 +316,85 @@ export function ChatModelPicker() {
   // 离开对话页时收起弹层：展开状态存在全局 ui store，不能留给下一次进入。
   useEffect(() => () => setModelOpen(false), [setModelOpen])
 
-  // 弹窗从顶部向下展开，窄窗口时向右收拢，避免被窗口边缘裁掉。
+  // 打开二级加载面板时读一次硬件信息，用于事前估算 KV 缓存与总内存需求。
+  useEffect(() => {
+    if (!loadTarget) return
+    let active = true
+    void ipc.hwProbe().then((info) => { if (active) setHw(info) }).catch(() => {})
+    return () => { active = false }
+  }, [loadTarget])
+
+  const memoryEstimate = useMemo(
+    () => loadTarget ? estimateLoadMemory(loadTarget.sizeBytes, ctxDraft, hw?.totalMemoryBytes) : null,
+    [loadTarget, ctxDraft, hw],
+  )
+
+  // 弹层 portal 到 body 并 fixed 定位：中栏 .fu-main / .chat-view 都是 overflow:hidden，
+  // 留在头部内会被左侧栏与右检查器裁掉。这里按中栏可用宽度自适应并收边，
+  // z-index 也提升到 --z-popover，避免抽屉态侧栏压住弹层。
+  // 异步刷新（服务探测 / 磁盘扫描）会改变列表高度，用 ResizeObserver 重算位置。
   useLayoutEffect(() => {
     if (!modelOpen) return
+    const menu = modelMenuRef.current
+    if (!menu) return
     const positionMenu = () => {
-      const menu = modelMenuRef.current
-      if (!menu) return
-      menu.style.left = '0px'
-      const rect = menu.getBoundingClientRect()
-      const margin = 12
-      const maxRight = window.innerWidth - margin
-      const shift = rect.right > maxRight ? maxRight - rect.right : rect.left < margin ? margin - rect.left : 0
-      menu.style.left = `${shift}px`
+      const trigger = modelPopoverRef.current
+      if (!trigger) return
+      const anchor = trigger.getBoundingClientRect()
+      const main = document.querySelector('.fu-main')?.getBoundingClientRect()
+      const margin = 10
+      // 可用区间取中栏（自动让开常驻左右侧栏）与视口的交集。
+      const leftBound = Math.max(margin, main?.left ?? margin)
+      const rightBound = Math.min(window.innerWidth - margin, main?.right ?? window.innerWidth - margin)
+      const available = Math.max(240, rightBound - leftBound - margin * 2)
+      const width = Math.min(404, available)
+      // 触发器在中栏右端：弹层右缘与触发器对齐，再收进中栏可用区间，
+      // 既不会越过右检查器，也不会为了避让而大幅左移显得脱离触发器。
+      const left = Math.min(
+        Math.max(anchor.right - width, leftBound + margin),
+        Math.max(leftBound + margin, rightBound - margin - width),
+      )
+      const below = window.innerHeight - anchor.bottom - margin
+      const above = anchor.top - margin
+      const openUp = below < 240 && above > below
+      const maxHeight = Math.max(180, Math.min(580, openUp ? above : below))
+      menu.style.width = `${width}px`
+      menu.style.left = `${left}px`
+      menu.style.maxHeight = `${maxHeight}px`
+      if (openUp) {
+        menu.style.top = 'auto'
+        menu.style.bottom = `${Math.max(margin, window.innerHeight - anchor.top + 8)}px`
+      } else {
+        menu.style.bottom = 'auto'
+        menu.style.top = `${anchor.bottom + 8}px`
+      }
     }
     positionMenu()
     window.addEventListener('resize', positionMenu)
-    return () => window.removeEventListener('resize', positionMenu)
-  }, [modelOpen])
+    window.addEventListener('scroll', positionMenu, true)
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(positionMenu)
+    observer?.observe(menu)
+    return () => {
+      window.removeEventListener('resize', positionMenu)
+      window.removeEventListener('scroll', positionMenu, true)
+      observer?.disconnect()
+    }
+  }, [modelOpen, local.length, runningServices.length, startableServices.length])
 
-  // 点击面板外部 / Esc 关闭。
+  // 点击面板外部 / Esc 关闭（portal 后菜单不再位于触发器的 DOM 子树内）。
   useEffect(() => {
     if (!modelOpen) return
     const onDown = (event: MouseEvent) => {
-      if (modelPopoverRef.current && !modelPopoverRef.current.contains(event.target as Node)) {
-        setModelOpen(false)
-      }
+      const target = event.target as Node
+      if (modelPopoverRef.current?.contains(target) || modelMenuRef.current?.contains(target)) return
+      setModelOpen(false)
     }
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        // 只关闭浮层，不让全局 Esc 顺带停止正在进行的生成。
-        event.preventDefault()
-        event.stopPropagation()
-        setModelOpen(false)
-      }
-    }
+    // 只消费 Esc 关闭浮层，不让全局 Esc 顺带停止正在进行的生成。
+    const popEsc = pushEscHandler(() => { setModelOpen(false); return true })
     window.addEventListener('mousedown', onDown)
-    window.addEventListener('keydown', onKey)
     return () => {
+      popEsc()
       window.removeEventListener('mousedown', onDown)
-      window.removeEventListener('keydown', onKey)
     }
   }, [modelOpen, setModelOpen])
 
@@ -343,18 +402,21 @@ export function ChatModelPicker() {
     <>
       <span className="chat-model-cluster">
         <span className="composer__model-label chat-model-picker" ref={modelPopoverRef}>
-          <button
+          <BaseButton
             type="button"
             className={`composer__model-name${modelOpen ? ' composer__model-name--open' : ''}`}
             title={`模型与运行时 · ${enginePhaseText}`}
+            aria-haspopup="dialog"
+            aria-expanded={modelOpen}
             onClick={() => setModelOpen(!modelOpen)}
           >
             <span className={`status-dot status-dot--${stateDot}`} title={enginePhaseText} />
+            <span className="sr-only">状态：{enginePhaseText}</span>
             <span className="model-name-full" title={modelLabel}>{modelLabel}</span>
             {modelPillMeta ? <span className="model-pill__meta">{modelPillMeta}</span> : null}
-            <ChevronDownIcon size={11} />
-          </button>
-          {modelOpen ? (
+            <ChevronDownIcon size={12} />
+          </BaseButton>
+          {modelOpen ? createPortal((
             <div className="composer__model-popover chat-model-picker__popover" ref={modelMenuRef}>
               <div className="cmp-head">
                 <span>模型与运行时</span>
@@ -387,17 +449,18 @@ export function ChatModelPicker() {
                 ) : null}
                 <div className="cmp-current__actions">
                   {canStopEngine ? (
-                    <button
+                    <BaseButton
                       type="button"
                       className="cmp-action"
                       title="卸载模型并释放内存，服务保持运行"
+                      disabled={engineBusy}
                       onClick={() => { setModelOpen(false); void stopEngine() }}
                     >
                       <StopIcon size={12} />
                       卸载模型
-                    </button>
+                    </BaseButton>
                   ) : null}
-                  <button
+                  <BaseButton
                     type="button"
                     className="cmp-action cmp-action--danger"
                     disabled={!canShutdown}
@@ -407,7 +470,7 @@ export function ChatModelPicker() {
                     onClick={() => setShutdownOpen(true)}
                   >
                     关闭模型与服务…
-                  </button>
+                  </BaseButton>
                 </div>
               </div>
 
@@ -431,7 +494,6 @@ export function ChatModelPicker() {
                         record={m.record}
                         active={m.id === activeId}
                         busy={busyId === m.id}
-                        disabled={streaming}
                         onPick={() => pickLocalModel(m.record)}
                       />
                     ))
@@ -449,15 +511,15 @@ export function ChatModelPicker() {
                         <span className="muted">{svcModels.length} 个模型</span>
                       </div>
                       {svcModels.length === 0 ? (
-                        <button
+                        <BaseButton
                           type="button"
                           className="cmp-model cmp-model--pull"
                           disabled={anyServiceBusy || !svc.config}
                           onClick={() => { if (svc.config) void pullProviderModels(svc.config) }}
                         >
-                          <RefreshIcon size={13} className={anyServiceBusy ? 'spin' : ''} />
+                          <RefreshIcon size={12} className={anyServiceBusy ? 'spin' : ''} />
                           拉取 {svc.name} 的模型
-                        </button>
+                        </BaseButton>
                       ) : (
                         svcModels.map((m) => (
                           <ModelRow
@@ -465,9 +527,11 @@ export function ChatModelPicker() {
                             record={m.record}
                             active={m.id === activeId}
                             busy={busyId === m.id}
-                            disabled={streaming}
                             onPick={() => {
-                              if (streaming) return
+                              if (streaming) {
+                                toast('info', '正在生成：本轮结束或停止后才能切换模型')
+                                return
+                              }
                               setModelOpen(false)
                               if (m.config && m.record) void switchToProviderModel(m.config, m.record)
                               else if (m.record) void switchTo(m.record)
@@ -483,7 +547,7 @@ export function ChatModelPicker() {
                   <div className="cmp-section">
                     <div className="cmp-section-label">本地已有 · 点按启动</div>
                     {startableServices.map((svc) => (
-                      <button
+                      <BaseButton
                         key={svc.id}
                         type="button"
                         className="cmp-service"
@@ -492,13 +556,13 @@ export function ChatModelPicker() {
                       >
                         <PlayIcon size={12} />
                         <span className="truncate">{svc.name}</span>
-                      </button>
+                      </BaseButton>
                     ))}
                   </div>
                 ) : null}
               </div>
             </div>
-          ) : null}
+          ), document.body) : null}
         </span>
       </span>
 
@@ -509,7 +573,7 @@ export function ChatModelPicker() {
         description={loadTarget
           ? `为「${modelDisplayName(loadTarget)}」设置加载参数，确认后开始加载（会先卸载当前模型）。`
           : undefined}
-        icon={<CpuIcon size={18} />}
+        icon={<CpuIcon size={16} />}
         tone="info"
         width={480}
         footer={
@@ -528,11 +592,15 @@ export function ChatModelPicker() {
         <div className="load-params">
           <div className="load-params__row">
             <span className="load-params__label">上下文窗口</span>
-            <span className="load-params__value">{Math.round(ctxDraft / 1024)}K tokens</span>
+            <span className="load-params__value">
+              {ctxDraft >= 1024 && ctxDraft % 1024 === 0
+                ? `${ctxDraft / 1024}K tokens`
+                : `${ctxDraft.toLocaleString()} tokens`}
+            </span>
           </div>
           <div className="load-params__chips">
             {CTX_CHOICES.map((choice) => (
-              <button
+              <BaseButton
                 key={choice.value}
                 type="button"
                 className={`load-chip${ctxDraft === choice.value ? ' load-chip--active' : ''}`}
@@ -540,7 +608,7 @@ export function ChatModelPicker() {
               >
                 <strong>{choice.label}</strong>
                 <small>{choice.hint}</small>
-              </button>
+              </BaseButton>
             ))}
             <label className={`load-chip load-chip--custom${CTX_CHOICES.some((c) => c.value === ctxDraft) ? '' : ' load-chip--active'}`}>
               <span>自定义</span>
@@ -566,7 +634,7 @@ export function ChatModelPicker() {
           </div>
           <div className="load-params__styles">
             {STYLE_PRESETS.map((preset) => (
-              <button
+              <BaseButton
                 key={preset.id}
                 type="button"
                 className={`load-style${stylePreset === preset.id ? ' load-style--active' : ''}`}
@@ -574,7 +642,7 @@ export function ChatModelPicker() {
               >
                 <strong>{preset.label}</strong>
                 <small>{preset.hint}</small>
-              </button>
+              </BaseButton>
             ))}
           </div>
           <span className="load-params__hint">风格只影响采样参数（温度 / Top P / Top K），之后仍可在右侧「行为」面板逐项微调。</span>
@@ -584,11 +652,30 @@ export function ChatModelPicker() {
             <li><strong>推荐</strong>：8K 起步（约 6000 汉字）；16GB 内存跑 7B/8B 的 4bit 模型建议不超过 16K。</li>
             <li><strong>代价</strong>：窗口越大 KV 缓存越占内存、加载越慢，推理速度基本不变。</li>
           </ul>
+          {memoryEstimate ? (
+            <div
+              className={`load-params__memory load-params__memory--${memoryEstimate.level}`}
+              role={memoryEstimate.level === 'impossible' ? 'alert' : 'status'}
+            >
+              <div className="load-params__memory-head">
+                <strong>{MEMORY_LABELS[memoryEstimate.level]}</strong>
+                <span>窗口 KV 约 {formatGb(memoryEstimate.kvBytes)}</span>
+              </div>
+              <p>
+                {memoryEstimate.requiredBytes > 0
+                  ? `预计共需 ${formatGb(memoryEstimate.requiredBytes)} 内存（权重 ×1.3 + KV 缓存）${hw ? `，本机物理内存 ${formatGb(hw.totalMemoryBytes)}` : ''}。`
+                  : '模型体积未知，仅能估算窗口 KV 缓存占用。'}
+                {memoryEstimate.level === 'impossible' || memoryEstimate.level === 'tight'
+                  ? ' 建议调小上下文窗口或换更小的量化版本，以免加载失败或换页卡顿。'
+                  : ''}
+              </p>
+            </div>
+          ) : null}
           {loadTarget ? (
             <div className="load-params__facts">
               {loadTarget.format ? <span>{loadTarget.format.toUpperCase()}</span> : null}
               {loadTarget.quant ? <span>{loadTarget.quant}</span> : null}
-              {loadTarget.sizeBytes > 0 ? <span>{formatBytes(loadTarget.sizeBytes)}</span> : null}
+              {displaySize(loadTarget.sizeBytes) ? <span>{displaySize(loadTarget.sizeBytes)}</span> : null}
               <span className="muted">超过模型自身上限的部分会被自动截断</span>
             </div>
           ) : null}

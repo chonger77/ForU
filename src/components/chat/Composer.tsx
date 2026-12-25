@@ -7,22 +7,20 @@ import { useChatStore } from '../../stores/chat'
 import { useModelsStore } from '../../stores/models'
 import { useUiStore } from '../../stores/ui'
 import {
+  ArrowRightIcon,
+  ClockIcon,
   FileTextIcon,
-  SendIcon,
-  StopIcon,
 } from '../ui/icons'
 import { ComposerAddMenu } from './ComposerAddMenu'
-import { ComposerAgentMode } from './ComposerAgentMode'
-import { ComposerModeSwitch } from './ComposerModeSwitch'
 import { ComposerContext } from './ComposerContext'
+import { ComposerGroupPicker, useComposerGroupPickerVisible } from './ComposerGroupPicker'
 import { ComposerQueue } from './ComposerQueue'
+import { ComposerSeasonalDecor, useResolvedSeason } from './ComposerSeasonalDecor'
 import { ComposerThinking } from './ComposerThinking'
-import { ComposerWorkspace } from './ComposerWorkspace'
 import { ContextMeter } from './ContextMeter'
-import { QuickPromptStrip } from './QuickPromptStrip'
 import { CapabilityChips } from './CapabilityChips'
-
-const MAX_IMAGE_BYTES = 20 * 1024 * 1024
+import { BaseButton } from "../ui/BaseButton"
+import { dataUrlBytes, isImageFileName, MAX_IMAGE_BYTES } from '../../lib/fileKind'
 
 /** 把本地 File 读成 data URL。 */
 function readAsDataUrl(file: File): Promise<string> {
@@ -89,13 +87,14 @@ export const Composer = memo(function Composer({ onSend }: { onSend: (text: stri
   const composingRef = useRef(false)
   const composedAtRef = useRef(0)
   const [dragging, setDragging] = useState(false)
-  const [quickOpen, setQuickOpen] = useState(false)
   const dragDepth = useRef(0)
   // 只有本会话在生成才压缩输入栏；别的会话后台生成时，这里保持正常输入态。
   const streamHere = streaming && streamSessionId === currentId
   const compactGeneration = streamHere && !draft && pendingImages.length === 0 && stagedIds.length === 0
   const workspacePath = useChatStore((s) => s.sessionConfig?.workspacePath ?? '')
   const agentMode = useChatStore((s) => s.sessionConfig?.agentMode ?? false)
+  const showGroupPicker = useComposerGroupPickerVisible()
+  const season = useResolvedSeason()
   // @ 文件引用：候选列表按会话缓存，避免每次按键都扫一遍工作区。
   const [mention, setMention] = useState<{ start: number; query: string } | null>(null)
   const [mentionFiles, setMentionFiles] = useState<string[]>([])
@@ -164,10 +163,13 @@ export const Composer = memo(function Composer({ onSend }: { onSend: (text: stri
         void (async () => {
           const imageItems: Array<{ name: string; dataUrl: string }> = []
           for (const path of paths) {
-            const lower = path.toLowerCase()
-            if (/\.(png|jpe?g|gif|webp|bmp|heic|heif)$/.test(lower)) {
+            if (isImageFileName(path)) {
               try {
                 const dataUrl = await ipc.imageDataUrl(path)
+                if (dataUrlBytes(dataUrl) > MAX_IMAGE_BYTES) {
+                  toast('error', `「${path.split(/[\\/]/).pop() ?? '图片'}」超过 20MB，无法作为图片发送`)
+                  continue
+                }
                 const name = path.split(/[\\/]/).pop() ?? '图片'
                 imageItems.push({ name, dataUrl })
               } catch (error) {
@@ -328,16 +330,19 @@ export const Composer = memo(function Composer({ onSend }: { onSend: (text: stri
             extensions: [
               'txt', 'md', 'markdown', 'json', 'csv', 'log', 'toml', 'yaml', 'yml',
               'rs', 'ts', 'tsx', 'js', 'jsx', 'py', 'go', 'java', 'c', 'h', 'cpp', 'css', 'html',
-              'pdf', 'png', 'jpg', 'jpeg', 'gif', 'webp',
+              'pdf', 'png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'heic', 'heif',
             ],
           },
         ],
       })
       const paths = Array.isArray(selected) ? selected : selected ? [selected] : []
       for (const p of paths) {
-        const lower = p.toLowerCase()
-        if (/\.(png|jpe?g|gif|webp)$/.test(lower)) {
+        if (isImageFileName(p)) {
           const dataUrl = await ipc.imageDataUrl(p)
+          if (dataUrlBytes(dataUrl) > MAX_IMAGE_BYTES) {
+            toast('error', `「${p.split(/[\\/]/).pop() ?? '图片'}」超过 20MB，无法作为图片发送`)
+            continue
+          }
           addPendingImage(p.split(/[\\/]/).pop() ?? '图片', dataUrl)
         } else {
           await addAttachment(p)
@@ -362,13 +367,18 @@ export const Composer = memo(function Composer({ onSend }: { onSend: (text: stri
       const selected = await open({
         multiple: true,
         directory: false,
-        filters: [{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'heic'] }],
+        filters: [{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'heic', 'heif'] }],
       })
       const paths = Array.isArray(selected) ? selected : selected ? [selected] : []
       const items: Array<{ name: string; dataUrl: string }> = []
       for (const p of paths) {
         try {
-          items.push({ name: p.split(/[\\/]/).pop() ?? '图片', dataUrl: await ipc.imageDataUrl(p) })
+          const dataUrl = await ipc.imageDataUrl(p)
+          if (dataUrlBytes(dataUrl) > MAX_IMAGE_BYTES) {
+            toast('error', `「${p.split(/[\\/]/).pop() ?? '图片'}」超过 20MB，无法作为图片发送`)
+            continue
+          }
+          items.push({ name: p.split(/[\\/]/).pop() ?? '图片', dataUrl })
         } catch (error) {
           toast('error', `读取图片失败：${errorMessage(error)}`)
         }
@@ -379,11 +389,16 @@ export const Composer = memo(function Composer({ onSend }: { onSend: (text: stri
     }
   }
 
+  // 新建 / 切换 / 删除会话、点选空态建议后由 ui store 请求聚焦输入框。
+  const focusComposerTick = useUiStore((s) => s.focusComposerTick)
+  useEffect(() => {
+    if (focusComposerTick > 0) textareaRef.current?.focus()
+  }, [focusComposerTick])
+
   // 侧栏快捷入口发起的一次性动作，由输入框消费后立即清除。
   useEffect(() => {
     if (!composerAction) return
     if (composerAction === 'image') void pickImages()
-    else window.setTimeout(() => setQuickOpen(true), 0)
     clearComposerAction()
     textareaRef.current?.focus()
     // eslint-disable-next-line react-hooks/exhaustive-deps -- 仅在动作变化时触发一次
@@ -419,204 +434,202 @@ export const Composer = memo(function Composer({ onSend }: { onSend: (text: stri
       {/* 排队面板：生成中/加载窗口期排队的消息在这里管理（插队、编辑、删除）。 */}
       <ComposerQueue />
 
+      {/* 普通态只有 .composer__inner 这一张圆角输入卡；
+          分组 / Agent 态才由 .composer__deck 变成紧凑二层暗面，
+          上行只放一枚自动归类的分组芯片；季节氛围层始终贴在最外层顶沿。 */}
       <div
-        className={`composer__inner${compactGeneration ? ' composer__inner--generating' : ''}${dragging ? ' composer__inner--dragging' : ''}`}
-        onDragEnter={(event) => {
-          event.preventDefault()
-          dragDepth.current += 1
-          setDragging(true)
-        }}
-        onDragOver={(event) => event.preventDefault()}
-        onDragLeave={(event) => {
-          event.preventDefault()
-          dragDepth.current -= 1
-          if (dragDepth.current <= 0) {
-            dragDepth.current = 0
-            setDragging(false)
-          }
-        }}
-        onDrop={onDrop}
+        className={`composer__deck${showGroupPicker ? '' : ' composer__deck--bare'}`}
+        data-season={season === 'off' ? undefined : season}
       >
-        {dragging ? (
-          <div className="composer__drop-overlay">松开以添加文件 / 图片到当前对话</div>
-        ) : null}
+        <ComposerSeasonalDecor />
+        {showGroupPicker ? <ComposerGroupPicker /> : null}
 
-        {/* 待发送的文件 / 图片与视觉不支持提示：统一收成单条紧凑上下文区，支持一键清空。 */}
-        <ComposerContext />
-
-        <textarea
-          ref={textareaRef}
-          className="composer__textarea"
-          value={draft}
-          rows={1}
-          placeholder={
-            streamHere
-              ? (compactGeneration ? '正在生成…' : '输入后按 Enter 加入队列，本轮结束后自动发送…')
-              : streaming
-                ? '另一会话正在后台生成，输入后按 Enter 排队发送…'
-                : pendingImages.length > 0
-                ? '补充说明这张图片（可直接发送）…'
-                : agentMode
-                  ? '给 ForU 发消息，@ 引用文件或拖入附件…'
-                  : '给 ForU 发消息…'
-          }
-          onChange={(event) => {
-            const value = event.target.value.slice(0, MAX_MESSAGE_CHARS)
-            setDraft(value)
-            syncMention(value, event.target.selectionStart)
-          }}
-          onBlur={() => setMention(null)}
-          onPaste={onPaste}
-          onCompositionStart={() => { composingRef.current = true }}
-          onCompositionEnd={() => {
-            composingRef.current = false
-            composedAtRef.current = Date.now()
-          }}
-          onKeyDown={(event) => {
-            // @ 引用候选优先：↑↓ 选择、Enter/Tab 插入、Esc 关闭，不触发发送。
-            if (mention && mentionMatches.length > 0 && !event.nativeEvent.isComposing) {
-              if (event.key === 'ArrowDown') {
-                event.preventDefault()
-                setMentionIndex((index) => (index + 1) % mentionMatches.length)
-                return
-              }
-              if (event.key === 'ArrowUp') {
-                event.preventDefault()
-                setMentionIndex((index) => (index - 1 + mentionMatches.length) % mentionMatches.length)
-                return
-              }
-              if (event.key === 'Enter' || event.key === 'Tab') {
-                event.preventDefault()
-                applyMention(mentionMatches[Math.min(mentionIndex, mentionMatches.length - 1)])
-                return
-              }
-              if (event.key === 'Escape') {
-                event.preventDefault()
-                setMention(null)
-                return
-              }
-            }
-            if (event.key !== 'Enter' || event.shiftKey) return
-            // 三重保护：原生 isComposing、keyCode 229（IME 处理中）、以及刚结束组字的时间窗。
-            if (
-              event.nativeEvent.isComposing ||
-              event.keyCode === 229 ||
-              composingRef.current ||
-              Date.now() - composedAtRef.current < 80
-            ) {
-              return
-            }
+        <div
+          className={`composer__inner${compactGeneration ? ' composer__inner--generating' : ''}${dragging ? ' composer__inner--dragging' : ''}`}
+          onDragEnter={(event) => {
             event.preventDefault()
-            submit()
+            dragDepth.current += 1
+            setDragging(true)
           }}
-        />
+          onDragOver={(event) => event.preventDefault()}
+          onDragLeave={(event) => {
+            event.preventDefault()
+            dragDepth.current -= 1
+            if (dragDepth.current <= 0) {
+              dragDepth.current = 0
+              setDragging(false)
+            }
+          }}
+          onDrop={onDrop}
+        >
+          {dragging ? (
+            <div className="composer__drop-overlay">松开以添加文件 / 图片到当前对话</div>
+          ) : null}
 
-        {mention && mentionMatches.length > 0 ? (
-          <div className="composer__mentions" role="listbox" aria-label="引用工作区文件">
-            <div className="composer__mentions-head">引用文件 · ↑↓ 选择 · Enter 插入</div>
-            {mentionMatches.map((file, index) => (
-              <button
-                key={file}
-                type="button"
-                role="option"
-                aria-selected={index === mentionIndex}
-                className={`composer__mention${index === mentionIndex ? ' composer__mention--active' : ''}`}
-                // mousedown 时插入并阻止默认行为，避免 textarea 先失焦导致点击丢失。
-                onMouseDown={(event) => {
+          {/* 待发送的文件 / 图片与视觉不支持提示：统一收成单条紧凑上下文区，支持一键清空。 */}
+          <ComposerContext />
+
+          <textarea
+            ref={textareaRef}
+            className="composer__textarea"
+            value={draft}
+            rows={1}
+            placeholder={
+              streamHere
+                ? (compactGeneration ? '正在生成…' : '输入后按 Enter 加入队列，本轮结束后自动发送…')
+                : streaming
+                  ? '另一会话正在后台生成，输入后按 Enter 排队发送…'
+                  : '随时提问，@ 可提及，/ 可执行操作'
+            }
+            onChange={(event) => {
+              const value = event.target.value.slice(0, MAX_MESSAGE_CHARS)
+              setDraft(value)
+              syncMention(value, event.target.selectionStart)
+            }}
+            onBlur={() => setMention(null)}
+            onPaste={onPaste}
+            onCompositionStart={() => { composingRef.current = true }}
+            onCompositionEnd={() => {
+              composingRef.current = false
+              composedAtRef.current = Date.now()
+            }}
+            onKeyDown={(event) => {
+              // @ 引用候选优先：↑↓ 选择、Enter/Tab 插入、Esc 关闭，不触发发送。
+              if (mention && mentionMatches.length > 0 && !event.nativeEvent.isComposing) {
+                if (event.key === 'ArrowDown') {
                   event.preventDefault()
-                  applyMention(file)
+                  setMentionIndex((index) => (index + 1) % mentionMatches.length)
+                  return
+                }
+                if (event.key === 'ArrowUp') {
+                  event.preventDefault()
+                  setMentionIndex((index) => (index - 1 + mentionMatches.length) % mentionMatches.length)
+                  return
+                }
+                if (event.key === 'Enter' || event.key === 'Tab') {
+                  event.preventDefault()
+                  applyMention(mentionMatches[Math.min(mentionIndex, mentionMatches.length - 1)])
+                  return
+                }
+                if (event.key === 'Escape') {
+                  event.preventDefault()
+                  setMention(null)
+                  return
+                }
+              }
+              if (event.key !== 'Enter' || event.shiftKey) return
+              // 三重保护：原生 isComposing、keyCode 229（IME 处理中）、以及刚结束组字的时间窗。
+              if (
+                event.nativeEvent.isComposing ||
+                event.keyCode === 229 ||
+                composingRef.current ||
+                Date.now() - composedAtRef.current < 80
+              ) {
+                return
+              }
+              event.preventDefault()
+              submit()
+            }}
+          />
+
+          {mention && mentionMatches.length > 0 ? (
+            <div className="composer__mentions" role="listbox" aria-label="引用工作区文件">
+              <div className="composer__mentions-head">引用文件 · ↑↓ 选择 · Enter 插入</div>
+              {mentionMatches.map((file, index) => (
+                <BaseButton
+                  key={file}
+                  type="button"
+                  role="option"
+                  aria-selected={index === mentionIndex}
+                  className={`composer__mention${index === mentionIndex ? ' composer__mention--active' : ''}`}
+                  // mousedown 时插入并阻止默认行为，避免 textarea 先失焦导致点击丢失。
+                  onMouseDown={(event) => {
+                    event.preventDefault()
+                    applyMention(file)
+                  }}
+                >
+                  <FileTextIcon size={12} />
+                  <span className="composer__mention-path">{file}</span>
+                </BaseButton>
+              ))}
+            </div>
+          ) : null}
+
+          <div className="composer__bar">
+            <div className="composer__tools">
+              {/* 左段：+ 附件 · ✨ 模型名 · 思考档位，严格左对齐。 */}
+              <ComposerAddMenu
+                onPickFile={() => void pickFile()}
+                onPickFolder={() => void pickFolder()}
+                onPickImages={() => void pickImages()}
+                onScreenshot={() => {
+                  textareaRef.current?.focus()
+                  toast('info', '直接粘贴截图即可提问（⌘V / Ctrl+V）')
                 }}
-              >
-                <FileTextIcon size={12} />
-                <span className="composer__mention-path">{file}</span>
-              </button>
-            ))}
-          </div>
-        ) : null}
+                onUsePrompt={(text) => {
+                  // 草稿非空时追加而非覆盖，避免误丢用户已经写好的内容。
+                  const current = draft.trim()
+                  const next = current ? `${current}\n\n${text}` : text
+                  setDraft(next.slice(0, MAX_MESSAGE_CHARS))
+                  textareaRef.current?.focus()
+                }}
+              />
+              <ComposerThinking compact />
+              <CapabilityChips />
+              <ContextMeter quietWhenEmpty />
 
-        {quickOpen && !streaming ? (
-          <div className="composer__quick-panel">
-            <QuickPromptStrip
-              selectedPrompt={draft}
-              onPick={(prompt) => {
-                setDraft(prompt)
-                setQuickOpen(false)
-                textareaRef.current?.focus()
-              }}
-            />
-          </div>
-        ) : null}
-
-        <div className="composer__bar">
-          <div className="composer__tools">
-            {!compactGeneration ? (
-              <>
-                {/* 图四：左下角只留 [+] 与紧凑「对话 ⌄」下拉；
-                    联网搜索 / 工具调用已收进 + 菜单，思考等级移到右下角发送键旁。 */}
-                <ComposerModeSwitch />
-                <ComposerAddMenu
-                  onPickFile={() => void pickFile()}
-                  onPickFolder={() => void pickFolder()}
-                  onPickImages={() => void pickImages()}
-                  onScreenshot={() => {
-                    textareaRef.current?.focus()
-                    toast('info', '直接粘贴截图即可提问（⌘V / Ctrl+V）')
-                  }}
-                  onUsePrompt={(text) => {
-                    setDraft(text.slice(0, MAX_MESSAGE_CHARS))
-                    textareaRef.current?.focus()
-                  }}
-                />
-                {/* 工作区目录胶囊与批准方式只在 Agent 编码模式出现；
-                    对话模式下左下角就只有 [对话 ⌄] 与 [+]。 */}
-                <ComposerWorkspace />
-                {workspacePath && agentMode ? <ComposerAgentMode /> : null}
-              </>
-            ) : null}
-
-            {pendingImages.length > 0 ? (
-              <span className="composer__hint">{pendingImages.length} 张图片待发送</span>
-            ) : null}
-            {/* 其它会话在后台生成：给一条安静提示，此时发送会排进该会话队列。 */}
-            {streaming && !streamHere ? (
-              <span className="composer__hint">另一会话正在后台生成回复…</span>
-            ) : null}
-          </div>
-          <div className="composer__actions">
-            {/* 图四：思考等级仅在模型支持时渲染，紧挨发送键；能力开关开启后的可点掉小标签同理。 */}
-            <CapabilityChips />
-            <ComposerThinking />
-            {/* 上下文占用移到发送按钮左侧：只留进度条 + 百分比，点开仍是完整记忆面板。 */}
-            <ContextMeter />
-            {draft.length > 2000 ? <span className="composer__hint">{draft.length} 字</span> : null}
-            {/* 单按钮状态机（无文字，只有图标）：
-                - 空闲：纸飞机发送（空草稿禁用）；
-                - 生成中且没输入内容：停止方块；
-                - 生成中又输入了内容：切回纸飞机（点击=排队），清空输入再回到停止。 */}
-            {streamHere && !canSend ? (
-              <button
-                type="button"
-                className="composer__send composer__send--stop"
-                aria-label="停止生成"
-                title="停止生成（Esc）"
-                onClick={() => void stop()}
-              >
-                <StopIcon size={14} />
-              </button>
-            ) : (
-              <button
-                type="button"
-                className={`composer__send${streaming ? ' composer__send--queue' : ''}${(streaming ? canQueue : canSend) ? ' composer__send--armed' : ''}`}
-                aria-label={streaming ? '加入队列' : '发送'}
-                title={streaming
-                  ? '加入队列：本轮回答结束后自动发送（Enter 同效）'
-                  : '发送（Enter）· 换行用 Shift + Enter'}
-                disabled={streaming ? !canQueue : !canSend}
-                onClick={submit}
-              >
-                <SendIcon size={15} />
-              </button>
-            )}
+              {pendingImages.length > 0 ? (
+                <span className="composer__hint">{pendingImages.length} 张图片待发送</span>
+              ) : null}
+              {/* 其它会话在后台生成：给一条安静提示，此时发送会排进该会话队列。 */}
+              {streaming && !streamHere ? (
+                <span className="composer__hint">另一会话正在后台生成回复…</span>
+              ) : null}
+            </div>
+            <div className="composer__actions">
+              {/* 右段：只保留圆形箭头发送键，严格右对齐。 */}
+              {draft.length > 2000 ? <span className="composer__hint composer__hint--count">{draft.length} 字</span> : null}
+              {/* 单按钮状态机（无文字，只有图标）：
+                  - 空闲：纸飞机发送（空草稿禁用）；
+                  - 生成中且没输入内容：停止方块；
+                  - 生成中又输入了内容：切回纸飞机（点击=排队），清空输入再回到停止。 */}
+              {streamHere && !canSend ? (
+                <BaseButton
+                  type="button"
+                  className="composer__send composer__send--stop"
+                  aria-label="停止生成"
+                  title="停止生成（Esc）"
+                  onClick={() => void stop()}
+                >
+                  <span className="composer__stop-glyph" aria-hidden="true" />
+                </BaseButton>
+              ) : streaming ? (
+                /* 排队态：与发送态同为图标钮，但换钟表图标 + 「排队」文字，
+                   不再与纸飞机同形，避免被误以为会打断当前生成。 */
+                <BaseButton
+                  type="button"
+                  className={`composer__send composer__send--queue${canQueue ? ' composer__send--armed' : ''}`}
+                  aria-label="加入队列"
+                  title="加入队列：本轮回答结束后自动发送（Enter 同效）"
+                  disabled={!canQueue}
+                  onClick={submit}
+                >
+                  <ClockIcon size={14} />
+                  <span className="composer__send-label">排队</span>
+                </BaseButton>
+              ) : (
+                <BaseButton
+                  type="button"
+                  className={`composer__send${canSend ? ' composer__send--armed' : ''}`}
+                  aria-label="发送"
+                  title="发送（Enter）· 换行用 Shift + Enter"
+                  disabled={!canSend}
+                  onClick={submit}
+                >
+                  <ArrowRightIcon size={14} />
+                </BaseButton>
+              )}
+            </div>
           </div>
         </div>
       </div>

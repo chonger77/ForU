@@ -5,9 +5,15 @@ import { describe, expect, it, vi } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
 import type { ToolCallEntry, ToolMeta } from '../../lib/types'
 
-vi.mock('../../stores/chat', () => ({
-  useChatStore: { getState: () => ({ currentId: 'session-1' }) },
-}))
+vi.mock('../../stores/chat', () => {
+  const state = { currentId: 'session-1' }
+  return {
+    useChatStore: Object.assign(
+      (selector: (s: typeof state) => unknown) => selector(state),
+      { getState: () => state },
+    ),
+  }
+})
 vi.mock('../../stores/ui', () => ({
   useUiStore: { getState: () => ({ toast: vi.fn() }) },
 }))

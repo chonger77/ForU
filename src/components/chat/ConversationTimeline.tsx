@@ -5,6 +5,7 @@ import { answeredUserMessages } from '../../lib/timelineTurns'
 import { previewText } from '../../lib/utils'
 import { useChatStore } from '../../stores/chat'
 import { useUiStore } from '../../stores/ui'
+import { BaseButton } from "../ui/BaseButton"
 
 /**
  * 对话记录时间线。
@@ -75,16 +76,25 @@ export function ConversationTimeline() {
       <div
         className="ctimeline__panel"
         style={{ '--ctimeline-width': `${panelWidth}px` } as CSSProperties}
-        onMouseEnter={() => setOpen(true)}
         onMouseLeave={() => { setOpen(false); setActiveId(null) }}
+        onBlur={(event) => {
+          if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+            setOpen(false)
+            setActiveId(null)
+          }
+        }}
       >
         {/* 收起态把手：每条用户消息一条横线，竖排均匀铺开，末条深色代表最新。
-            悬浮展开成列表时由 CSS 淡出；点击也能直接展开（不依赖精细悬浮）。 */}
-        <button
+            只在刻度线把手上触发悬浮展开，避免整条右边缘误触；点击 / 聚焦同样可展开。
+            面板是它的父节点，鼠标移入展开后的列表（子节点）不会触发 panel 的 mouseleave。 */}
+        <BaseButton
           type="button"
           className="ctimeline__handle"
           aria-label="展开对话记录"
+          aria-expanded={open}
+          onMouseEnter={() => setOpen(true)}
           onClick={() => setOpen(true)}
+          onFocus={() => setOpen(true)}
         >
           {turns.slice(-40).map((turn) => (
             <span
@@ -92,10 +102,10 @@ export function ConversationTimeline() {
               className={`ctimeline__handle-line${turn.id === turns[turns.length - 1]?.id ? ' ctimeline__handle-line--last' : ''}`}
             />
           ))}
-        </button>
+        </BaseButton>
         <div className="ctimeline__list" key={currentId ?? 'none'}>
           {turns.map((turn, i) => (
-            <button
+            <BaseButton
               key={turn.id}
               type="button"
               style={{ '--i': i } as CSSProperties}
@@ -106,7 +116,7 @@ export function ConversationTimeline() {
             >
               <span className="ctimeline__item-label">{turn.label}</span>
               <span className="ctimeline__item-tick" />
-            </button>
+            </BaseButton>
           ))}
         </div>
       </div>

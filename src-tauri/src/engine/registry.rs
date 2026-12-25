@@ -45,6 +45,8 @@ pub struct RuntimeProbe {
     pub size_bytes: u64,
     /// Python 运行时的 venv 解释器版本（形如 "3.11"），非 Python 运行时为空串。
     pub python_version: String,
+    /// 外部服务的安装方式（homebrew | standalone | unknown），其余运行时为空串。
+    pub install_method: String,
 }
 
 /// 探测缓存。键为运行时 id —— 进程内数据目录唯一（AppState 启动时解析一次），
@@ -348,13 +350,403 @@ async fn run_pip_streaming(
         return Err(AppError::Engine(format!(
             "安装 {label} 失败：\n{}",
             if message.is_empty() {
-                "pip 未输出错误详情，请检查源设置后重试".to_string()
+                format!("{label} 未输出错误详情，请检查源设置与网络后重试")
             } else {
                 message.into_iter().rev().collect::<Vec<_>>().join("\n")
             }
         )));
     }
     Ok(())
+}
+
+/// 判定 Ollama 的安装方式。
+/// Homebrew 安装的 CLI 不含 `ollama update` 子命令（即便版本已到 0.40.x），
+/// 必须走 `brew update && brew upgrade ollama`，不能误报「CLI 版本过旧」。
+fn ollama_install_method_from_path(bin: Option<&Path>) -> Option<&'static str> {
+    let path = bin?;
+    let text = path.to_string_lossy().to_lowercase();
+    if text.contains("homebrew") || text.contains("/cellar/") {
+        return Some("homebrew");
+    }
+    if text.contains("ollama.app") || text.contains("/.ollama/") {
+        return Some("standalone");
+    }
+    None
+}
+
+pub fn ollama_install_method(bin: Option<&Path>, data_dir: &Path) -> String {
+    if let Some(method) = ollama_install_method_from_path(bin) {
+        return method.into();
+    }
+    if let Some(brew) = resolve_binary(&["brew"], data_dir) {
+        let listed = run_version(&brew, &["list", "--versions", "ollama"]);
+        let mut parts = listed.split_whitespace();
+        if parts.next() == Some("ollama")
+            && parts
+                .next()
+                .is_some_and(|v| v.chars().next().is_some_and(|c| c.is_ascii_digit()))
+        {
+            return "homebrew".into();
+        }
+    }
+    if bin.is_some() {
+        return "standalone".into();
+    }
+    "unknown".into()
+}
+
+/// 执行一条外部服务更新命令，把 stdout/stderr 实时推到安装事件通道。
+async fn run_external_update_cmd(
+    program: &Path,
+    args: &[&str],
+    label: &str,
+    on_event: Option<&Channel<RuntimeInstallEvent>>,
+) -> AppResult<()> {
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
+    let mut child = tokio::process::Command::new(program)
+        .args(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| AppError::Engine(format!("执行 {label} 失败: {e}")))?;
+    let tail = Arc::new(Mutex::new(VecDeque::<String>::new()));
+    let mut readers = Vec::new();
+    if let Some(stream) = child.stdout.take() {
+        readers.push(spawn_pip_reader(
+            stream,
+            Arc::clone(&tail),
+            "ollama".to_string(),
+            on_event.cloned(),
+        ));
+    }
+    if let Some(stream) = child.stderr.take() {
+        readers.push(spawn_pip_reader(
+            stream,
+            Arc::clone(&tail),
+            "ollama".to_string(),
+            on_event.cloned(),
+        ));
+    }
+    let status = match tokio::time::timeout(std::time::Duration::from_secs(900), child.wait()).await
+    {
+        Ok(Ok(status)) => status,
+        Ok(Err(e)) => return Err(AppError::Engine(format!("等待 {label} 失败: {e}"))),
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(AppError::Engine(format!(
+                "{label} 超过 15 分钟仍无结果，已终止"
+            )));
+        }
+    };
+    for reader in readers {
+        let _ = reader.await;
+    }
+    if !status.success() {
+        let lines: Vec<String> = tail.lock().await.iter().rev().take(8).cloned().collect();
+        let detail = if lines.is_empty() {
+            format!("{label} 未输出错误详情，请检查网络或权限后重试")
+        } else {
+            lines.join("\n")
+        };
+        return Err(AppError::Engine(format!("{label} 失败：\n{detail}")));
+    }
+    Ok(())
+}
+
+/// 从 `brew services list` 输出判断 ollama 是否由 Homebrew 托管且已启动。
+fn brew_service_started(list: &str) -> bool {
+    list.lines().any(|line| {
+        let mut parts = line.split_whitespace();
+        parts.next() == Some("ollama") && parts.next() == Some("started")
+    })
+}
+
+/// 读取运行中 Ollama 服务的 `/api/version`，读不到返回 None。
+async fn ollama_service_version(client: &reqwest::Client) -> Option<String> {
+    let json = client
+        .get("http://127.0.0.1:11434/api/version")
+        .timeout(std::time::Duration::from_secs(2))
+        .send()
+        .await
+        .ok()?
+        .json::<serde_json::Value>()
+        .await
+        .ok()?;
+    let version = json.get("version")?.as_str()?.trim().to_string();
+    (!version.is_empty()).then_some(version)
+}
+
+/// 轮询 `/api/version`，直到与本机 CLI 版本对齐或超时。
+async fn wait_for_ollama_version(
+    client: &reqwest::Client,
+    expected: &str,
+    tries: usize,
+) -> Option<String> {
+    for _ in 0..tries {
+        if let Some(version) = ollama_service_version(client).await {
+            if version == expected {
+                return Some(version);
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+    None
+}
+
+/// 升级后自动重启运行中的 Ollama 服务，让新二进制立即生效。
+///
+/// 背景：`brew upgrade ollama` / `ollama update` 只替换磁盘上的可执行文件，
+/// 已在运行的 `ollama serve` 仍是旧进程，`/api/version` 会继续回报旧版本，
+/// 用户必须手动重启服务才能在界面看到新版本。这里自动按安装方式重启并等待
+/// 服务版本与本机 CLI 版本对齐；返回 `Ok(Some(version))` 表示已完成对齐。
+/// 服务未运行或本机 CLI 版本未知时返回 `Ok(None)`（下次启动自然使用新版本）。
+pub async fn restart_ollama_service(
+    client: &reqwest::Client,
+    data_dir: &Path,
+    on_event: Option<&Channel<RuntimeInstallEvent>>,
+) -> AppResult<Option<String>> {
+    let emit = |message: String| {
+        if let Some(channel) = on_event {
+            let _ = channel.send(RuntimeInstallEvent::Starting {
+                runtime_id: "ollama".into(),
+                version: String::new(),
+                message,
+            });
+        }
+    };
+    let cli_version = runtime_version("ollama", data_dir);
+    if cli_version.is_empty() {
+        return Ok(None);
+    }
+    let Some(old_version) = ollama_service_version(client).await else {
+        return Ok(None);
+    };
+    if old_version == cli_version {
+        return Ok(None);
+    }
+    emit(format!("正在重启 Ollama 服务以启用 {cli_version} …"));
+
+    // 先探测 Homebrew / launchd 托管方式，优先用系统服务管理器重启，
+    // 保持进程归属与开机自启配置不变。
+    let dir = data_dir.to_path_buf();
+    let managed_plan: Option<(String, PathBuf, Vec<String>)> =
+        tokio::task::spawn_blocking(move || {
+            let brew = resolve_binary(&["brew"], &dir);
+            let method = ollama_install_method(runtime_path("ollama", &dir).as_deref(), &dir);
+            if method == "homebrew" {
+                if let Some(brew) = &brew {
+                    let listed = run_version(brew, &["services", "list"]);
+                    if brew_service_started(&listed) {
+                        return Some((
+                            "Homebrew 重启 Ollama 服务".into(),
+                            brew.clone(),
+                            vec!["services".into(), "restart".into(), "ollama".into()],
+                        ));
+                    }
+                }
+                if let Some(home) = std::env::var_os("HOME") {
+                    let plist = std::path::Path::new(&home)
+                        .join("Library/LaunchAgents/homebrew.mxcl.ollama.plist");
+                    if plist.is_file() {
+                        let uid = run_version(Path::new("/usr/bin/id"), &["-u"]);
+                        let uid = uid.trim();
+                        if !uid.is_empty() {
+                            return Some((
+                                "launchd 重启 Ollama 服务".into(),
+                                PathBuf::from("/bin/launchctl"),
+                                vec!["kickstart".into(), "-k".into(), format!("gui/{uid}/homebrew.mxcl.ollama")],
+                            ));
+                        }
+                    }
+                }
+            }
+            None
+        })
+        .await
+        .unwrap_or(None);
+
+    // 第一优先：Homebrew / launchd 托管重启，保持进程归属与开机自启配置不变。
+    // 只有接口版本真正对齐才算成功；否则继续走直接重启兜底。
+    if let Some((label, program, args)) = managed_plan {
+        emit(format!("正在{label} …"));
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        if run_external_update_cmd(&program, &arg_refs, &label, None)
+            .await
+            .is_ok()
+        {
+            if let Some(version) = wait_for_ollama_version(client, &cli_version, 20).await {
+                emit(format!("Ollama 服务已重启，当前运行 {version}"));
+                return Ok(Some(version));
+            }
+        }
+        emit(format!("{label} 未使新版本生效，尝试直接重启服务进程 …"));
+    }
+
+    // 兜底：停掉旧进程；若 launchd 会自动拉起则直接复用，否则分离式启动新二进制。
+    let bin = runtime_path("ollama", data_dir);
+    tokio::task::spawn_blocking(move || {
+        crate::engine::services::terminate_external("ollama");
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        if let Some(bin) = bin {
+            #[cfg(unix)]
+            {
+                let _ = std::process::Command::new("nohup")
+                    .arg(&bin)
+                    .arg("serve")
+                    .env("PATH", crate::engine::services::augmented_path())
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn();
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                const DETACHED_PROCESS: u32 = 0x0000_0008;
+                const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+                let _ = std::process::Command::new(&bin)
+                    .arg("serve")
+                    .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
+                    .env("PATH", crate::engine::services::augmented_path())
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn();
+            }
+        }
+    })
+    .await
+    .ok();
+
+    if let Some(version) = wait_for_ollama_version(client, &cli_version, 30).await {
+        emit(format!("Ollama 服务已重启，当前运行 {version}"));
+        return Ok(Some(version));
+    }
+    Err(AppError::Engine(format!(
+        "已尝试自动重启 Ollama 服务，但接口仍回报旧版本 {old_version}（本机 CLI 为 {cli_version}）。请在终端执行 `brew services restart ollama` 后点「重新探测」。"
+    )))
+}
+
+/// 更新 Ollama 外部服务本体。
+///
+/// 策略按安装方式排列，逐级兜底：
+///   Homebrew → `brew update`（刷新 tap）→ `brew upgrade ollama` → `ollama update`（若支持）→ 手动命令/官网
+///   独立安装 → `ollama update`（若支持）→ `brew upgrade ollama`（若由 brew 安装）→ 手动命令/官网
+/// 每步都把真实输出推送到界面，失败时保留最后一条真实错误与可执行的兜底命令。
+/// 升级成功后会自动重启运行中的服务，避免界面仍显示旧版本。
+pub async fn update_ollama(
+    client: &reqwest::Client,
+    data_dir: &Path,
+    on_event: Option<&Channel<RuntimeInstallEvent>>,
+) -> AppResult<()> {
+    let dir = data_dir.to_path_buf();
+    let (bin, brew, method, supports_update, brew_has_ollama) =
+        tokio::task::spawn_blocking(move || {
+            let bin = runtime_path("ollama", &dir);
+            let brew = resolve_binary(&["brew"], &dir);
+            let method = ollama_install_method(bin.as_deref(), &dir);
+            let supports_update = bin.as_ref().is_some_and(|b| {
+                let help = run_version(b, &["update", "--help"]).to_lowercase();
+                !help.contains("unknown command")
+                    && !help.contains("unknown subcommand")
+                    && !help.contains("unrecognized")
+            });
+            let brew_has_ollama = brew.as_ref().is_some_and(|b| {
+                let listed = run_version(b, &["list", "--versions", "ollama"]);
+                listed.split_whitespace().next() == Some("ollama")
+            });
+            (bin, brew, method, supports_update, brew_has_ollama)
+        })
+        .await
+        .unwrap_or((None, None, "unknown".into(), false, false));
+
+    let mut attempts: Vec<(String, PathBuf, Vec<String>)> = Vec::new();
+    if method == "homebrew" {
+        if let Some(brew) = &brew {
+            attempts.push((
+                "Homebrew 刷新索引".into(),
+                brew.clone(),
+                vec!["update".into()],
+            ));
+            attempts.push((
+                "Homebrew 升级 Ollama".into(),
+                brew.clone(),
+                vec!["upgrade".into(), "ollama".into()],
+            ));
+        }
+    }
+    if supports_update {
+        if let Some(bin) = &bin {
+            attempts.push((
+                "Ollama 自带更新".into(),
+                bin.clone(),
+                vec!["update".into()],
+            ));
+        }
+    }
+    if method != "homebrew" && brew_has_ollama {
+        if let Some(brew) = &brew {
+            attempts.push((
+                "Homebrew 升级 Ollama".into(),
+                brew.clone(),
+                vec!["upgrade".into(), "ollama".into()],
+            ));
+        }
+    }
+    if attempts.is_empty() {
+        return Err(AppError::Engine(match method.as_str() {
+            "homebrew" => "检测到 Homebrew 安装，但未找到 brew 命令。请执行 /opt/homebrew/bin/brew update && /opt/homebrew/bin/brew upgrade ollama，或从 https://ollama.com/download 下载安装。".into(),
+            _ => "未在 PATH 或常见安装位置找到可用的 Ollama 更新方式，请从 https://ollama.com/download 下载安装最新版。".into(),
+        }));
+    }
+
+    invalidate_runtime_probe("ollama");
+    let mut errors: Vec<String> = Vec::new();
+    for (label, program, args) in &attempts {
+        if let Some(channel) = on_event {
+            let _ = channel.send(RuntimeInstallEvent::Starting {
+                runtime_id: "ollama".into(),
+                version: "最新".into(),
+                message: format!("正在{label} …"),
+            });
+        }
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        match run_external_update_cmd(program, &arg_refs, label, on_event).await {
+            Ok(()) => {
+                // 刷新索引只更新 tap，还需继续执行 upgrade。
+                if label == "Homebrew 刷新索引" {
+                    continue;
+                }
+                invalidate_runtime_probe("ollama");
+                restart_ollama_service(client, data_dir, on_event).await?;
+                return Ok(());
+            }
+            Err(error) => {
+                errors.push(error.to_string());
+                // tap 刷新失败不阻断 upgrade：本地缓存可能已足以升级。
+                if label == "Homebrew 刷新索引" {
+                    continue;
+                }
+            }
+        }
+    }
+    invalidate_runtime_probe("ollama");
+    let detail = errors
+        .last()
+        .cloned()
+        .unwrap_or_else(|| "未知错误".into());
+    let manual = if method == "homebrew" {
+        "可手动执行：brew update && brew upgrade ollama；升级后应用会自动重启 Ollama 服务使新版本生效，也可从 https://ollama.com/download 下载安装。"
+    } else {
+        "可前往 https://ollama.com/download 下载安装最新版，或执行 brew install ollama 改用 Homebrew 管理。"
+    };
+    Err(AppError::Engine(format!(
+        "自动更新未成功：\n{detail}\n\n{manual}"
+    )))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2135,6 +2527,11 @@ fn compute_runtime_probe(id: &str, data_dir: &Path) -> RuntimeProbe {
         version: runtime_version(id, data_dir),
         size_bytes: runtime_size(id, data_dir),
         python_version: runtime_python_version(id, data_dir),
+        install_method: if id == "ollama" {
+            ollama_install_method(runtime_path("ollama", data_dir).as_deref(), data_dir)
+        } else {
+            String::new()
+        },
     }
 }
 
@@ -2696,7 +3093,130 @@ pub async fn runtime_versions(client: &reqwest::Client, id: &str, force: bool) -
 
 /// 在线检查上游最新版本：GitHub Releases / PyPI JSON。
 /// 失败时返回空串，界面显示「检查失败」而不是误报「已是最新」。
-pub async fn check_latest(client: &reqwest::Client, id: &str) -> String {
+/// 归一化上游版本 tag：去掉前导 `v` 与预发布后缀，只保留数字版本段。
+/// `v0.40.25` → `0.40.25`，`0.40.25-rc1` → `0.40.25`，非法值返回空串。
+fn normalize_semver_tag(tag: &str) -> String {
+    let trimmed = tag.trim().trim_start_matches(['v', 'V']);
+    let end = trimmed
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(trimmed.len());
+    let core = trimmed[..end].trim_matches('.');
+    if core
+        .split('.')
+        .filter(|segment| !segment.is_empty() && segment.chars().all(|c| c.is_ascii_digit()))
+        .count()
+        >= 2
+    {
+        core.to_string()
+    } else {
+        String::new()
+    }
+}
+
+/// 从 GitHub releases.atom 解析最新稳定版本号。
+fn parse_ollama_atom_latest(xml: &str) -> String {
+    for chunk in xml.split("<entry>").skip(1) {
+        let title = chunk
+            .split("<title>")
+            .nth(1)
+            .and_then(|rest| rest.split("</title>").next())
+            .unwrap_or("");
+        let version = normalize_semver_tag(title);
+        if !version.is_empty() {
+            return version;
+        }
+    }
+    String::new()
+}
+
+/// Ollama 上游最新版本多源探测。
+/// GitHub JSON API 未认证每小时只有 60 次配额，一旦 403 限流就不能让「上游最新」停在「尚未检查」：
+///   Homebrew 安装优先读 formulae.brew.sh（与 `brew upgrade` 可装版本一致），
+///   再走无配额的 releases.atom、GitHub API，最后回落本机 brew 缓存。
+async fn ollama_latest(client: &reqwest::Client, data_dir: &Path) -> String {
+    let dir = data_dir.to_path_buf();
+    let method = tokio::task::spawn_blocking(move || {
+        ollama_install_method(runtime_path("ollama", &dir).as_deref(), &dir)
+    })
+    .await
+    .unwrap_or_else(|_| "unknown".into());
+    let homebrew = method == "homebrew";
+    let urls: Vec<&str> = if homebrew {
+        vec![
+            "https://formulae.brew.sh/api/formula/ollama.json",
+            "https://github.com/ollama/ollama/releases.atom",
+            "https://api.github.com/repos/ollama/ollama/releases/latest",
+        ]
+    } else {
+        vec![
+            "https://github.com/ollama/ollama/releases.atom",
+            "https://api.github.com/repos/ollama/ollama/releases/latest",
+            "https://formulae.brew.sh/api/formula/ollama.json",
+        ]
+    };
+    for url in urls {
+        let resp = match tokio::time::timeout(
+            std::time::Duration::from_secs(RUNTIME_VERSION_CHECK_TIMEOUT_SECS),
+            client.get(url).send(),
+        )
+        .await
+        {
+            Ok(Ok(resp)) if resp.status().is_success() => resp,
+            _ => continue,
+        };
+        let Ok(text) = resp.text().await else { continue };
+        let version = if url.contains("releases.atom") {
+            parse_ollama_atom_latest(&text)
+        } else {
+            serde_json::from_str::<serde_json::Value>(&text)
+                .ok()
+                .and_then(|json| {
+                    if url.contains("api.github.com") {
+                        json.get("tag_name")
+                            .and_then(|v| v.as_str())
+                            .map(normalize_semver_tag)
+                    } else {
+                        json.pointer("/versions/stable")
+                            .and_then(|v| v.as_str())
+                            .map(normalize_semver_tag)
+                    }
+                })
+                .unwrap_or_default()
+        };
+        if !version.is_empty() {
+            return version;
+        }
+    }
+    // 网络受限时最后读本机 brew 缓存的 formula 版本，仍可能比当前已装版本新。
+    if homebrew {
+        let dir = data_dir.to_path_buf();
+        let cached = tokio::task::spawn_blocking(move || {
+            resolve_binary(&["brew"], &dir)
+                .map(|brew| run_version(&brew, &["info", "--json=v2", "ollama"]))
+        })
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+        let version = serde_json::from_str::<serde_json::Value>(&cached)
+            .ok()
+            .and_then(|json| {
+                json.pointer("/formulae/0/versions/stable")
+                    .and_then(|v| v.as_str())
+                    .map(normalize_semver_tag)
+            })
+            .unwrap_or_default();
+        if !version.is_empty() {
+            return version;
+        }
+    }
+    String::new()
+}
+
+pub async fn check_latest(client: &reqwest::Client, id: &str, data_dir: &Path) -> String {
+    if id == "ollama" {
+        return ollama_latest(client, data_dir).await;
+    }
     // llama.cpp 走 releases.atom：GitHub JSON API 未认证限流会直接让「检查更新」失败/转圈，
     // 且 latest 常是无二进制资产的源码版 v1.1.1。atom 里的 bNNNN 才是真正可安装的构建。
     if id == "llamacpp" {
@@ -3340,5 +3860,55 @@ mod tests {
         let candidates = bundled_candidates(None, Some(exe_dir), "llama", "llama-server");
         assert!(candidates.iter().any(|p| p
             == Path::new("/fake/foru-dev/debug/resources/engine/llama/llama-server")));
+    }
+
+    #[test]
+    fn normalize_semver_tag_strips_v_and_prerelease() {
+        assert_eq!(normalize_semver_tag("v0.40.25"), "0.40.25");
+        assert_eq!(normalize_semver_tag("  V0.40.25-rc1 "), "0.40.25");
+        assert_eq!(normalize_semver_tag("0.40.25"), "0.40.25");
+        assert_eq!(normalize_semver_tag("v1"), "");
+        assert_eq!(normalize_semver_tag("not-a-version"), "");
+    }
+
+    #[test]
+    fn parse_ollama_atom_latest_reads_first_stable_tag() {
+        let xml = r#"<?xml version="1.0"?>
+<feed>
+  <entry><title>v0.40.25</title><updated>2026-12-25T00:00:00Z</updated></entry>
+  <entry><title>v0.40.24</title><updated>2026-12-24T00:00:00Z</updated></entry>
+</feed>"#;
+        assert_eq!(parse_ollama_atom_latest(xml), "0.40.25");
+        assert_eq!(parse_ollama_atom_latest("<feed></feed>"), "");
+    }
+
+    #[test]
+    fn ollama_install_method_from_path_recognizes_homebrew_and_standalone() {
+        assert_eq!(
+            ollama_install_method_from_path(Some(Path::new("/opt/homebrew/bin/ollama"))),
+            Some("homebrew")
+        );
+        assert_eq!(
+            ollama_install_method_from_path(Some(Path::new(
+                "/opt/homebrew/Cellar/ollama/0.40.19/bin/ollama"
+            ))),
+            Some("homebrew")
+        );
+        assert_eq!(
+            ollama_install_method_from_path(Some(Path::new("/Users/demo/.ollama/bin/ollama"))),
+            Some("standalone")
+        );
+        assert_eq!(ollama_install_method_from_path(Some(Path::new("/usr/local/bin/ollama"))), None);
+        assert_eq!(ollama_install_method_from_path(None), None);
+    }
+
+    #[test]
+    fn brew_service_started_detects_ollama_daemon_only() {
+        assert!(brew_service_started(
+            "Name       Status    User     File\nollama     started   demo     ~/Library/LaunchAgents/homebrew.mxcl.ollama.plist\n"
+        ));
+        assert!(!brew_service_started("ollama     stopped   demo\n"));
+        assert!(!brew_service_started("ollama     none      demo\n"));
+        assert!(!brew_service_started(""));
     }
 }

@@ -4,8 +4,9 @@ import { errorMessage, ipc } from '../../lib/ipc'
 import { useChatStore } from '../../stores/chat'
 import { useSettingsStore } from '../../stores/settings'
 import { useUiStore } from '../../stores/ui'
-import { BranchIcon, ChevronRightIcon, PlayIcon, RefreshIcon, XIcon } from '../ui/icons'
+import { BranchIcon, ChevronRightIcon, PlayIcon, RefreshIcon, StopIcon, XIcon } from '../ui/icons'
 import { DiagnosticsPanel } from './DiagnosticsPanel'
+import { BaseButton } from "../ui/BaseButton"
 
 const CODE_LABEL: Record<string, string> = {
   M: '修改',
@@ -85,7 +86,16 @@ function buildFixPrompt(run: TaskRun, attempt: number): string {
  * 流程：查看改动 → 运行测试 → 失败时让模型定向修复 → 自动复跑（触顶后交给用户）。
  * 验证状态由后端落库，重启后仍能恢复「上次结果 + 已试次数」。
  */
-export function CommitCheck({ onClose }: { onClose?: () => void }) {
+export function CommitCheck({
+  onClose,
+  autoDiagnostics = null,
+  onRerunDiagnostics,
+}: {
+  onClose?: () => void
+  /** 写操作后自动诊断的结果：与测试失败诊断共用同一个 DiagnosticsPanel。 */
+  autoDiagnostics?: DiagnosticReport | null
+  onRerunDiagnostics?: () => void | Promise<void>
+}) {
   const sessionId = useChatStore((state) => state.currentId)
   const savedCommand = useSettingsStore((state) => state.settings.agentTestCommand)
   const [overview, setOverview] = useState<GitOverview | null>(null)
@@ -97,6 +107,7 @@ export function CommitCheck({ onClose }: { onClose?: () => void }) {
   const [fixing, setFixing] = useState(false)
   const [attempts, setAttempts] = useState(0)
   const [showOutput, setShowOutput] = useState(false)
+  const [diagBusy, setDiagBusy] = useState(false)
   /** 逐 hunk 审阅视图：工作区 / 已暂存区。 */
   const [hunks, setHunks] = useState<GitHunks | null>(null)
   const [hunksLoading, setHunksLoading] = useState(false)
@@ -107,6 +118,8 @@ export function CommitCheck({ onClose }: { onClose?: () => void }) {
   const [committing, setCommitting] = useState(false)
   /** 组件卸载后不再写状态，避免切会话时向已卸载组件 setState。 */
   const aliveRef = useRef(true)
+  /** 用户主动点「停止自动修复」时置位，循环在下一个检查点立即退出。 */
+  const stopRequestedRef = useRef(false)
   useEffect(() => {
     aliveRef.current = true
     return () => {
@@ -285,15 +298,39 @@ export function CommitCheck({ onClose }: { onClose?: () => void }) {
     }
   }
 
-  /** 失败 → 让模型定向修复 → 自动复跑，触顶（后端 attempts）就停。 */
+  /** 等待修复这一轮生成完成，或用户中止；返回 false 表示被中止。 */
+  const waitForFixStream = (abortBaseline: number, targetSession: string) =>
+    new Promise<boolean>((resolve) => {
+      const check = () => {
+        const state = useChatStore.getState()
+        if (stopRequestedRef.current || state.abortTick !== abortBaseline || state.currentId !== targetSession) return false
+        return !state.streaming
+      }
+      const unsub = useChatStore.subscribe(() => {
+        const done = check()
+        if (done || stopRequestedRef.current || useChatStore.getState().abortTick !== abortBaseline) {
+          unsub()
+          resolve(done)
+        }
+      })
+      const immediate = check()
+      if (immediate || stopRequestedRef.current || useChatStore.getState().abortTick !== abortBaseline) {
+        unsub()
+        resolve(immediate)
+      }
+    })
+
+  /** 失败 → 让模型定向修复 → 自动复跑，触顶（后端 attempts）或用户停止就停。 */
   const fixAndRerun = async () => {
     if (!sessionId || !run || run.ok || fixing) return
+    stopRequestedRef.current = false
+    const abortBaseline = useChatStore.getState().abortTick
     setFixing(true)
     setError('')
     let last: TaskRun = run
     let attempt = Math.max(0, last.attempts)
     try {
-      while (!last.ok && !last.exhausted && attempt < MAX_FIX_ATTEMPTS) {
+      while (!last.ok && !last.exhausted && attempt < MAX_FIX_ATTEMPTS && !stopRequestedRef.current) {
         attempt += 1
         if (aliveRef.current) setAttempts(attempt)
         const result = await useChatStore
@@ -303,9 +340,13 @@ export function CommitCheck({ onClose }: { onClose?: () => void }) {
           useUiStore.getState().toast('error', `模型修复失败：${result.error ?? '未知原因'}`)
           break
         }
-        // 修复轮次里用户可能切走会话或停止生成：不要用旧会话继续跑命令。
-        if (useChatStore.getState().currentId !== sessionId) break
+        // 修复轮次里用户可能切走会话或点停止生成：识别中止信号并立即退出。
+        if (stopRequestedRef.current || useChatStore.getState().abortTick !== abortBaseline
+          || useChatStore.getState().currentId !== sessionId) break
+        const settled = await waitForFixStream(abortBaseline, sessionId)
+        if (!settled) break
         const next = await ipc.workspaceTaskRun(sessionId, run.command)
+        if (stopRequestedRef.current || useChatStore.getState().abortTick !== abortBaseline) break
         last = next
         if (aliveRef.current) {
           setRun(next)
@@ -313,7 +354,9 @@ export function CommitCheck({ onClose }: { onClose?: () => void }) {
         }
         if (next.ok) break
       }
-      if (last.ok) {
+      if (stopRequestedRef.current || useChatStore.getState().abortTick !== abortBaseline) {
+        useUiStore.getState().toast('info', '已停止自动修复循环')
+      } else if (last.ok) {
         useUiStore.getState().toast('success', `修复后检查通过（第 ${attempt} 次）`)
       } else if (last.exhausted || attempt >= MAX_FIX_ATTEMPTS) {
         useUiStore
@@ -364,12 +407,20 @@ export function CommitCheck({ onClose }: { onClose?: () => void }) {
         fixedCount: 0,
         rawExcerpt: run.errorSummary,
       }
-    : null
+    : autoDiagnostics
+  const runDiagnostics = () => {
+    if (run) {
+      void runTests()
+    } else if (onRerunDiagnostics) {
+      setDiagBusy(true)
+      void Promise.resolve(onRerunDiagnostics()).finally(() => setDiagBusy(false))
+    }
+  }
 
   return (
     <section className="commit-check">
       <header className="commit-check__head">
-        <BranchIcon size={13} className="commit-check__icon" />
+        <BranchIcon size={12} className="commit-check__icon" />
         <strong>提交前检查</strong>
         {overview?.isRepo ? (
           <span className="commit-check__branch" title="当前分支">
@@ -384,7 +435,7 @@ export function CommitCheck({ onClose }: { onClose?: () => void }) {
           </span>
         ) : null}
         <span className="commit-check__spacer" />
-        <button
+        <BaseButton
           type="button"
           className="commit-check__ghost"
           onClick={() => {
@@ -395,20 +446,30 @@ export function CommitCheck({ onClose }: { onClose?: () => void }) {
           title="重新读取工作区状态"
         >
           <RefreshIcon size={12} className={refreshing ? 'spin' : undefined} />
-        </button>
+        </BaseButton>
         {onClose ? (
-          <button
+          <BaseButton
             type="button"
             className="commit-check__ghost"
             onClick={onClose}
             title="收起提交前检查"
           >
             <XIcon size={12} />
-          </button>
+          </BaseButton>
         ) : null}
       </header>
 
       {error ? <div className="commit-check__error">{error}</div> : null}
+
+      {diagReport && !run?.ok ? (
+        <DiagnosticsPanel
+          report={diagReport}
+          busy={busy || diagBusy}
+          onRun={run || onRerunDiagnostics ? runDiagnostics : undefined}
+          onFix={run ? () => { void fixAndRerun() } : undefined}
+          defaultOpen={(run ? run.diagnostics.length : autoDiagnostics.diagnostics.length) <= 12}
+        />
+      ) : null}
 
       {!overview ? (
         <div className="commit-check__muted">正在读取工作区状态…</div>
@@ -443,31 +504,31 @@ export function CommitCheck({ onClose }: { onClose?: () => void }) {
 
       {overview?.isRepo && changes.length > 0 ? (
         <div className="commit-check__diffbar">
-          <button
+          <BaseButton
             type="button"
             className={`commit-check__diffbtn${hunks && !hunks.staged ? ' commit-check__diffbtn--active' : ''}`}
             onClick={() => void loadHunks(false)}
             disabled={hunksLoading}
           >
             {hunksLoading ? '读取中…' : '工作区改动'}
-          </button>
-          <button
+          </BaseButton>
+          <BaseButton
             type="button"
             className={`commit-check__diffbtn${hunks?.staged ? ' commit-check__diffbtn--active' : ''}`}
             onClick={() => void loadHunks(true)}
             disabled={hunksLoading}
           >
             已暂存改动
-          </button>
+          </BaseButton>
           {hunks ? (
-            <button
+            <BaseButton
               type="button"
               className="commit-check__diffbtn"
               onClick={() => setHunks(null)}
               title="收起逐块审阅"
             >
               收起
-            </button>
+            </BaseButton>
           ) : null}
         </div>
       ) : null}
@@ -485,22 +546,22 @@ export function CommitCheck({ onClose }: { onClose?: () => void }) {
               if (event.key === 'Enter' && !busy) void commitAll()
             }}
           />
-          <button
+          <BaseButton
             type="button"
             className="commit-check__ghost"
             onClick={() => void stageAll()}
             disabled={busy}
           >
             {committing ? '处理中…' : '暂存全部'}
-          </button>
-          <button
+          </BaseButton>
+          <BaseButton
             type="button"
             className="commit-check__action"
             onClick={() => void commitAll()}
             disabled={busy}
           >
             提交
-          </button>
+          </BaseButton>
         </div>
       ) : null}
 
@@ -550,7 +611,7 @@ export function CommitCheck({ onClose }: { onClose?: () => void }) {
                           <span className="commit-check__add">+{hunk.added}</span>
                           <span className="commit-check__del">−{hunk.removed}</span>
                         </span>
-                        <button
+                        <BaseButton
                           type="button"
                           className="commit-check__revert"
                           disabled={!file.revertible || reverting !== null}
@@ -562,7 +623,7 @@ export function CommitCheck({ onClose }: { onClose?: () => void }) {
                           onClick={() => void revertHunk(file, hunk)}
                         >
                           {reverting === key ? '撤销中…' : '撤销此块'}
-                        </button>
+                        </BaseButton>
                       </div>
                       <div className="commit-check__hunk-lines">
                         {hunk.lines.map((line, index) => {
@@ -604,16 +665,31 @@ export function CommitCheck({ onClose }: { onClose?: () => void }) {
             if (event.key === 'Enter' && !busy) void runTests()
           }}
         />
-        <button
+        <BaseButton
           type="button"
           className="commit-check__action"
           onClick={() => void runTests()}
           disabled={busy || !sessionId}
         >
-          <PlayIcon size={11} />
+          <PlayIcon size={12} />
           {running ? '运行中…' : '运行测试'}
-        </button>
+        </BaseButton>
       </div>
+
+      {fixing ? (
+        <div className="commit-check__fix" role="status">
+          <span className="commit-check__muted commit-check__inline">
+            自动修复进行中（第 {attempts}/{MAX_FIX_ATTEMPTS} 次），可随时停止
+          </span>
+          <BaseButton
+            type="button"
+            className="commit-check__ghost"
+            onClick={() => { stopRequestedRef.current = true }}
+          >
+            <StopIcon size={12} />停止自动修复
+          </BaseButton>
+        </div>
+      ) : null}
 
       {run ? (
         <div className={`commit-check__result${run.ok ? ' commit-check__result--ok' : ' commit-check__result--fail'}`}>
@@ -635,27 +711,20 @@ export function CommitCheck({ onClose }: { onClose?: () => void }) {
               </span>
             ) : null}
             <span className="commit-check__spacer" />
-            <button
+            <BaseButton
               type="button"
               className="commit-check__ghost"
               onClick={() => setShowOutput((value) => !value)}
               title={showOutput ? '收起完整输出' : '查看完整输出'}
             >
-              <ChevronRightIcon size={11} className={showOutput ? 'spin-180' : undefined} />
-            </button>
+              <ChevronRightIcon size={12} className={showOutput ? 'spin-180' : undefined} />
+            </BaseButton>
           </div>
           {!run.ok ? (
             <>
-              <DiagnosticsPanel
-                report={diagReport}
-                busy={busy}
-                onRun={() => void runTests()}
-                onFix={() => void fixAndRerun()}
-                defaultOpen={run.diagnostics.length <= 12}
-              />
               <div className="commit-check__fix">
                 {run.attempts > 0 ? (
-                  <button
+                  <BaseButton
                     type="button"
                     className="commit-check__ghost"
                     onClick={() => void resetCheck()}
@@ -663,7 +732,7 @@ export function CommitCheck({ onClose }: { onClose?: () => void }) {
                     title="清空这条命令的验证状态，下次运行重新从第 1 次计数"
                   >
                     重置验证状态
-                  </button>
+                  </BaseButton>
                 ) : null}
                 <span className="commit-check__muted commit-check__inline">
                   已尝试 {attempts}/{MAX_FIX_ATTEMPTS} · 结构化错误会回灌模型并自动复跑

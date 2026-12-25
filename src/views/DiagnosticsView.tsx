@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { errorMessage, ipc } from '../lib/ipc'
 import { phaseLabel } from '../lib/servicePhase'
-import { formatBytes } from '../lib/utils'
+import { formatGb } from '../lib/utils'
 import type { CheckItem, DiagnosticsExport, RequestTrace, SelfCheck, ServiceStatus } from '../lib/types'
 import { useModelsStore } from '../stores/models'
 import { useUiStore } from '../stores/ui'
@@ -22,6 +22,7 @@ import { Badge, Button, EmptyState, Spinner } from '../components/ui/primitives'
 import { PageFrame } from '../components/layout/PageFrame'
 import { Dialog } from '../components/ui/Dialog'
 import { SegmentedTabs } from '../components/ui/SegmentedTabs'
+import { BaseButton } from "../components/ui/BaseButton"
 
 type CheckFilter = 'attention' | 'all'
 
@@ -51,10 +52,10 @@ function checkCopy(check: CheckItem, engineModel?: string | null, engineError?: 
       return check.ok
         ? { title: '模型文件', detail: '模型目录可正常访问' }
         : { title: '模型文件', detail: '无法访问模型目录', hint: '请检查目录是否存在，或重新选择一个模型目录。' }
-    case '推理引擎':
+    case '内置引擎':
       return check.ok
-        ? { title: '推理引擎', detail: engineModel ? `已加载 ${engineModel}` : '模型已就绪' }
-        : { title: '推理引擎', detail: '当前没有可用的推理模型', hint: engineMessage(engineError) || engineMessage(check.detail.split(' / ').slice(1).join(' / ')) || '请在模型库加载模型，或安装并启动 Ollama 服务。' }
+        ? { title: '内置引擎', detail: engineModel ? `已加载 ${engineModel}` : '模型已就绪' }
+        : { title: '内置引擎', detail: '当前没有可用的推理模型', hint: engineMessage(engineError) || engineMessage(check.detail.split(' / ').slice(1).join(' / ')) || '请在模型库加载模型，或安装并启动 Ollama 外部服务。' }
     case 'Apple Silicon':
       return { title: '运行环境', detail: `${check.detail.toUpperCase()} 架构`, hint: '当前设备并非 Apple Silicon，部分 MLX 模型可能无法运行。' }
     case '本机 Ollama':
@@ -95,7 +96,7 @@ function CheckResult({ check, engineModel, engineError }: { check: CheckItem; en
   return (
     <div className={`diag-result${!passed ? ' diag-result--attention' : ''}${optional ? ' diag-result--optional' : ''}`} data-check={check.name}>
       <span className={`diag-result__mark diag-result__mark--${passed ? 'ok' : optional ? 'info' : 'bad'}`}>
-        {passed ? <CheckIcon size={13} /> : optional ? <InfoIcon size={13} /> : <AlertIcon size={13} />}
+        {passed ? <CheckIcon size={12} /> : optional ? <InfoIcon size={12} /> : <AlertIcon size={12} />}
       </span>
       <div className="diag-result__text">
         <div className="diag-result__title">
@@ -148,22 +149,57 @@ function TraceRow({ trace }: { trace: RequestTrace }) {
   )
 }
 
+/** 日志块：支持关键词过滤与错误行高亮，最多展示最近 400 行。 */
+function LogBlock({ title, lines, query, empty }: {
+  title: string
+  lines: string[]
+  query: string
+  empty: string
+}) {
+  const needle = query.trim().toLowerCase()
+  const visible = lines.slice(-400).filter((line) => !needle || line.toLowerCase().includes(needle))
+  return (
+    <div className="diag-logs">
+      <div className="diag-logs__label">
+        {title}{lines.length > 400 ? ` · 仅显示最近 400 行（共 ${lines.length} 行）` : ''}
+        {needle ? ` · 命中 ${visible.length} 行` : ''}
+      </div>
+      <div className="log-view">
+        {visible.length === 0 ? (
+          <div className="muted">{needle ? '没有匹配的日志行' : empty}</div>
+        ) : visible.map((line, index) => (
+          <div
+            key={`${index}-${line.slice(0, 12)}`}
+            className={`log-line${/error|warn|失败|panic|exception/i.test(line) ? ' log-line--error' : ''}`}
+          >
+            {line}
+          </div>
+        ))}
+      </div>
+    </div>
+  )
+}
+
 export function DiagnosticsView() {
   const toast = useUiStore((s) => s.toast)
   const setDockHealth = useUiStore((s) => s.setDockHealth)
+  const setView = useUiStore((s) => s.setView)
   const engine = useModelsStore((s) => s.engine)
   const services = useModelsStore((s) => s.services)
   const diagnosePhase = useModelsStore((s) => s.diagnosePhase)
   const [report, setReport] = useState<SelfCheck | null>(null)
   const [loading, setLoading] = useState(true)
+  const [runError, setRunError] = useState('')
   const [exported, setExported] = useState<DiagnosticsExport | null>(null)
   const [engineLogs, setEngineLogs] = useState<string[]>([])
   const [traces, setTraces] = useState<RequestTrace[]>([])
   const [showTech, setShowTech] = useState(false)
   const [checkFilter, setCheckFilter] = useState<CheckFilter>('attention')
+  const [logQuery, setLogQuery] = useState('')
 
   const run = async (showSpinner = true) => {
     if (showSpinner) setLoading(true)
+    setRunError('')
     try {
       const next = await ipc.selfcheck()
       setReport(next)
@@ -174,6 +210,8 @@ export function DiagnosticsView() {
       setEngineLogs(logs)
       setTraces(recent)
     } catch (error) {
+      // 保留旧报告（若有）并标记过期；无报告时渲染错误态，避免空白页。
+      setRunError(errorMessage(error))
       toast('error', `自检失败：${errorMessage(error)}`)
     } finally {
       setLoading(false)
@@ -214,14 +252,9 @@ export function DiagnosticsView() {
       runtimes: report.engine.state === 'error',
     })
   }, [report, attentionChecks.length, setDockHealth])
-  // 没有异常项时自动落到「全部」：否则检查结果只剩一张「没有需要处理的问题」的空卡片，
-  // 用户既看不到到底检查了什么，顶部「全部 3」也无从对照。
-  const effectiveFilter = checkFilter === 'attention' && (report?.checks.filter((check) => !check.ok).length ?? 0) === 0
-    ? 'all'
-    : checkFilter
-  const visibleChecks = effectiveFilter === 'attention'
-    ? report?.checks.filter((check) => !check.ok) ?? []
-    : report?.checks ?? []
+  // 「需关注」与顶部头条统一口径：只包含必须处理的检查项；可选服务未连接单独说明，
+  // 且不再把用户选中的筛选强行改回「全部」。
+  const visibleChecks = checkFilter === 'attention' ? attentionChecks : report?.checks ?? []
   const engineModel = report?.engine.modelName ?? report?.engine.modelId
   const engineLabel = phaseLabel(report?.engine.phase ?? engine.phase, report?.engine.state ?? engine.state)
 
@@ -242,7 +275,24 @@ export function DiagnosticsView() {
     >
 
       {loading && !report ? (
-        <EmptyState icon={<Spinner size={20} />} title="正在检查运行环境" description="读取数据库、推理引擎和本地服务状态…" />
+        <EmptyState icon={<Spinner size={20} />} title="正在检查运行环境" description="读取数据库、内置引擎和外部服务状态…" />
+      ) : null}
+
+      {!loading && !report && runError ? (
+        <EmptyState
+          icon={<AlertIcon size={20} />}
+          title="自检未完成"
+          description={`读取诊断数据失败：${runError}`}
+          action={<Button variant="primary" onClick={() => void run()}>重新检查</Button>}
+        />
+      ) : null}
+
+      {runError && report ? (
+        <div className="online-error" role="alert">
+          <AlertIcon size={14} />
+          <span>刷新失败，当前报告可能已过期：{runError}</span>
+          <Button size="sm" variant="ghost" onClick={() => void run()}>重试</Button>
+        </div>
       ) : null}
 
       {report ? (
@@ -271,10 +321,10 @@ export function DiagnosticsView() {
                 <h3>检查结果</h3>
                 <SegmentedTabs<CheckFilter>
                   items={[
-                    { key: 'attention', label: '需关注', count: report.checks.filter((check) => !check.ok).length },
+                    { key: 'attention', label: '需关注', count: attentionChecks.length },
                     { key: 'all', label: '全部', count: report.checks.length },
                   ]}
-                  value={effectiveFilter}
+                  value={checkFilter}
                   onChange={setCheckFilter}
                   ariaLabel="筛选检查结果"
                   size="sm"
@@ -285,7 +335,7 @@ export function DiagnosticsView() {
                   <CheckResult key={check.name} check={check} engineModel={engineModel} engineError={report.engine.message} />
                 )) : (
                   <div className="diag-results__empty">
-                    <CheckIcon size={15} />
+                    <CheckIcon size={14} />
                     <span>没有需要处理的问题，所有检查项均已通过。</span>
                   </div>
                 )}
@@ -298,7 +348,7 @@ export function DiagnosticsView() {
                 <Button size="sm" variant="ghost" onClick={() => void reprobe()}>重新探测</Button>
               </div>
               <div className="diag-engine">
-                <CpuIcon size={15} className="diag-engine__icon" />
+                <CpuIcon size={14} className="diag-engine__icon" />
                 <span className="diag-engine__label">当前模型</span>
                 <strong className="diag-engine__name" title={engineModel ?? undefined}>{engineModel ?? '尚未加载模型'}</strong>
                 <span className="diag-engine__meta">
@@ -316,12 +366,12 @@ export function DiagnosticsView() {
                 </div>
                 <div className="diag-hw__row">
                   <span>内存</span>
-                  <strong>{formatBytes(report.hw.totalMemoryBytes)}</strong>
-                  <em>可用 {formatBytes(report.hw.availableMemoryBytes)}</em>
+                  <strong>{formatGb(report.hw.totalMemoryBytes)}</strong>
+                  <em>可用 {formatGb(report.hw.availableMemoryBytes)}</em>
                 </div>
                 <div className="diag-hw__row">
                   <span>可分配给模型</span>
-                  <strong>{formatBytes(report.hw.usableMemoryBytes)}</strong>
+                  <strong>{formatGb(report.hw.usableMemoryBytes)}</strong>
                   <em>推荐 {report.hw.recommendedTierGb}GB 档</em>
                 </div>
               </div>
@@ -352,10 +402,13 @@ export function DiagnosticsView() {
               {traces.length > 0 ? <Badge tone="neutral">最近 {traces.length} 次</Badge> : null}
             </div>
             {traces.length === 0 ? (
-              <div className="diag-traces__empty">
-                <ActivityIcon size={16} />
-                <span>还没有对话请求，发送消息后可在这里查看响应速度。</span>
-              </div>
+              <EmptyState
+                compact
+                icon={<ActivityIcon size={16} />}
+                title="还没有对话请求"
+                description="发送消息后可在这里查看响应速度。"
+                action={<Button size="sm" variant="outline" onClick={() => setView('chat')}>去对话</Button>}
+              />
             ) : (
               <div className="diag-trace-list">
                 {traces.map((trace) => <TraceRow key={trace.id} trace={trace} />)}
@@ -364,10 +417,10 @@ export function DiagnosticsView() {
           </section>
 
           <section className="diag-tech">
-            <button type="button" className="diag-tech__toggle" onClick={() => setShowTech((value) => !value)} aria-expanded={showTech}>
+            <BaseButton type="button" className="diag-tech__toggle" onClick={() => setShowTech((value) => !value)} aria-expanded={showTech}>
               {showTech ? <ChevronDownIcon size={14} /> : <ChevronRightIcon size={14} />}
               <span>技术信息与日志</span>
-            </button>
+            </BaseButton>
             {showTech ? (
               <div className="diag-tech__body">
                 <div className="diag-tech__info">
@@ -376,20 +429,29 @@ export function DiagnosticsView() {
                   <div><span>生成时间</span><strong>{formatTime(report.generatedAt)}</strong></div>
                 </div>
                 <div className="diag-tech__logs">
-                  <div className="diag-logs">
-                    <div className="diag-logs__label">应用日志</div>
-                    <div className="log-view">
-                      {report.logs.length === 0 ? <div className="muted">暂无日志</div>
-                        : report.logs.map((line, index) => <div key={`${index}-${line.slice(0, 12)}`} className="log-line">{line}</div>)}
-                    </div>
+                  <div className="diag-logs__tools">
+                    <input
+                      className="input input--sm"
+                      type="search"
+                      value={logQuery}
+                      placeholder="搜索日志关键词…"
+                      aria-label="搜索日志"
+                      onChange={(event) => setLogQuery(event.target.value)}
+                    />
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => {
+                        void navigator.clipboard.writeText([...report.logs, ...engineLogs].join('\n'))
+                          .then(() => toast('success', '已复制全部日志'))
+                          .catch((error) => toast('error', errorMessage(error)))
+                      }}
+                    >
+                      复制全部日志
+                    </Button>
                   </div>
-                  <div className="diag-logs">
-                    <div className="diag-logs__label">引擎日志</div>
-                    <div className="log-view">
-                      {engineLogs.length === 0 ? <div className="muted">尚未启动过推理引擎</div>
-                        : engineLogs.map((line, index) => <div key={`${index}-${line.slice(0, 12)}`} className="log-line">{line}</div>)}
-                    </div>
-                  </div>
+                  <LogBlock title="应用日志" lines={report.logs} query={logQuery} empty="暂无日志" />
+                  <LogBlock title="引擎日志" lines={engineLogs} query={logQuery} empty="尚未启动过内置引擎" />
                 </div>
               </div>
             ) : null}
@@ -406,6 +468,17 @@ export function DiagnosticsView() {
         footer={
           <>
             <Button variant="ghost" onClick={() => setExported(null)}>关闭</Button>
+            <Button
+              variant="outline"
+              disabled={!exported?.path}
+              onClick={() => {
+                if (!exported) return
+                void ipc.revealExport(exported.path)
+                  .catch((error) => toast('error', errorMessage(error)))
+              }}
+            >
+              在 Finder 打开
+            </Button>
             <Button variant="primary" onClick={() => {
               if (exported) {
                 void navigator.clipboard.writeText(exported.preview)

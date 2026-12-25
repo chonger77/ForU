@@ -13,6 +13,7 @@ import {
 import type { ReasoningEffort } from '../../lib/types'
 import { BrainIcon, CheckIcon, ChevronDownIcon } from '../ui/icons'
 import { MenuItem, MenuLabel, MenuSeparator, Popover } from '../ui/Popover'
+import { BaseButton } from "../ui/BaseButton"
 
 /**
  * 输入框里的思考档位控件。
@@ -22,7 +23,7 @@ import { MenuItem, MenuLabel, MenuSeparator, Popover } from '../ui/Popover'
  *   - 「关」直接走关闭思考的请求，不再去设置页翻两层；
  *   - 模型不支持思考时禁用，而不是让用户点一个没有效果的开关。
  */
-export function ComposerThinking() {
+export function ComposerThinking({ compact = false }: { compact?: boolean }) {
   const settings = useSettingsStore((s) => s.settings)
   const sessionConfig = useChatStore((s) => s.sessionConfig)
   const override = useChatStore((s) => s.thinkingOverride)
@@ -44,9 +45,6 @@ export function ComposerThinking() {
   // 本地运行时只认开 / 关：低 / 中 / 高都会让模型思考，但不会改变思考深度。
   const binaryLevels = thinkingLevelsAreBinary(backend)
 
-  // 图四：模型不支持思考时整块隐藏，不再显示灰色「不支持」占位置。
-  if (unsupported) return null
-
   const pick = (level: ReasoningEffort | null) => {
     setOverride(level)
     setOpen(false)
@@ -54,29 +52,31 @@ export function ComposerThinking() {
 
   return (
     <>
-      <button
+      <BaseButton
         ref={anchorRef}
         type="button"
-        className={`thinking-chip${override ? ' thinking-chip--override' : ''}${open ? ' thinking-chip--open' : ''}`}
+        className={`thinking-chip${compact ? ' thinking-chip--compact' : ''}${override ? ' thinking-chip--override' : ''}${open ? ' thinking-chip--open' : ''}`}
         disabled={unsupported}
         aria-haspopup="menu"
         aria-expanded={open}
+        aria-label={compact ? `思考档位：${unsupported ? '不支持' : valueLabel}` : undefined}
         title={unsupported
           ? '当前模型未识别思考能力，档位不会生效'
           : `思考档位：${valueLabel}（${sourceLabel}）· 点击调整`}
         onClick={() => setOpen((v) => !v)}
       >
-        <BrainIcon size={13} />
+        <BrainIcon size={14} />
+        <span className="thinking-chip__label">思考</span>
         <span className="thinking-chip__value">{unsupported ? '不支持' : valueLabel}</span>
         {/* 临时覆盖不再挂文字角标，一个小圆点足够。 */}
         {!unsupported && resolved.source !== 'global' ? (
           <span className="thinking-chip__dot" aria-hidden />
         ) : null}
-        <ChevronDownIcon size={10} />
-      </button>
+        <ChevronDownIcon size={12} />
+      </BaseButton>
 
       <Popover
-        open={open}
+        open={open && !unsupported}
         anchorRef={anchorRef}
         onClose={() => setOpen(false)}
         width={252}
@@ -84,7 +84,7 @@ export function ComposerThinking() {
       >
         <MenuLabel>思考档位</MenuLabel>
         <MenuItem
-          icon={override === null ? <CheckIcon size={13} /> : <span className="thinking-menu__dot" />}
+          icon={override === null ? <CheckIcon size={12} /> : <span className="thinking-menu__dot" />}
           label={fallbackLabel}
           hint={`当前 ${THINKING_LABELS[fallbackLevel]}`}
           active={override === null}
@@ -94,7 +94,7 @@ export function ComposerThinking() {
         {THINKING_LEVELS.map((level) => (
           <MenuItem
             key={level}
-            icon={override === level ? <CheckIcon size={13} /> : <span className="thinking-menu__dot" />}
+            icon={override === level ? <CheckIcon size={12} /> : <span className="thinking-menu__dot" />}
             label={THINKING_LABELS[level]}
             hint={THINKING_DESCRIPTIONS[level]}
             active={override === level}

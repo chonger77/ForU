@@ -2,6 +2,16 @@ import { create } from 'zustand'
 import { parseToolMeta } from '../lib/agentTools'
 import { chatStream, errorMessage, errorCode, ipc } from '../lib/ipc'
 import { CommitBuffer } from '../lib/streamBatch'
+import { parsePersistedStaged, stagedHasContent, type StagedState } from '../lib/staged'
+import {
+  forgetGroupPath,
+  forgetWorkspaceUsedSessions,
+  loadWorkspaceUsedSessions,
+  markWorkspaceUsedSession,
+  pushRecentWorkspace,
+  rememberGroupPath,
+  renameGroupPath,
+} from '../lib/recentWorkspaces'
 import { deriveTitle } from '../lib/utils'
 import {
   EMPTY_THROUGHPUT,
@@ -69,23 +79,16 @@ const pendingTurnErrors = new Map<string, string>()
 const autoCompressMarks = new Map<string, number>()
 /** 自动压缩阈值：prompt tokens 达到窗口的 85% 时兜底。 */
 const AUTO_COMPRESS_RATIO = 0.85
+/** 会话列表分页大小，与后端 `session_list` 默认 limit（300）保持一致。 */
+const SESSION_PAGE_SIZE = 300
+/** 会话打开时首屏加载的最近消息条数；更早的消息上滑时按页补齐。 */
+const MESSAGE_PAGE_SIZE = 200
 
 /** 按会话缓存未发送的附件暂存：切走再切回不应静默丢失内存中的图片/文件勾选。 */
-const stagedBySession = new Map<string, {
-  pendingImages: PendingImage[]
-  stagedAttachmentIds: string[]
-  pendingFolderTag: string | null
-}>()
-function rememberStaged(sessionId: string | null, state: {
-  pendingImages: PendingImage[]
-  stagedAttachmentIds: string[]
-  pendingFolderTag: string | null
-}) {
+const stagedBySession = new Map<string, StagedState>()
+function rememberStaged(sessionId: string | null, state: StagedState) {
   if (!sessionId) return
-  const hasContent = state.pendingImages.length > 0
-    || state.stagedAttachmentIds.length > 0
-    || !!state.pendingFolderTag
-  if (!hasContent) {
+  if (!stagedHasContent(state)) {
     stagedBySession.delete(sessionId)
     return
   }
@@ -101,6 +104,17 @@ function rememberStaged(sessionId: string | null, state: {
     if (!oldest) break
     stagedBySession.delete(oldest)
   }
+}
+
+/**
+ * 把暂存持久化到后端 KV（`staged:{session_id}`），与文本草稿同机制。
+ * 内存缓存只兜「进程内切会话」，落盘兜「重启后恢复」——待发送图片此前
+ * 只在内存里，应用一关就丢。只在切会话时写一次，不做高频防抖，
+ * 避免图片 data URL 反复整串写库。
+ */
+function persistStaged(sessionId: string, state: StagedState) {
+  void ipc.chatSetStaged(sessionId, stagedHasContent(state) ? JSON.stringify(state) : '')
+    .catch(() => undefined)
 }
 
 /**
@@ -373,6 +387,8 @@ interface ChatState {
   sessions: SessionSummary[]
   /** 每个会话的来源文件夹名（发送带文件夹的对话后写入）。 */
   folderTags: Record<string, string>
+  /** 曾挂载过工作区的会话：移除工作区后仍保留重新选择入口。 */
+  workspaceUsedSessions: Record<string, boolean>
   /** 当前输入框里选中的文件夹，随下一条消息一并归入分组。 */
   pendingFolderTag: string | null
   currentId: string | null
@@ -400,6 +416,8 @@ interface ChatState {
   configSaving: boolean
   configError: string | null
   streaming: boolean
+  /** 用户主动取消生成的累计次数；自动修复循环据此识别中止信号。 */
+  abortTick: number
   streamId: string | null
   /** 正在生成的会话：切到别的会话时生成转后台，回来可续看实时输出。 */
   streamSessionId: string | null
@@ -450,8 +468,19 @@ interface ChatState {
   draft: string
   setDraft: (draft: string) => void
   loadSessions: (query?: string) => Promise<void>
+  /** 是否还有未加载的会话页（首屏 300 条之后）。 */
+  sessionsHasMore: boolean
+  /** 追加下一页会话（offset = 当前已加载条数）；无更多时直接返回。 */
+  loadMoreSessions: () => Promise<void>
+  /** 当前会话是否还有未加载的更早消息（首屏只取最近一页）。 */
+  hasOlderMessages: boolean
+  /** 上滑加载更早一页消息，拼到数组头部；无更多时直接返回。 */
+  loadOlderMessages: () => Promise<void>
+  /** 更早消息加载中（防重复触发）。 */
+  loadingOlder: boolean
   selectSession: (id: string) => Promise<void>
-  createSession: () => Promise<string | null>
+  /** 新建会话；pendingFolderTag 可显式指定首条消息归属分组，null 表示普通对话。 */
+  createSession: (options?: { pendingFolderTag?: string | null }) => Promise<string | null>
   /** 从既有会话派生新会话（分支）并切换过去；uptoMessageId 可选，表示分叉点。 */
   forkSession: (sourceId: string, uptoMessageId?: string) => Promise<string | null>
   /** 复制会话为独立副本并切换过去（无血缘，区别于派生分支）。 */
@@ -526,8 +555,8 @@ interface ChatState {
   loadSessionConfig: () => Promise<void>
   updateSessionConfig: (patch: Partial<SessionConfig>) => Promise<void>
   addFolderAttachments: (path: string) => Promise<void>
-  /** 设置/清除本会话工作区；设置时自动开启智能体。 */
-  setWorkspacePath: (path: string | null) => Promise<void>
+  /** 设置/清除本会话工作区；设置时自动开启智能体，groupName 可保留重命名后的分组名。 */
+  setWorkspacePath: (path: string | null, options?: { groupName?: string }) => Promise<void>
   /** 同步工作区扫描摘要给上下文 HUD（RightPanel 扫描完成后调用）。 */
   setWorkspaceSummary: (summary: WorkspaceSummary | null) => void
   /** 发送后把当前会话标记为来自该文件夹，供左侧「分组」使用。 */
@@ -536,7 +565,7 @@ interface ChatState {
   renameFolder: (from: string, to: string) => void
   /** 解散分组（只解除归属，不删会话） */
   deleteFolder: (name: string) => void
-  /** 移出分组（会话回到「最近」）。 */
+  /** 移出分组（会话回到「普通对话」）。 */
   untagSessionFolder: (sessionId: string) => void
   clearError: () => void
 }
@@ -680,9 +709,19 @@ export function extractWorkspaceRefs(text: string): string[] {
   return refs.slice(0, 8)
 }
 
+/** 手动压缩上下文的唯一可用条件（自动兜底走 12 条 + 窗口水位，不复用此选择器）。 */
+export const COMPRESS_MIN_MESSAGES = 8
+export function selectCanCompress(state: Pick<ChatState, 'currentId' | 'streaming' | 'compressing' | 'messages'>): boolean {
+  return !!state.currentId && !state.streaming && !state.compressing && state.messages.length >= COMPRESS_MIN_MESSAGES
+}
+
 export const useChatStore = create<ChatState>((set, get) => ({
   sessions: [],
+  sessionsHasMore: false,
+  hasOlderMessages: false,
+  loadingOlder: false,
   folderTags: loadFolderMap(),
+  workspaceUsedSessions: loadWorkspaceUsedSessions(),
   pendingFolderTag: null,
   currentId: null,
   messages: [],
@@ -698,6 +737,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   configError: null,
   queuedSends: [],
   streaming: false,
+  abortTick: 0,
   streamId: null,
   streamSessionId: null,
   thinking: '',
@@ -734,9 +774,56 @@ export const useChatStore = create<ChatState>((set, get) => ({
     try {
       // 把搜索词交给后端 FTS：后端有全量索引，能命中列表 300 条之外的历史会话。
       const sessions = await ipc.sessions(sessionQuery || undefined)
-      set({ sessions })
+      // 满页即认为可能还有下一页；不满页说明已到底。loadMoreSessions 据此决定是否继续拉。
+      set({ sessions, sessionsHasMore: sessions.length >= SESSION_PAGE_SIZE })
     } catch (error) {
       useUiStore.getState().toast('error', `读取会话失败：${errorMessage(error)}`)
+    }
+  },
+
+  loadMoreSessions: async () => {
+    if (!get().sessionsHasMore) return
+    const offset = get().sessions.length
+    try {
+      const more = await ipc.sessions(sessionQuery || undefined, SESSION_PAGE_SIZE, offset)
+      if (more.length === 0) {
+        set({ sessionsHasMore: false })
+        return
+      }
+      // 追加时按 id 去重：生成/删除期间列表可能已变化，避免重复条目。
+      const seen = new Set(get().sessions.map((s) => s.id))
+      const fresh = more.filter((s) => !seen.has(s.id))
+      set({
+        sessions: [...get().sessions, ...fresh],
+        sessionsHasMore: more.length >= SESSION_PAGE_SIZE,
+      })
+    } catch (error) {
+      useUiStore.getState().toast('error', `读取更多会话失败：${errorMessage(error)}`)
+    }
+  },
+
+  loadOlderMessages: async () => {
+    const sessionId = get().currentId
+    if (!sessionId || !get().hasOlderMessages || get().loadingOlder) return
+    const anchor = get().messages[0]
+    if (!anchor) return
+    set({ loadingOlder: true })
+    try {
+      const older = await ipc.sessionMessagesBefore(sessionId, anchor.id, MESSAGE_PAGE_SIZE)
+      if (get().currentId !== sessionId) return
+      if (older.length === 0) {
+        set({ hasOlderMessages: false, loadingOlder: false })
+        return
+      }
+      const seen = new Set(get().messages.map((m) => m.id))
+      const fresh = older.filter((m) => !seen.has(m.id)).map(repairThinkLeak)
+      set({
+        messages: [...fresh, ...get().messages],
+        hasOlderMessages: older.length >= MESSAGE_PAGE_SIZE,
+        loadingOlder: false,
+      })
+    } catch {
+      set({ loadingOlder: false })
     }
   },
 
@@ -751,13 +838,15 @@ export const useChatStore = create<ChatState>((set, get) => ({
     const prevDraft = get().draft
     if (prevId && prevId !== id) {
       if (prevDraft.trim()) void ipc.chatSetDraft(prevId, prevDraft).catch(() => undefined)
-      // 图片只在内存里，切走时必须按会话保存，切回时原样恢复。
+      // 图片切走时同时写内存缓存（即时恢复）与后端 KV（重启后恢复）。
       const current = get()
-      rememberStaged(prevId, {
+      const staged = {
         pendingImages: current.pendingImages,
         stagedAttachmentIds: current.stagedAttachmentIds,
         pendingFolderTag: current.pendingFolderTag,
-      })
+      }
+      rememberStaged(prevId, staged)
+      persistStaged(prevId, staged)
     }
     const restoredStaged = stagedBySession.get(id)
     stagedBySession.delete(id)
@@ -794,18 +883,39 @@ export const useChatStore = create<ChatState>((set, get) => ({
       pendingFolderTag: restoredStaged?.pendingFolderTag ?? null,
       // 先清空本地草稿：新会话的草稿在下方从后端恢复，期间禁止防抖保存串写。
       draft: '',
+      hasOlderMessages: false,
+      loadingOlder: false,
     })
     try {
-      const [detail, savedDraft, summary] = await Promise.all([
-        ipc.sessionDetail(id),
+      const [detail, savedDraft, summary, savedStagedRaw] = await Promise.all([
+        // 首屏只取最近一页：长会话不再把全部消息（含 base64 图片）读进内存，
+        // 更早的消息由 MessageList 上滑时按页补齐。
+        ipc.sessionDetail(id, MESSAGE_PAGE_SIZE),
         ipc.chatGetDraft(id).catch(() => null),
         ipc.chatSummaryGet(id).catch(() => null),
+        ipc.chatGetStaged(id).catch(() => null),
       ])
       if (epoch !== sessionEpoch || get().currentId !== id) return
       // 会话可能已被其它操作删除，detail 为空时安全降级为空消息，避免崩溃。
       // 历史里可能存着「推理被当正文」的旧消息，加载时统一矫正一次。
       const restored = (detail?.messages ?? []).map(repairThinkLeak)
-      set({ messages: restored, draft: savedDraft ?? '', summary })
+      // 内存缓存优先（切会话刚落盘的最新状态）；无内存缓存时用后端 KV 恢复，
+      // 覆盖应用重启后待发送图片丢失的缺口。
+      const persistedStaged = restoredStaged ?? parsePersistedStaged(savedStagedRaw)
+      if (persistedStaged) {
+        set({
+          pendingImages: persistedStaged.pendingImages,
+          stagedAttachmentIds: persistedStaged.stagedAttachmentIds,
+          pendingFolderTag: persistedStaged.pendingFolderTag,
+        })
+      }
+      set({
+        messages: restored,
+        draft: savedDraft ?? '',
+        summary,
+        // 满页即认为可能还有更早的消息；不满页说明已加载全部。
+        hasOlderMessages: restored.length >= MESSAGE_PAGE_SIZE,
+      })
       // 切回仍在生成的会话：补回占位气泡（id 与 streamId 一致），
       // 后续 delta/思考/终态事件恢复实时写入，用户看到接着长的回复。
       const live = get()
@@ -821,6 +931,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       }
       void ipc.setOpenSession(id)
       await Promise.all([get().refreshAttachments(), get().loadSessionConfig()])
+      useUiStore.getState().focusComposer()
     } catch (error) {
       if (epoch !== sessionEpoch || get().currentId !== id) return
       useUiStore.getState().toast('error', errorMessage(error))
@@ -830,7 +941,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     }
   },
 
-  createSession: async () => {
+  createSession: async (options) => {
     // 空会话复用：还没发过消息就反复点「新对话」，不再堆新的空会话，直接留在当前。
     // 关键：只复用「确实存在于会话列表中」的空会话。删光会话后 currentId 可能仍
     // 指向已删除的 id（不在 sessions 里），此时必须新建，否则会把失效 id 当成
@@ -839,7 +950,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
     const curRec = cur ? get().sessions.find((s) => s.id === cur) : null
     if (curRec && !get().streaming && get().messages.length === 0
       && (curRec.messageCount ?? 0) === 0) {
+      // 复用空会话时也要按本次入口刷新待归组标签：分组「+」归组，主「新对话」归普通对话。
+      if (options?.pendingFolderTag !== undefined) set({ pendingFolderTag: options.pendingFolderTag })
       void ipc.setOpenSession(curRec.id)
+      useUiStore.getState().focusComposer()
       return curRec.id
     }
     const epoch = ++sessionEpoch
@@ -854,6 +968,16 @@ export const useChatStore = create<ChatState>((set, get) => ({
       if (prevId && prevDraft.trim()) {
         void ipc.chatSetDraft(prevId, prevDraft).catch(() => undefined)
       }
+      if (prevId) {
+        const current = get()
+        const staged = {
+          pendingImages: current.pendingImages,
+          stagedAttachmentIds: current.stagedAttachmentIds,
+          pendingFolderTag: current.pendingFolderTag,
+        }
+        rememberStaged(prevId, staged)
+        persistStaged(prevId, staged)
+      }
       const session = await ipc.sessionCreate()
       if (epoch !== sessionEpoch) return null
       // 防御：后端异常或 IPC 返回空时不要访问 session.id，避免崩溃。
@@ -867,7 +991,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         messages: [],
         attachments: [],
         stagedAttachmentIds: [],
-        pendingFolderTag: null,
+        pendingFolderTag: options?.pendingFolderTag ?? null,
         pendingImages: [],
         sessionConfig: null,
         summary: null,
@@ -892,6 +1016,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       throughputMeter = null
       void ipc.setOpenSession(session.id)
       void get().loadSessionConfig()
+      useUiStore.getState().focusComposer()
       return session.id
     } catch (error) {
       useUiStore.getState().toast('error', `新建会话失败：${errorMessage(error)}`)
@@ -1113,7 +1238,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
       const remaining = get().sessions.filter((s) => s.id !== id)
       const nextFolderTags = withoutFolderTags(get().folderTags, [id])
       saveFolderMap(nextFolderTags)
-      set({ sessions: remaining, folderTags: nextFolderTags })
+      forgetWorkspaceUsedSessions([id])
+      set({ sessions: remaining, folderTags: nextFolderTags, workspaceUsedSessions: loadWorkspaceUsedSessions() })
       if (get().currentId === id) {
         if (remaining.length > 0) {
           await get().selectSession(remaining[0].id)
@@ -1134,7 +1260,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
       const remaining = get().sessions.filter((s) => !idSet.has(s.id))
       const nextFolderTags = withoutFolderTags(get().folderTags, ids)
       saveFolderMap(nextFolderTags)
-      set({ sessions: remaining, folderTags: nextFolderTags })
+      forgetWorkspaceUsedSessions(ids)
+      set({ sessions: remaining, folderTags: nextFolderTags, workspaceUsedSessions: loadWorkspaceUsedSessions() })
       if (get().currentId && idSet.has(get().currentId!)) {
         if (remaining.length > 0) {
           await get().selectSession(remaining[0].id)
@@ -1167,8 +1294,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
     try {
       const attachments = await ipc.attachments(sessionId)
       if (epoch === sessionEpoch && get().currentId === sessionId) set({ attachments })
-    } catch {
-      if (epoch === sessionEpoch && get().currentId === sessionId) set({ attachments: [] })
+    } catch (error) {
+      // 刷新失败保留已暂存的附件，不清空列表；给出可见错误与重试入口。
+      if (epoch === sessionEpoch && get().currentId === sessionId) {
+        useUiStore.getState().toast('error', `刷新附件列表失败：${errorMessage(error)}`, {
+          label: '重试',
+          onClick: () => void get().refreshAttachments(),
+        })
+      }
     }
   },
 
@@ -1322,6 +1455,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
       ),
     }))
     void ipc.chatSetDraft(sessionId, '')
+    // 图片/附件已随本条消息发出，落盘暂存同步清掉，避免重启后复活。
+    void ipc.chatSetStaged(sessionId, '').catch(() => undefined)
     // 自动生成的标题立即持久化，重启后侧栏与顶栏保持一致。
     if (shouldAutoTitle) {
       void ipc.sessionRename(sessionId, finalTitle).catch(() => undefined)
@@ -1690,15 +1825,16 @@ export const useChatStore = create<ChatState>((set, get) => ({
             // 显示「（模型未返回内容）」直到刷新。
             removeEmptyAssistant()
           }
-          set({
+          set((state) => ({
             streaming: false,
+            abortTick: state.abortTick + 1,
             streamId: null,
             streamSessionId: null,
             throughput: stoppedThroughput,
             waitStage: null,
             waitMessage: null,
             pendingApproval: null,
-          })
+          }))
           break
         }
         case 'error': {
@@ -1832,6 +1968,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
       pendingFolderTag: null,
     }))
     void ipc.chatSetDraft(sessionId, '')
+    // 图片/附件已随本条消息发出，落盘暂存同步清掉，避免重启后复活。
+    void ipc.chatSetStaged(sessionId, '').catch(() => undefined)
     // 自动标题与会话计数延后到真正补发时由 send() 处理，这里只给用户即时反馈。
     const label = trimmed || '图片'
     useUiStore.getState().toast('info', get().streaming ? `已排队「${label}」，本轮结束后自动发送` : `已排队「${label}」`)
@@ -2167,11 +2305,15 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   compressContext: async (options) => {
     const sessionId = get().currentId
-    if (!sessionId || get().streaming || get().compressing) {
+    if (!sessionId || get().streaming || get().compressing || (!options?.silent && get().messages.length < 8)) {
       if (!options?.silent) {
         useUiStore.getState().toast(
           'info',
-          get().streaming ? '请等本轮生成结束后再压缩上下文' : '当前没有可压缩的会话',
+          get().streaming
+            ? '请等本轮生成结束后再压缩上下文'
+            : get().messages.length < 8
+              ? '消息还不多，暂时不需要压缩'
+              : '当前没有可压缩的会话',
         )
       }
       return false
@@ -2264,7 +2406,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   setWorkspaceSummary: (summary) => set({ workspaceSummary: summary }),
 
-  setWorkspacePath: async (path) => {
+  setWorkspacePath: async (path, options) => {
     let sessionId = get().currentId
     if (!sessionId) sessionId = await get().createSession()
     if (!sessionId) return
@@ -2273,7 +2415,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
       if (!path) {
         await get().updateSessionConfig({ workspacePath: '', agentMode: false })
         if (epoch === sessionEpoch && get().currentId === sessionId) {
-          useUiStore.getState().toast('info', '已移除本会话工作区')
+          // 移除工作区即自动回到普通对话：同步解除分组归属，不再需要手动「移出分组」。
+          get().untagSessionFolder(sessionId)
+          set({ pendingFolderTag: null })
+          useUiStore.getState().toast('info', '已移除工作区，归入「普通对话」')
         }
         return
       }
@@ -2283,8 +2428,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
       if (epoch !== sessionEpoch || get().currentId !== sessionId) return
       await get().updateSessionConfig({ workspacePath: summary.path, agentMode: true })
       if (epoch !== sessionEpoch || get().currentId !== sessionId) return
-      const label = folderLabel(summary.path)
-      set({ pendingFolderTag: label })
+      // 分组名以用户选择的分组为准；只有直接选目录时才用目录短名新建同名分组。
+      const label = options?.groupName?.trim() || folderLabel(summary.path)
+      pushRecentWorkspace(summary.path)
+      rememberGroupPath(label, summary.path)
+      markWorkspaceUsedSession(sessionId)
+      set({ pendingFolderTag: label, workspaceUsedSessions: loadWorkspaceUsedSessions() })
       get().tagSessionFolder(sessionId, label)
       useUiStore.getState().toast(
         'success',
@@ -2301,7 +2450,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     set({ folderTags: next })
   },
 
-  /** 移出分组：会话回到「最近」，不再属于任何分组。 */
+  /** 移出分组：会话回到「普通对话」，不再属于任何分组。 */
   untagSessionFolder: (sessionId) => {
     if (!get().folderTags[sessionId]) return
     const next = { ...get().folderTags }
@@ -2310,7 +2459,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     set({ folderTags: next })
   },
 
-  /** 重命名分组：会话本身不动，只把它们的归属标签一起改名。 */
+  /** 重命名分组：会话本身不动，只把它们的归属标签与目录绑定一起改名。 */
   renameFolder: (from, to) => {
     const name = to.trim()
     if (!name || name === from) return
@@ -2319,6 +2468,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       if (tag === from) next[id] = name
     }
     saveFolderMap(next)
+    renameGroupPath(from, name)
     set({
       folderTags: next,
       pendingFolderTag: get().pendingFolderTag === from ? name : get().pendingFolderTag,
@@ -2337,6 +2487,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     }
     if (!changed) return
     saveFolderMap(next)
+    forgetGroupPath(name)
     set({
       folderTags: next,
       pendingFolderTag: get().pendingFolderTag === name ? null : get().pendingFolderTag,

@@ -28,6 +28,7 @@ import {
   WrenchIcon,
 } from '../ui/icons'
 import { TaskFileDiffToggle } from './TaskFileDiffPanel'
+import { BaseButton } from "../ui/BaseButton"
 
 const PAGE_SIZE = 120
 
@@ -43,15 +44,15 @@ const OPERATION_FILTERS: Array<{ key: FileOperation | null; label: string }> = [
 function OperationIcon({ operation }: { operation: FileOperation }) {
   switch (operation) {
     case 'created':
-      return <FileTextIcon size={13} />
+      return <FileTextIcon size={12} />
     case 'deleted':
-      return <TrashIcon size={13} />
+      return <TrashIcon size={12} />
     case 'moved':
-      return <FolderIcon size={13} />
+      return <FolderIcon size={12} />
     case 'copied':
-      return <CopyIcon size={13} />
+      return <CopyIcon size={12} />
     default:
-      return <WrenchIcon size={13} />
+      return <WrenchIcon size={12} />
   }
 }
 
@@ -93,7 +94,7 @@ function ChangeCard({
         inferred ? ' task-fc__card--inferred' : ''
       }`}
     >
-      <button
+      <BaseButton
         type="button"
         className="task-fc__card-head"
         onClick={onToggle}
@@ -137,7 +138,7 @@ function ChangeCard({
           <span className="muted mono">{fileClock(record.createdAt)}</span>
           {expanded ? <ChevronDownIcon size={14} /> : <ChevronRightIcon size={14} />}
         </span>
-      </button>
+      </BaseButton>
       {expanded && (
         <div className="task-fc__card-detail">
           <div className="task-fc__hash-row">
@@ -226,32 +227,52 @@ export function TaskFileChangesPanelView({
     <section className="task-fc">
       <header className="task-fc__header">
         <div className="task-fc__title">
-          <FileTextIcon size={15} />
+          <FileTextIcon size={14} />
           <h3>文件变更</h3>
           <span className="task-fc__count">{items.length}</span>
         </div>
         <div className="task-fc__summary muted">
-          {OPERATION_FILTERS.slice(1).map((f) => (
-            <span key={f.key} className="task-fc__summary-item">
-              {f.label} {counts[f.key as FileOperation]}
-            </span>
-          ))}
+          {OPERATION_FILTERS.slice(1)
+            .filter((f) => (counts[f.key as FileOperation] ?? 0) > 0)
+            .map((f) => (
+              <span key={f.key} className="task-fc__summary-item">
+                {f.label} {counts[f.key as FileOperation]}
+              </span>
+            ))}
         </div>
       </header>
 
       <div className="task-fc__toolbar">
-        <div className="task-fc__filters">
+        <div
+          className="task-fc__filters"
+          role="tablist"
+          aria-label="按变更类型筛选"
+          onKeyDown={(event) => {
+            if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
+            event.preventDefault()
+            const idx = OPERATION_FILTERS.findIndex((f) => f.key === operationFilter)
+            const next = event.key === 'Home' ? 0
+              : event.key === 'End' ? OPERATION_FILTERS.length - 1
+              : event.key === 'ArrowRight' ? (idx + 1) % OPERATION_FILTERS.length
+              : (idx - 1 + OPERATION_FILTERS.length) % OPERATION_FILTERS.length
+            onOperationFilter(OPERATION_FILTERS[next].key)
+            event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]')[next]?.focus()
+          }}
+        >
           {OPERATION_FILTERS.map((f) => (
-            <button
+            <BaseButton
               key={f.key ?? 'all'}
               type="button"
+              role="tab"
+              aria-selected={operationFilter === f.key}
+              tabIndex={operationFilter === f.key ? 0 : -1}
               className={`task-fc__filter ${
                 operationFilter === f.key ? 'task-fc__filter--active' : ''
               }`}
               onClick={() => onOperationFilter(f.key)}
             >
               {f.label}
-            </button>
+            </BaseButton>
           ))}
         </div>
         <label className="task-fc__search">
@@ -266,16 +287,16 @@ export function TaskFileChangesPanelView({
       </div>
 
       {error && (
-        <div className="task-fc__error">
+        <div className="task-fc__error" role="alert">
           <AlertIcon size={14} /> <span>{error}</span>
-          <button type="button" onClick={onRetry}>
-            <RefreshIcon size={13} /> 重试
-          </button>
+          <BaseButton type="button" onClick={onRetry}>
+            <RefreshIcon size={12} /> 重试
+          </BaseButton>
         </div>
       )}
 
       {loading ? (
-        <div className="task-fc__state">
+        <div className="task-fc__state" role="status">
           <span className="spin" /> 正在加载文件变更…
         </div>
       ) : filtered.length === 0 && !error ? (
@@ -299,14 +320,14 @@ export function TaskFileChangesPanelView({
       )}
 
       {!loading && hasMore && (
-        <button
+        <BaseButton
           type="button"
           className="task-fc__load-more"
           onClick={onLoadOlder}
           disabled={loadingOlder}
         >
           {loadingOlder ? '加载中…' : '加载更早的记录'}
-        </button>
+        </BaseButton>
       )}
     </section>
   )

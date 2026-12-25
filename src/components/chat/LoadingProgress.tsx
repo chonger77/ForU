@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { useModelsStore } from '../../stores/models'
 import { shortModelName } from '../../lib/utils'
 import { SparklesIcon } from '../ui/icons'
+import { BaseButton } from "../ui/BaseButton"
 
 /**
  * 模型加载状态条：对话区顶部唯一、紧凑的加载状态呈现。
@@ -56,7 +57,14 @@ export function LoadingProgress() {
       <span className="loading-progress__model">{label}</span>
 
       {hasStage ? (
-        <span className="loading-progress__track">
+        <span
+          className="loading-progress__track"
+          role="progressbar"
+          aria-label="模型加载阶段"
+          aria-valuemin={0}
+          aria-valuemax={total}
+          aria-valuenow={stage}
+        >
           {Array.from({ length: total }, (_, i) => {
             const done = i < stage
             const current = i === stage
@@ -80,15 +88,15 @@ export function LoadingProgress() {
         {shownElapsed > 0 ? `${shownElapsed}s` : ''}
       </span>
 
-      <button
+      <BaseButton
         type="button"
         className="loading-progress__abort"
-        title="中断加载：停止推理引擎并释放内存"
+        title="中断加载：停止内置引擎并释放内存"
         disabled={aborting}
         onClick={abort}
       >
         {aborting ? '中断中…' : '中断加载'}
-      </button>
+      </BaseButton>
     </div>
   )
 }

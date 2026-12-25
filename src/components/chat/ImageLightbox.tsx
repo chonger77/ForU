@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { PlusIcon, XIcon } from '../ui/icons'
+import { ChevronLeftIcon, ChevronRightIcon, PlusIcon, XIcon } from '../ui/icons'
 import { ZOOM_MAX, ZOOM_MIN, ZOOM_STEP, clampZoom } from '../../lib/imageZoom'
+import { BaseButton } from "../ui/BaseButton"
 
 export type LightboxImage = { src: string; name: string }
 
@@ -100,6 +101,7 @@ export function ImageLightbox({
         total={images.length}
         index={index}
         onClose={onClose}
+        onNavigate={onNavigate}
       />
     </div>,
     document.body,
@@ -112,18 +114,23 @@ function LightboxView({
   total,
   index,
   onClose,
+  onNavigate,
 }: {
   image: LightboxImage
   total: number
   index: number
   onClose: () => void
+  onNavigate: (next: number) => void
 }) {
   const [zoom, setZoom] = useState(1)
   const [failed, setFailed] = useState(false)
+  const [pan, setPan] = useState({ x: 0, y: 0 })
+  const dragRef = useRef<{ x: number; y: number; panX: number; panY: number } | null>(null)
+  const imageAreaRef = useRef<HTMLDivElement | null>(null)
 
   const zoomIn = useCallback(() => setZoom((z) => clampZoom(z, ZOOM_STEP)), [])
   const zoomOut = useCallback(() => setZoom((z) => clampZoom(z, -ZOOM_STEP)), [])
-  const resetZoom = useCallback(() => setZoom(1), [])
+  const resetZoom = useCallback(() => { setZoom(1); setPan({ x: 0, y: 0 }) }, [])
 
   // 缩放快捷键只在本视图内绑定，避免全局绑定与切换图片生命周期错位。
   useEffect(() => {
@@ -136,27 +143,50 @@ function LightboxView({
     return () => window.removeEventListener('keydown', onKey, true)
   }, [zoomIn, zoomOut, resetZoom])
 
-  const onWheel = (event: React.WheelEvent) => {
-    event.preventDefault()
-    if (event.deltaY < 0) zoomIn()
-    else if (event.deltaY > 0) zoomOut()
+  // 原生非 passive 滚轮监听：React 的 onWheel 是 passive，无法阻止页面/触控板滚动；
+  // 带修饰键（Ctrl/Cmd 捏合缩放、Alt 横向滚动）时交还浏览器默认行为。
+  useEffect(() => {
+    const node = imageAreaRef.current
+    if (!node) return
+    const onWheel = (event: WheelEvent) => {
+      if (event.ctrlKey || event.metaKey || event.altKey) return
+      event.preventDefault()
+      if (event.deltaY < 0) zoomIn()
+      else if (event.deltaY > 0) zoomOut()
+    }
+    node.addEventListener('wheel', onWheel, { passive: false })
+    return () => node.removeEventListener('wheel', onWheel)
+  }, [zoomIn, zoomOut])
+
+  const onPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (zoom <= 1 || event.button !== 0) return
+    dragRef.current = { x: event.clientX, y: event.clientY, panX: pan.x, panY: pan.y }
+    event.currentTarget.setPointerCapture(event.pointerId)
   }
+  const onPointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current
+    if (!drag) return
+    setPan({ x: drag.panX + event.clientX - drag.x, y: drag.panY + event.clientY - drag.y })
+  }
+  const onPointerUp = () => { dragRef.current = null }
+  const prev = () => { if (total > 1) onNavigate((index - 1 + total) % total) }
+  const next = () => { if (total > 1) onNavigate((index + 1) % total) }
 
   return (
     <>
       <div className="lightbox__top">
         <div className="lightbox__tools" onClick={(event) => event.stopPropagation()}>
-          <button type="button" className="lightbox__tool" onClick={zoomOut} aria-label="缩小" title="缩小（-）" disabled={zoom <= ZOOM_MIN}>
+          <BaseButton type="button" className="lightbox__tool" onClick={zoomOut} aria-label="缩小" title="缩小（-）" disabled={zoom <= ZOOM_MIN}>
             <span className="lightbox__minus" aria-hidden>−</span>
-          </button>
-          <button type="button" className="lightbox__zoom" onClick={resetZoom} aria-label="重置缩放" title="重置为原比例（0）">
+          </BaseButton>
+          <BaseButton type="button" className="lightbox__zoom" onClick={resetZoom} aria-label="重置缩放" title="重置为原比例（0）">
             {Math.round(zoom * 100)}%
-          </button>
-          <button type="button" className="lightbox__tool" onClick={zoomIn} aria-label="放大" title="放大（+）" disabled={zoom >= ZOOM_MAX}>
-            <PlusIcon size={15} />
-          </button>
+          </BaseButton>
+          <BaseButton type="button" className="lightbox__tool" onClick={zoomIn} aria-label="放大" title="放大（+）" disabled={zoom >= ZOOM_MAX}>
+            <PlusIcon size={14} />
+          </BaseButton>
         </div>
-        <button
+        <BaseButton
           type="button"
           className="lightbox__close"
           aria-label="关闭预览"
@@ -164,9 +194,17 @@ function LightboxView({
           onClick={(event) => { event.stopPropagation(); onClose() }}
         >
           <XIcon size={16} />
-        </button>
+        </BaseButton>
       </div>
-      <div className="lightbox__image" onWheel={onWheel} onClick={(event) => event.stopPropagation()}>
+      <div
+        className="lightbox__image"
+        ref={imageAreaRef}
+        onPointerDown={onPointerDown}
+        onPointerMove={onPointerMove}
+        onPointerUp={onPointerUp}
+        onPointerCancel={onPointerUp}
+        onClick={(event) => event.stopPropagation()}
+      >
         {failed ? (
           <div className="lightbox__error" role="status">
             图片加载失败，原文件可能已移动或删除。
@@ -177,7 +215,7 @@ function LightboxView({
             className="lightbox__img"
             src={image.src}
             alt={image.name}
-            style={{ transform: `scale(${zoom})` }}
+            style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }}
             onError={() => setFailed(true)}
             onDoubleClick={() => (zoom === 1 ? setZoom(2) : resetZoom())}
             title="双击放大 / 复位"
@@ -185,11 +223,21 @@ function LightboxView({
         )}
       </div>
       <div className="lightbox__bar" onClick={(event) => event.stopPropagation()}>
+        {total > 1 ? (
+          <BaseButton type="button" className="lightbox__nav" aria-label="上一张" title="上一张（←）" onClick={prev}>
+            <ChevronLeftIcon size={16} />
+          </BaseButton>
+        ) : null}
         <span className="lightbox__name">{image.name}</span>
         {total > 1 ? (
           <span className="lightbox__counter">{index + 1} / {total}</span>
         ) : null}
-        <span className="lightbox__hint">滚轮缩放 · 双击放大 · Esc 关闭</span>
+        <span className="lightbox__hint">滚轮缩放 · 放大后拖拽平移 · 双击放大 · Esc 关闭</span>
+        {total > 1 ? (
+          <BaseButton type="button" className="lightbox__nav" aria-label="下一张" title="下一张（→）" onClick={next}>
+            <ChevronRightIcon size={16} />
+          </BaseButton>
+        ) : null}
       </div>
     </>
   )

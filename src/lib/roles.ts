@@ -109,3 +109,10 @@ export const ROLE_PRESETS: RolePreset[] = [
 export function getRolePreset(id: string): RolePreset | undefined {
   return ROLE_PRESETS.find((r) => r.id === id)
 }
+
+/** 从 systemPrompt 回显当前生效的角色：会话级、全局设置、"+”菜单共用同一口径。 */
+export function getActiveRoleId(systemPrompt: string | null | undefined): string | null {
+  if (!systemPrompt) return null
+  return ROLE_PRESETS.find((r) => r.prompt === systemPrompt)?.id ?? null
+}
+

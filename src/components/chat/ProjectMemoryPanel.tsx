@@ -1,8 +1,24 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { errorMessage, ipc } from '../../lib/ipc'
 import { useUiStore } from '../../stores/ui'
-import { BookIcon, PlusIcon, RefreshIcon, TrashIcon } from '../ui/icons'
+import { BookIcon, ChevronDownIcon, PlusIcon, RefreshIcon, TrashIcon } from '../ui/icons'
 import { Button } from '../ui/primitives'
+import { ConfirmDialog } from '../ui/Dialog'
+import { BaseButton } from "../ui/BaseButton"
+
+interface MemoryEntry {
+  raw: string
+  /** 在 MEMORY.md 中的真实行号：删除时按行操作，避免重复文本误删或多删。 */
+  lineIndex: number
+}
+
+/** 按行号提取记忆条目，保留原文中的空行与子列表。 */
+function parseEntries(content: string): MemoryEntry[] {
+  return content.split('\n').reduce<MemoryEntry[]>((acc, line, lineIndex) => {
+    if (line.trimStart().startsWith('- ')) acc.push({ raw: line.trim().slice(2), lineIndex })
+    return acc
+  }, [])
+}
 
 interface Props {
   sessionId: string
@@ -44,7 +60,8 @@ export function ProjectMemoryPanel({ sessionId, hasWorkspace, canWrite }: Props)
   const [loading, setLoading] = useState(false)
   const [saving, setSaving] = useState(false)
   const [content, setContent] = useState('')
-  const [entries, setEntries] = useState<string[]>([])
+  const [entries, setEntries] = useState<MemoryEntry[]>([])
+  const [pendingDelete, setPendingDelete] = useState<MemoryEntry | null>(null)
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState('')
   const [newText, setNewText] = useState('')
@@ -67,7 +84,7 @@ export function ProjectMemoryPanel({ sessionId, hasWorkspace, canWrite }: Props)
       .then((result) => {
         if (!aliveRef.current) return
         setContent(result.content)
-        setEntries(result.entries)
+        setEntries(parseEntries(result.content))
       })
       .catch(() => {
         if (!aliveRef.current) return
@@ -88,7 +105,7 @@ export function ProjectMemoryPanel({ sessionId, hasWorkspace, canWrite }: Props)
       await ipc.workspaceMemorySet(sessionId, next)
       if (aliveRef.current) {
         setContent(next)
-        setEntries(next.split('\n').filter((line) => line.trimStart().startsWith('- ')).map((line) => line.trim().slice(2)))
+        setEntries(parseEntries(next))
       }
       toast('success', '项目记忆已保存，后续会话会自动参考')
       return true
@@ -104,31 +121,40 @@ export function ProjectMemoryPanel({ sessionId, hasWorkspace, canWrite }: Props)
     const text = newText.trim()
     if (!text) return
     const line = `- [${nowLabel()}] [${newCategory}] ${text.replace(/[\n\r]+/g, ' ')}`
-    const header = headerOf(content) || '# 项目记忆'
-    const next = `${header}\n\n${[line, ...entries].map((item) => `- ${item}`).join('\n')}\n`
-    if (await save(next)) setNewText('')
+    const lines = content.split('\n')
+    // 在现有条目之后插入，不重拼全文：保留子列表、空行与手工排版。
+    const lastEntry = entries.reduce((max, entry) => Math.max(max, entry.lineIndex), -1)
+    if (lastEntry >= 0) lines.splice(lastEntry + 1, 0, line)
+    else {
+      if (!headerOf(content)) lines.splice(0, 0, '# 项目记忆', '')
+      const headerEnd = lines.reduce((last, current, index) =>
+        current.trim() ? index : last, -1)
+      lines.splice(headerEnd + 1, 0, '', line)
+    }
+    if (await save(lines.join('\n'))) setNewText('')
   }
 
-  const remove = async (raw: string) => {
-    const next = content
-      .split('\n')
-      .filter((line) => line.trim() !== `- ${raw}`)
-      .join('\n')
-    await save(next)
+  const remove = async (lineIndex: number) => {
+    const lines = content.split('\n')
+    if (lineIndex < 0 || lineIndex >= lines.length) return
+    lines.splice(lineIndex, 1)
+    await save(lines.join('\n'))
   }
 
   if (!hasWorkspace) return null
 
   return (
     <div className="panel-field mem-panel">
-      <button
+      <BaseButton
         type="button"
-        className="panel-link mem-panel__toggle"
+        className="panel-link panel-toggle mem-panel__toggle"
+        aria-expanded={open}
         onClick={() => setOpen((value) => !value)}
       >
-        <BookIcon size={13} /> 项目记忆 · {entries.length}
-        {open ? '（收起）' : '（展开）'}
-      </button>
+        <BookIcon size={12} />
+        <span className="panel-toggle__title">项目记忆 · {entries.length}</span>
+        <ChevronDownIcon size={12} className={`panel-toggle__chevron${open ? '' : ' is-collapsed'}`} />
+      </BaseButton>
 
       {open ? (
         <div className="mem-panel__body">
@@ -141,6 +167,7 @@ export function ProjectMemoryPanel({ sessionId, hasWorkspace, canWrite }: Props)
                 size="sm"
                 variant="outline"
                 disabled={!canWrite || saving}
+                title={!canWrite ? '当前会话没有可写工作区，无法编辑项目记忆' : undefined}
                 onClick={() => {
                   setDraft(content)
                   setEditing(true)
@@ -205,24 +232,24 @@ export function ProjectMemoryPanel({ sessionId, hasWorkspace, canWrite }: Props)
                 <div className="mem-panel__empty">还没有记忆。智能体在完成任务时会写入长期约定，也可以手动添加。</div>
               ) : (
                 <ul className="mem-panel__list">
-                  {entries.map((raw, index) => {
-                    const item = parseEntry(raw)
+                  {entries.map((entry) => {
+                    const item = parseEntry(entry.raw)
                     return (
-                      <li className="mem-panel__item" key={`${raw}-${index}`}>
+                      <li className="mem-panel__item" key={entry.lineIndex}>
                         <span className={`mem-panel__kind mem-panel__kind--${item.category}`}>
                           {CATEGORY_LABEL[item.category] ?? item.category}
                         </span>
                         <span className="mem-panel__text" title={item.text}>{item.text}</span>
                         {item.time ? <span className="mem-panel__time">{item.time}</span> : null}
-                        <button
+                        <BaseButton
                           type="button"
                           className="panel-link"
                           disabled={!canWrite || saving}
                           title="删除这条记忆"
-                          onClick={() => void remove(raw)}
+                          onClick={() => setPendingDelete(entry)}
                         >
-                          <TrashIcon size={11} />
-                        </button>
+                          <TrashIcon size={12} />
+                        </BaseButton>
                       </li>
                     )
                   })}
@@ -232,6 +259,18 @@ export function ProjectMemoryPanel({ sessionId, hasWorkspace, canWrite }: Props)
           )}
         </div>
       ) : null}
+
+      <ConfirmDialog
+        open={pendingDelete !== null}
+        onOpenChange={(next) => { if (!next) setPendingDelete(null) }}
+        title="删除这条项目记忆？"
+        description={pendingDelete ? `将删除「${parseEntry(pendingDelete.raw).text}」。智能体后续会话不再参考这条约定。` : ''}
+        confirmText="删除"
+        onConfirm={async () => {
+          if (pendingDelete) await remove(pendingDelete.lineIndex)
+          setPendingDelete(null)
+        }}
+      />
     </div>
   )
 }

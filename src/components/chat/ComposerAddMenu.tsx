@@ -15,6 +15,7 @@ import {
   ZapIcon,
 } from '../ui/icons'
 import { MenuItem, MenuLabel, MenuSeparator, Popover } from '../ui/Popover'
+import { ConfirmDialog } from '../ui/Dialog'
 import { errorMessage, ipc } from '../../lib/ipc'
 import { modelSupports } from '../../lib/capabilities'
 import { useChatStore } from '../../stores/chat'
@@ -23,6 +24,8 @@ import { useModelsStore } from '../../stores/models'
 import { DEFAULT_QUICK_PROMPTS, useSettingsStore } from '../../stores/settings'
 import { useUiStore } from '../../stores/ui'
 import { ROLE_PRESETS } from '../../lib/roles'
+import { useActiveRole } from '../../lib/useActiveRole'
+import { BaseButton } from "../ui/BaseButton"
 
 type View = 'root' | 'add' | 'files' | 'library' | 'roles' | 'modes' | 'skills'
 
@@ -61,6 +64,8 @@ export function ComposerAddMenu({
 }) {
   const [open_, setOpen] = useState(false)
   const [view, setView] = useState<View>('root')
+  const [pendingDeleteLibrary, setPendingDeleteLibrary] = useState<{ id: string; name: string } | null>(null)
+  const [pendingRole, setPendingRole] = useState<{ id: string; label: string; prompt: string } | null>(null)
   const anchorRef = useRef<HTMLButtonElement>(null)
 
   const attachments = useChatStore((s) => s.attachments)
@@ -118,7 +123,7 @@ export function ComposerAddMenu({
     setView('root')
   }
 
-  const roleId = ROLE_PRESETS.find((role) => role.prompt === (sessionConfig?.systemPrompt ?? ''))?.id ?? null
+  const { roleId } = useActiveRole(sessionConfig?.systemPrompt)
   const behaviorMode = sessionConfig?.behaviorMode ?? ''
   const prompts = quickPrompts?.length ? quickPrompts : DEFAULT_QUICK_PROMPTS
 
@@ -183,18 +188,20 @@ export function ComposerAddMenu({
 
   return (
     <>
-      <button
+      <BaseButton
         ref={anchorRef}
         type="button"
-        className="composer__add"
+        className={`composer__add${open_ ? ' composer__add--open' : ''}`}
         aria-label="添加内容"
+        aria-expanded={open_}
+        aria-haspopup="menu"
         title="添加内容"
         onClick={() => { setOpen((v) => !v); setView('root') }}
       >
         <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round">
           <path d="M8 3.5v9M3.5 8h9" />
         </svg>
-      </button>
+      </BaseButton>
 
       <Popover open={open_} anchorRef={anchorRef} onClose={close} width={272} className="popover--menu">
         {view === 'root' ? (
@@ -205,7 +212,7 @@ export function ComposerAddMenu({
               label="联网搜索"
               hint={searchEnabled ? '已开启' : '关闭'}
               active={searchEnabled}
-              trailing={searchEnabled ? <CheckIcon size={13} /> : undefined}
+              trailing={searchEnabled ? <CheckIcon size={12} /> : undefined}
               onClick={toggleSearch}
             />
             <MenuItem
@@ -213,7 +220,7 @@ export function ComposerAddMenu({
               label="工具调用"
               hint={toolsUnavailable ? '模型不支持' : toolsOn ? '已开启' : '关闭'}
               active={toolsOn && !toolsUnavailable}
-              trailing={toolsOn && !toolsUnavailable ? <CheckIcon size={13} /> : undefined}
+              trailing={toolsOn && !toolsUnavailable ? <CheckIcon size={12} /> : undefined}
               onClick={() => void toggleTools()}
             />
             <MenuSeparator />
@@ -230,7 +237,7 @@ export function ComposerAddMenu({
               hint={attachments.length > 0 ? `${attachments.length} 个` : '暂无'}
               onClick={() => setView('files')}
             />
-            <MenuItem icon={<ImageIcon size={14} />} label="截图提问" hint="粘贴截图" onClick={() => { close(); onScreenshot() }} />
+            <MenuItem icon={<ImageIcon size={14} />} label="粘贴截图提问" hint="⌘V / Ctrl+V" onClick={() => { close(); onScreenshot() }} />
             <MenuSeparator />
             <MenuItem
               icon={<ZapIcon size={14} />}
@@ -267,7 +274,7 @@ export function ComposerAddMenu({
               <div className="popover__empty">本会话还没有索引过的文件。先用「本地文件」添加。</div>
             ) : (
               <>
-              <button
+              <BaseButton
                 type="button"
                 className="popover__item"
                 onClick={() => {
@@ -281,12 +288,12 @@ export function ComposerAddMenu({
                   {stagedIds.length === attachments.length ? '取消全选' : '全选文件'}
                 </span>
                 <span className="popover__item-hint">{stagedIds.length}/{attachments.length}</span>
-              </button>
+              </BaseButton>
               <MenuSeparator />
               {attachments.map((item) => {
                 const checked = stagedIds.includes(item.id)
                 return (
-                  <button
+                  <BaseButton
                     key={item.id}
                     type="button"
                     role="menuitemcheckbox"
@@ -297,7 +304,7 @@ export function ComposerAddMenu({
                     <span className="popover__check">{checked ? '✓' : ''}</span>
                     <span className="popover__item-label">{item.name}</span>
                     <span className="popover__item-hint">{item.chunkCount} 段</span>
-                  </button>
+                  </BaseButton>
                 )
               })}
               </>
@@ -318,7 +325,7 @@ export function ComposerAddMenu({
             ) : (
               libraryItems.map((item) => (
                 <div key={item.id} className="popover__row">
-                  <button
+                  <BaseButton
                     type="button"
                     role="menuitem"
                     className="popover__item popover__item--grow"
@@ -328,16 +335,16 @@ export function ComposerAddMenu({
                     <span className="popover__item-icon"><FileTextIcon size={14} /></span>
                     <span className="popover__item-label">{item.name}</span>
                     <span className="popover__item-hint">{formatSize(item.sizeBytes)}</span>
-                  </button>
-                  <button
+                  </BaseButton>
+                  <BaseButton
                     type="button"
                     className="popover__row-action"
                     aria-label={`从资料库移除 ${item.name}`}
                     title="从资料库移除"
-                    onClick={() => void removeLibraryItem(item.id, item.name)}
+                    onClick={() => setPendingDeleteLibrary({ id: item.id, name: item.name })}
                   >
-                    <TrashIcon size={13} />
-                  </button>
+                    <TrashIcon size={12} />
+                  </BaseButton>
                 </div>
               ))
             )}
@@ -357,7 +364,14 @@ export function ComposerAddMenu({
                 hint={role.tag}
                 active={role.id === roleId}
                 onClick={() => {
-                  void updateSessionConfig({ systemPrompt: role.prompt })
+                  const currentPrompt = sessionConfig?.systemPrompt?.trim() ?? ''
+                  const customPrompt = currentPrompt.length > 0
+                    && !ROLE_PRESETS.some((preset) => preset.prompt === currentPrompt)
+                  if (customPrompt && role.id !== roleId) {
+                    setPendingRole({ id: role.id, label: role.label, prompt: role.prompt })
+                  } else {
+                    void updateSessionConfig({ systemPrompt: role.prompt })
+                  }
                   close()
                 }}
               />
@@ -412,6 +426,32 @@ export function ComposerAddMenu({
           </>
         ) : null}
       </Popover>
+
+      <ConfirmDialog
+        open={pendingDeleteLibrary !== null}
+        onOpenChange={(next) => { if (!next) setPendingDeleteLibrary(null) }}
+        title="从资料库删除文件？"
+        description={`将删除资料库中的「${pendingDeleteLibrary?.name ?? ''}」及其索引，已发送的历史消息不受影响。`}
+        confirmText="删除"
+        onConfirm={async () => {
+          if (pendingDeleteLibrary) await removeLibraryItem(pendingDeleteLibrary.id, pendingDeleteLibrary.name)
+          setPendingDeleteLibrary(null)
+        }}
+      />
+
+      <ConfirmDialog
+        open={pendingRole !== null}
+        onOpenChange={(next) => { if (!next) setPendingRole(null) }}
+        title="切换专家会覆盖自定义系统提示词？"
+        description={`当前会话有自定义系统提示词，切换到「${pendingRole?.label ?? ''}」将替换它。若需保留，请先复制现有提示词。`}
+        confirmText="切换专家"
+        destructive={false}
+        tone="warning"
+        onConfirm={async () => {
+          if (pendingRole) await updateSessionConfig({ systemPrompt: pendingRole.prompt })
+          setPendingRole(null)
+        }}
+      />
     </>
   )
 }

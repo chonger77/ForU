@@ -1,11 +1,12 @@
 import { useMemo, useRef, useState } from 'react'
 import { estimatePromptBreakdown } from '../../lib/contextEstimate'
-import { useChatStore } from '../../stores/chat'
+import { selectCanCompress, useChatStore } from '../../stores/chat'
 import { useModelsStore } from '../../stores/models'
 import { useSettingsStore } from '../../stores/settings'
 import { useUiStore } from '../../stores/ui'
-import { BrainIcon, ChevronRightIcon, InfoIcon, RefreshIcon, SettingsIcon } from '../ui/icons'
+import { BrainIcon, ChatIcon, ChevronRightIcon, FileTextIcon, InfoIcon, RefreshIcon, SettingsIcon, ZapIcon } from '../ui/icons'
 import { Popover } from '../ui/Popover'
+import { BaseButton } from "../ui/BaseButton"
 
 /** 后端预算分项的展示配色映射；未知来源按草稿色处理，不丢数据。 */
 function segmentPartKey(label: string): 'summary' | 'recent' | 'files' | 'draft' {
@@ -31,7 +32,7 @@ function segmentPartKey(label: string): 'summary' | 'recent' | 'files' | 'draft'
  * - 历史不会被丢弃：最近 N 条原文 + 更早消息的压缩摘要（若存在）一起送入模型。
  * - 发送前分项预估、生成后切到引擎精确值；一键压缩把早期消息换成摘要腾出窗口。
  */
-export function ContextMeter() {
+export function ContextMeter({ quietWhenEmpty = false }: { quietWhenEmpty?: boolean }) {
   const anchorRef = useRef<HTMLButtonElement>(null)
   const [open, setOpen] = useState(false)
 
@@ -113,7 +114,7 @@ export function ContextMeter() {
   const systemTokens = breakdown.system + agentOverhead
   const totalTokens = breakdown.total + agentOverhead
   const tokens = exact ? (promptTokens ?? 0) : totalTokens
-  if (tokens <= 0 && !summary) return null
+  // 无数据时保留 0% 占位，不整块消失导致输入栏右侧布局跳动；点开仍可看记忆状态。
 
   const ratio = tokens / ctx
   const percent = Math.min(100, Math.max(0, Math.round(ratio * 100)))
@@ -127,22 +128,24 @@ export function ContextMeter() {
   const parts = contextUsage
     ? contextUsage.segments
         .filter((segment) => segment.tokens > 0)
-        .map((segment) => ({
-          // 复用既有配色：系统/工具定义→摘要色，历史→近期消息色，
-          // 工具结果/图片→资料色，本轮输入→草稿色。
-          key: segmentPartKey(segment.label),
+        .map((segment, index) => ({
+          // tone 决定配色（系统/工具定义→摘要色，历史→近期消息色，
+          // 工具结果/图片→资料色，本轮输入→草稿色）；key 必须唯一，
+          // 后端可能同时上报多个同类别分段（如「系统提示」与「工具定义」）。
+          key: `${segment.label}-${index}`,
+          tone: segmentPartKey(segment.label),
           label: segment.label,
           value: segment.tokens,
         }))
-    : [
-        { key: 'recent', label: '近期消息', value: breakdown.recent + breakdown.historyImages },
-        { key: 'summary', label: '历史摘要', value: systemTokens },
-        { key: 'draft', label: '草稿与图片', value: breakdown.draft + breakdown.pendingImages },
-        { key: 'files', label: '资料片段', value: breakdown.attachments },
-      ].filter((part) => part.value > 0)
+    : ([
+        { key: 'recent', tone: 'recent', label: '近期消息', value: breakdown.recent + breakdown.historyImages },
+        { key: 'summary', tone: 'summary', label: '历史摘要', value: systemTokens },
+        { key: 'draft', tone: 'draft', label: '草稿与图片', value: breakdown.draft + breakdown.pendingImages },
+        { key: 'files', tone: 'files', label: '资料片段', value: breakdown.attachments },
+      ] as Array<{ key: string; tone: string; label: string; value: number }>).filter((part) => part.value > 0)
   const partTotal = parts.reduce((sum, part) => sum + part.value, 0) || 1
 
-  const canCompress = !streaming && !compressing && messages.length >= 8
+  const canCompress = useChatStore(selectCanCompress)
   const compressedCount = summary?.compressedCount ?? 0
 
   const openSettings = () => {
@@ -154,9 +157,12 @@ export function ContextMeter() {
     void compressContext()
   }
 
+  // 空闲会话不占底栏空间：有实际上下文占用后才显示紧凑胶囊。
+  if (quietWhenEmpty && percent === 0 && tokens === 0 && !open) return null
+
   return (
     <>
-      <button
+      <BaseButton
         ref={anchorRef}
         type="button"
         className={`context-meter context-meter--${status}${open ? ' context-meter--open' : ''}`}
@@ -170,14 +176,14 @@ export function ContextMeter() {
           <i style={{ width: `${Math.min(100, percent)}%` }} />
         </span>
         <span className="context-meter__value">{percent === 0 && tokens > 0 ? '<1%' : `${percent}%`}</span>
-      </button>
+      </BaseButton>
 
       <Popover
         open={open}
         onClose={() => setOpen(false)}
         anchorRef={anchorRef}
         align="end"
-        width={364}
+        width={356}
         className="popover--context"
       >
         <div className="ctxpanel">
@@ -191,34 +197,41 @@ export function ContextMeter() {
               <span className="ctxpanel__gauge-value">{exact ? tokens.toLocaleString() : `≈ ${tokens.toLocaleString()}`}</span>
               <span className="ctxpanel__gauge-unit">/ {ctx.toLocaleString()} tokens</span>
             </div>
+            <div className="ctxpanel__track" role="meter" aria-valuemin={0} aria-valuemax={ctx} aria-valuenow={tokens} aria-label="上下文窗口占用">
+              <span className={`ctxpanel__track-fill ctxpanel__track-fill--${status}`} style={{ width: `${percent}%` }} />
+            </div>
             <span className="ctxpanel__gauge-note">
               {exact ? '引擎精确统计' : ctxAssumed ? '发送前预估 · 窗口按默认值' : '发送前预估'}
             </span>
           </div>
 
-          <div className="ctxpanel__track" role="meter" aria-valuemin={0} aria-valuemax={ctx} aria-valuenow={tokens} aria-label="上下文窗口占用">
-            <span className={`ctxpanel__track-fill ctxpanel__track-fill--${status}`} style={{ width: `${percent}%` }} />
-          </div>
-
-          <div className="ctxpanel__section-label">
-            窗口构成{contextUsage ? ' · 本轮实际请求' : ' · 发送前预估'}
-          </div>
-          <div className="ctxpanel__parts">
-            {parts.map((part) => (
-              <div className="ctxpanel__part" key={part.key}>
-                <span className="ctxpanel__part-dot" data-part={part.key} aria-hidden />
-                <span className="ctxpanel__part-label">{part.label}</span>
-                <span className="ctxpanel__part-value">≈ {Math.round(part.value).toLocaleString()}</span>
-                <span className="ctxpanel__part-bar" aria-hidden>
-                  <i data-part={part.key} style={{ width: `${Math.max(2, (part.value / partTotal) * 100)}%` }} />
-                </span>
+          {parts.length > 0 ? (
+            <div className="ctxpanel__section">
+              <div className="ctxpanel__section-head">
+                <span>窗口构成</span>
+                <span>{contextUsage ? '本轮实际请求' : '发送前预估'}</span>
               </div>
-            ))}
-          </div>
+              <div className="ctxpanel__parts">
+                {parts.map((part) => (
+                  <div className="ctxpanel__part" key={part.key}>
+                    <span className="ctxpanel__part-dot" data-part={part.tone} aria-hidden />
+                    <span className="ctxpanel__part-label">{part.label}</span>
+                    <span className="ctxpanel__part-value">≈ {Math.round(part.value).toLocaleString()}</span>
+                    <span className="ctxpanel__part-bar" aria-hidden>
+                      <i data-part={part.tone} style={{ width: `${Math.max(2, (part.value / partTotal) * 100)}%` }} />
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : null}
 
           {contextTrend.length > 1 ? (
-            <>
-              <div className="ctxpanel__section-label">占用趋势（最近 {contextTrend.length} 轮）</div>
+            <div className="ctxpanel__section">
+              <div className="ctxpanel__section-head">
+                <span>占用趋势</span>
+                <span>最近 {contextTrend.length} 轮</span>
+              </div>
               <div className="ctxpanel__trend" aria-hidden>
                 {contextTrend.map((value, index) => {
                   const peak = Math.max(...contextTrend, 1)
@@ -240,54 +253,61 @@ export function ContextMeter() {
                   ? ` · 增长 ${(contextTrend[contextTrend.length - 1] - contextTrend[0]).toLocaleString()}`
                   : ' · 已回落'}
               </div>
-            </>
+            </div>
           ) : null}
 
-          <div className="ctxpanel__section-label">记忆状态</div>
-          <div className="ctxpanel__memory">
-            <div className="ctxpanel__memory-row">
-              <span>会话消息</span>
-              <strong>{messages.length} 条</strong>
-              <em>全部保留在数据库</em>
+          <div className="ctxpanel__section">
+            <div className="ctxpanel__section-head">
+              <span>记忆状态</span>
+              <span>历史不会丢失</span>
             </div>
-            <div className="ctxpanel__memory-row">
-              <span>本轮携带</span>
-              <strong>最近 {contextMessages} 条</strong>
-              <em>原文输入模型</em>
-            </div>
-            <div className="ctxpanel__memory-row">
-              <span>压缩摘要</span>
-              <strong>{compressedCount > 0 ? `${compressedCount} 条` : '未压缩'}</strong>
-              <em>{compressedCount > 0 ? '更早内容仍参与推理' : '更早内容完整保留'}</em>
-            </div>
-            <div className="ctxpanel__memory-row">
-              <span>提示缓存</span>
-              <strong>{cacheKnown ? `${cachedTokens!.toLocaleString()} tokens` : '未提供'}</strong>
-              <em>{cacheKnown ? `命中 ${cachePercent}% · 这部分无需重新 prefill` : '当前运行时不回报命中数据'}</em>
+            <div className="ctxpanel__memory">
+              <div className="ctxpanel__memory-card" title="全部保留在数据库">
+                <span className="ctxpanel__memory-label"><ChatIcon size={12} />会话消息</span>
+                <strong className="ctxpanel__memory-value">{messages.length} 条</strong>
+                <em className="ctxpanel__memory-hint">全部保留在数据库</em>
+              </div>
+              <div className="ctxpanel__memory-card" title="原文输入模型">
+                <span className="ctxpanel__memory-label"><FileTextIcon size={12} />本轮携带</span>
+                <strong className="ctxpanel__memory-value">最近 {contextMessages} 条</strong>
+                <em className="ctxpanel__memory-hint">原文输入模型</em>
+              </div>
+              <div className="ctxpanel__memory-card" title={compressedCount > 0 ? '更早内容仍参与推理' : '更早内容完整保留'}>
+                <span className="ctxpanel__memory-label"><RefreshIcon size={12} />压缩摘要</span>
+                <strong className="ctxpanel__memory-value">{compressedCount > 0 ? `${compressedCount} 条` : '未压缩'}</strong>
+                <em className="ctxpanel__memory-hint">{compressedCount > 0 ? '更早内容仍参与推理' : '更早内容完整保留'}</em>
+              </div>
+              <div className="ctxpanel__memory-card" title={cacheKnown ? `命中 ${cachePercent}% · 这部分无需重新 prefill` : '当前运行时不回报命中数据'}>
+                <span className="ctxpanel__memory-label"><ZapIcon size={12} />提示缓存</span>
+                <strong className="ctxpanel__memory-value">{cacheKnown ? `${cachedTokens!.toLocaleString()} tokens` : '未提供'}</strong>
+                <em className="ctxpanel__memory-hint">{cacheKnown ? `命中 ${cachePercent}% · 无需重新 prefill` : '运行时不回报命中'}</em>
+              </div>
             </div>
           </div>
 
-          <div className="ctxpanel__note">
-            <InfoIcon size={12} />
-            <span>更早的对话不会丢失：压缩后以摘要继续提供给模型；需要更长记忆时可压缩或调高窗口。</span>
-          </div>
+          {messages.length >= 8 || compressedCount > 0 ? (
+            <div className="ctxpanel__note">
+              <InfoIcon size={12} />
+              <span>压缩仅把早期消息换成摘要送入模型，原始对话仍完整保存在数据库。</span>
+            </div>
+          ) : null}
 
           <div className="ctxpanel__actions">
-            <button
+            <BaseButton
               type="button"
               className="btn btn--ghost btn--sm"
               disabled={!canCompress}
               title={streaming ? '生成结束后可压缩' : messages.length < 8 ? '消息较少，暂不需要压缩' : '把早期消息压缩为摘要，腾出窗口'}
               onClick={runCompress}
             >
-              <RefreshIcon size={13} />
+              <RefreshIcon size={12} />
               {compressing ? '压缩中…' : '压缩早期消息'}
-            </button>
-            <button type="button" className="btn btn--ghost btn--sm" onClick={openSettings}>
-              <SettingsIcon size={13} />
+            </BaseButton>
+            <BaseButton type="button" className="btn btn--outline btn--sm" onClick={openSettings}>
+              <SettingsIcon size={12} />
               调整窗口
               <ChevronRightIcon size={12} />
-            </button>
+            </BaseButton>
           </div>
         </div>
       </Popover>

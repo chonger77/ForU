@@ -31,13 +31,8 @@ else
 fi
 
 if ! command -v cargo >/dev/null 2>&1; then
-  for candidate in "$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin" \
-                   "$HOME/.rustup/toolchains/stable-x86_64-apple-darwin/bin"; do
-    if [[ -x "$candidate/cargo" ]]; then
-      export PATH="$candidate:$PATH"
-      break
-    fi
-  done
+  echo "错误：找不到 cargo，请先按 rust-toolchain.toml 安装 Rust 1.90 工具链。" >&2
+  exit 1
 fi
 
 cd src-tauri

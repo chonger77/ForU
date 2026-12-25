@@ -95,11 +95,33 @@ pub async fn session_copy(
 pub async fn session_detail(
     state: State<'_, AppState>,
     session_id: String,
+    // 0（默认）= 全量；>0 时只取最后 limit 条，配合前端「上滑加载更早消息」分页。
+    // 其它调用方（父会话存在性校验等）不传 limit，行为不变。
+    limit: Option<usize>,
 ) -> AppResult<SessionDetail> {
     let db = state.db.clone();
     db::call(&db, move |conn| {
-        store::session_detail(conn, &session_id)?
-            .ok_or_else(|| AppError::Config("会话不存在".into()))
+        let detail = match limit {
+            Some(n) if n > 0 => store::session_detail_tail(conn, &session_id, n)?,
+            _ => store::session_detail(conn, &session_id)?,
+        };
+        detail.ok_or_else(|| AppError::Config("会话不存在".into()))
+    })
+    .await
+}
+
+/// 读取 `before_id` 锚点之前的更早一页消息（上滑加载历史）。
+#[tauri::command]
+pub async fn session_messages_before(
+    state: State<'_, AppState>,
+    session_id: String,
+    before_id: String,
+    limit: Option<usize>,
+) -> AppResult<Vec<crate::types::MessageRecord>> {
+    let limit = limit.unwrap_or(200);
+    let db = state.db.clone();
+    db::call(&db, move |conn| {
+        store::list_messages_before(conn, &session_id, &before_id, limit)
     })
     .await
 }
@@ -261,6 +283,37 @@ pub async fn session_export(
     .await
 }
 
+/// 批量导出多个会话到单个 Markdown 文件：前端只弹一次保存框，
+/// 避免选 5 个会话就连续弹 5 个阻塞对话框。
+#[tauri::command]
+pub async fn session_export_batch_save(
+    state: State<'_, AppState>,
+    session_ids: Vec<String>,
+    path: String,
+) -> AppResult<usize> {
+    let mut merged = format!("# ForU 对话批量导出\n\n> 导出时间：{} · 会话数：{}\n\n---\n\n",
+        chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+        session_ids.len(),
+    );
+    let mut exported = 0usize;
+    for session_id in session_ids {
+        match session_export(state.clone(), session_id).await {
+            Ok(md) => {
+                merged.push_str(&md);
+                merged.push_str("\n---\n\n");
+                exported += 1;
+            }
+            Err(e) => {
+                // 单个会话失败不吞掉其余内容，末尾汇总给前端提示。
+                merged.push_str(&format!("> 导出失败：{e}\n\n---\n\n"));
+            }
+        }
+    }
+    std::fs::write(&path, merged)
+        .map_err(|e| AppError::Io(format!("写入批量导出文件失败: {e}")))?;
+    Ok(exported)
+}
+
 #[tauri::command]
 pub async fn session_set_model(
     state: State<'_, AppState>,
@@ -293,6 +346,36 @@ pub async fn chat_set_draft(
     content: String,
 ) -> AppResult<()> {
     let key = format!("draft:{session_id}");
+    let db = state.db.clone();
+    db::call(&db, move |conn| {
+        if content.trim().is_empty() {
+            db::kv_delete(conn, &key)
+        } else {
+            db::kv_set(conn, &key, &content)
+        }
+    })
+    .await
+}
+
+/// 读取某会话未发送的暂存（待发送图片 / 附件勾选 / 文件夹标签）JSON；无暂存返回 None。
+/// 与草稿同理：图片 data URL 体积大，落盘只在切会话时做一次，不做高频防抖。
+#[tauri::command]
+pub async fn chat_get_staged(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> AppResult<Option<String>> {
+    let key = format!("staged:{session_id}");
+    let db = state.db.clone();
+    db::call(&db, move |conn| db::kv_get(conn, &key)).await
+}
+
+#[tauri::command]
+pub async fn chat_set_staged(
+    state: State<'_, AppState>,
+    session_id: String,
+    content: String,
+) -> AppResult<()> {
+    let key = format!("staged:{session_id}");
     let db = state.db.clone();
     db::call(&db, move |conn| {
         if content.trim().is_empty() {

@@ -122,3 +122,34 @@ describe('toast 去重与容量上限（P5.1 对话区不被错误淹没）', ()
     expect(left[0].id).toBe(b.id)
   })
 })
+
+describe('窄屏抽屉互斥（<1180px）', () => {
+  beforeEach(() => {
+    ;(window as unknown as { innerWidth: number }).innerWidth = 1024
+    useUiStore.setState({ sidebarOpen: true, rightOpen: false, sidebarHover: false, sidebarClosing: false })
+  })
+
+  afterEach(() => {
+    ;(window as unknown as { innerWidth: number }).innerWidth = 1400
+  })
+
+  it('打开检查器自动收起左栏', () => {
+    useUiStore.getState().openRight()
+    expect(useUiStore.getState().rightOpen).toBe(true)
+    expect(useUiStore.getState().sidebarOpen).toBe(false)
+  })
+
+  it('打开左栏自动收起检查器', () => {
+    useUiStore.setState({ sidebarOpen: false, rightOpen: true })
+    useUiStore.getState().toggleSidebar()
+    expect(useUiStore.getState().sidebarOpen).toBe(true)
+    expect(useUiStore.getState().rightOpen).toBe(false)
+  })
+
+  it('宽屏下两个面板可同时打开', () => {
+    ;(window as unknown as { innerWidth: number }).innerWidth = 1400
+    useUiStore.getState().openRight()
+    expect(useUiStore.getState().sidebarOpen).toBe(true)
+    expect(useUiStore.getState().rightOpen).toBe(true)
+  })
+})

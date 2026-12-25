@@ -6,9 +6,21 @@ import { formatBytes } from '../../lib/utils'
 import { FileTextIcon, ImageIcon, XIcon } from '../ui/icons'
 import { fileKind, kindLabel } from '../../lib/fileKind'
 import { AttachmentPreview, type PreviewTarget } from './AttachmentPreview'
+import { BaseButton } from "../ui/BaseButton"
 
-/** 缩略图缓存：同一个文件只读一次。 */
+/** 缩略图缓存：同一个文件只读一次，限制容量避免长期会话累积 dataUrl 占用内存。 */
+const THUMB_CACHE_LIMIT = 50
 const thumbCache = new Map<string, string>()
+
+function cacheThumbnail(path: string, url: string) {
+  thumbCache.delete(path)
+  thumbCache.set(path, url)
+  while (thumbCache.size > THUMB_CACHE_LIMIT) {
+    const oldest = thumbCache.keys().next().value
+    if (oldest === undefined) break
+    thumbCache.delete(oldest)
+  }
+}
 
 /** 读取本地图片缩略图；非图片或读取失败返回 null。 */
 function useThumbnail(path: string | undefined, enabled: boolean): string | null {
@@ -20,7 +32,7 @@ function useThumbnail(path: string | undefined, enabled: boolean): string | null
       const cached = thumbCache.get(path)
       const url = cached ?? (await ipc.imageDataUrl(path).catch(() => ''))
       if (!url) return
-      thumbCache.set(path, url)
+      cacheThumbnail(path, url)
       if (alive) setSrc(url)
     })()
     return () => { alive = false }
@@ -46,22 +58,22 @@ function FileCard({
   const meta = [kindLabel(kind), sizeBytes ? formatBytes(sizeBytes) : null].filter(Boolean).join(' · ')
   return (
     <span className="ctx-card">
-      <button type="button" className="ctx-card__main" title={`预览 ${name}`} onClick={onOpen}>
+      <BaseButton type="button" className="ctx-card__main" title={`预览 ${name}`} onClick={onOpen}>
         <span className={`ctx-card__thumb ctx-card__thumb--${kind}`}>
-          {thumb ? <img src={thumb} alt="" /> : kind === 'image' ? <ImageIcon size={18} /> : <FileTextIcon size={18} />}
+          {thumb ? <img src={thumb} alt="" /> : kind === 'image' ? <ImageIcon size={16} /> : <FileTextIcon size={16} />}
         </span>
         <span className="ctx-card__name" title={name}>{name}</span>
         <span className="ctx-card__meta">{meta}</span>
-      </button>
-      <button
+      </BaseButton>
+      <BaseButton
         type="button"
         className="ctx-card__remove"
-        aria-label={`移除 ${name}`}
-        title="移除"
+        aria-label={`移出本次发送 ${name}`}
+        title="移出本次发送（不删除原文件）"
         onClick={onRemove}
       >
         <XIcon size={12} />
-      </button>
+      </BaseButton>
     </span>
   )
 }
@@ -72,13 +84,13 @@ function FileCard({
  * 原来这里是一块常驻的「待发送上下文」大面板：占掉输入框大半高度、
  * 展开后是按目录分组的文件清单，附件一多就把输入区整个淹没。
  * 现在改成一行文件卡片：每个待发送文件一张卡（缩略图 / 类型图标 + 文件名 +
- * 类型与体积），点开卡片可以预览内容，右上角 × 逐个移除。
+ * 类型与体积），点开卡片可以预览内容，右上角 × 取消该文件的本次引用（不删除磁盘文件）。
  */
 export function ComposerContext() {
   const attachments = useChatStore((s) => s.attachments)
   const stagedIds = useChatStore((s) => s.stagedAttachmentIds)
   const pendingImages = useChatStore((s) => s.pendingImages)
-  const removeAttachment = useChatStore((s) => s.removeAttachment)
+  const toggleStagedAttachment = useChatStore((s) => s.toggleStagedAttachment)
   const removePendingImage = useChatStore((s) => s.removePendingImage)
   const clearStagedAttachments = useChatStore((s) => s.clearStagedAttachments)
   const clearPendingImages = useChatStore((s) => s.clearPendingImages)
@@ -113,7 +125,7 @@ export function ComposerContext() {
             path: item.path,
             mime: item.mime,
             sizeBytes: item.sizeBytes,
-          })} onRemove={() => void removeAttachment(item.id)} />
+          })} onRemove={() => toggleStagedAttachment(item.id)} />
         ))}
 
         {pendingImages.map((image) => (
@@ -127,14 +139,14 @@ export function ComposerContext() {
         ))}
 
         {total > 1 ? (
-          <button
+          <BaseButton
             type="button"
             className="ctx-card__clear"
             title="清空本次待发送的全部上下文"
             onClick={() => { clearStagedAttachments(); clearPendingImages() }}
           >
             全部清空
-          </button>
+          </BaseButton>
         ) : null}
       </div>
 

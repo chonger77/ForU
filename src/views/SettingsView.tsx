@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { open } from '@tauri-apps/plugin-dialog'
 import { errorMessage, errorCode, credentialErrorMessage, ipc } from '../lib/ipc'
 import { configClient } from '../lib/configClient'
@@ -7,6 +7,7 @@ import { formatGb } from '../lib/utils'
 import { useModelsStore } from '../stores/models'
 import { DEFAULT_SYSTEM_PROMPT, useSettingsStore } from '../stores/settings'
 import { useUiStore, CODE_THEMES } from '../stores/ui'
+import { SEASON_OPTIONS, seasonalEnabled, type SeasonalPreference } from '../lib/seasonalTheme'
 import {
   ActivityIcon,
   CheckIcon,
@@ -15,6 +16,7 @@ import {
   CpuIcon,
   FolderIcon,
   MonitorIcon,
+  KeyboardIcon,
   MoonIcon,
   RefreshIcon,
   ServerIcon,
@@ -33,7 +35,8 @@ import { McpServersPanel } from '../components/settings/McpServersPanel'
 import { LspServersPanel } from '../components/settings/LspServersPanel'
 import { LaunchArgsEditor } from '../components/settings/LaunchArgsEditor'
 import { CredentialRecoveryPanel } from '../components/settings/CredentialRecoveryPanel'
-import { ROLE_PRESETS } from '../lib/roles'
+import { useActiveRole } from '../lib/useActiveRole'
+import { BaseButton } from "../components/ui/BaseButton"
 
 type Category = 'general' | 'appearance' | 'model' | 'service' | 'chat' | 'agent' | 'advanced'
 type Theme = 'system' | 'dark' | 'light'
@@ -71,30 +74,43 @@ function SettingsSection({ title, desc, action, children }: {
 
 /**
  * 数字输入保留用户正在编辑的原始文本（如「04」），只在失焦时归一化。
- * 直接把 value={Number(...)} 回写会让前导 0 被删掉后立刻补回来。
+ * 直接把 value={Number(...)} 回写会让前导 0 被删掉后立刻补回来；
+ * 同理，每次按键即钳制会让「128」只能先变成 min 再改写。
+ * step < 1 时按小数位数归一化（如 Min P 的 0.01）。
  */
-function ClampedNumberInput({ label, value, min, max, onValue }: {
+function ClampedNumberInput({ label, value, min, max, step = 1, className = 'input', onValue }: {
   label: string
   value: number
   min: number
   max: number
+  step?: number
+  className?: string
   onValue: (value: number) => void
 }) {
   const [draft, setDraft] = useState(String(value))
+  const decimals = step < 1 ? Math.max(0, -Math.floor(Math.log10(step))) : 0
+  const factor = 10 ** decimals
+  // 外部值变化时（重置 / 他处修改）同步草稿；仅在失焦后同步，避免打断正在输入的「04」。
+  const focusedRef = useRef(false)
+  useEffect(() => {
+    if (!focusedRef.current) setDraft(String(value))
+  }, [value])
   return (
     <input
-      className="input"
+      className={className}
       aria-label={label}
       type="number"
       min={min}
       max={max}
-      step={1}
+      step={step}
       value={draft}
+      onFocus={() => { focusedRef.current = true }}
+      onBlurCapture={() => { focusedRef.current = false }}
       onChange={(event) => setDraft(event.target.value)}
       onBlur={() => {
         const parsed = Number(draft)
         const normalized = draft.trim() !== '' && Number.isFinite(parsed)
-          ? Math.max(min, Math.min(max, Math.round(parsed)))
+          ? Math.max(min, Math.min(max, Math.round(parsed * factor) / factor))
           : value
         setDraft(String(normalized))
         onValue(normalized)
@@ -122,6 +138,7 @@ function ThemePreview({ theme }: { theme: Theme }) {
 
 export function SettingsView() {
   const settings = useSettingsStore((s) => s.settings)
+  const { roleId: globalRoleId } = useActiveRole(settings.systemPrompt)
   const loading = useSettingsStore((s) => s.loading)
   const dirty = useSettingsStore((s) => s.dirty)
   const credentialBlocked = useSettingsStore((s) => s.credentialBlocked)
@@ -134,14 +151,18 @@ export function SettingsView() {
   const setTheme = useUiStore((s) => s.setTheme)
   const fxLevel = useUiStore((s) => s.fxLevel)
   const setFxLevel = useUiStore((s) => s.setFxLevel)
+  const seasonalDecor = useUiStore((s) => s.seasonalDecor)
+  const setSeasonalDecor = useUiStore((s) => s.setSeasonalDecor)
   const codeTheme = useUiStore((s) => s.codeTheme)
   const setCodeTheme = useUiStore((s) => s.setCodeTheme)
   const setView = useUiStore((s) => s.setView)
+  const setShortcutsOpen = useUiStore((s) => s.setShortcutsOpen)
 
   const [category, setCategory] = useState<Category>('general')
   const [hw, setHw] = useState<HwInfo | null>(null)
   const [modelsDir, setModelsDir] = useState('')
   const [saving, setSaving] = useState(false)
+  const [extraBodyError, setExtraBodyError] = useState('')
   const [autostartBusy, setAutostartBusy] = useState(false)
   const [embedChecking, setEmbedChecking] = useState(false)
   const [embedResult, setEmbedResult] = useState('')
@@ -150,6 +171,8 @@ export function SettingsView() {
   const [cliBusy, setCliBusy] = useState(false)
   const [cliCopied, setCliCopied] = useState('')
   const [quickManagerOpen, setQuickManagerOpen] = useState(false)
+  /** 新生成的 API Key 只显示一次，明文保存在本地 state；复制由用户点击触发。 */
+  const [freshApiKey, setFreshApiKey] = useState('')
   const external = useModelsStore((s) => s.external)
   const providers = useModelsStore((s) => s.providers)
   const providerStatuses = useModelsStore((s) => s.providerStatusById)
@@ -282,7 +305,7 @@ export function SettingsView() {
               <>
                 <span className="page__status-dot" />
                 保存失败
-                <button type="button" className="page__status-retry" onClick={() => void persist()}>重试</button>
+                <BaseButton type="button" className="page__status-retry" onClick={() => void persist()}>重试</BaseButton>
               </>
             ) : dirty ? (
               <>
@@ -304,7 +327,7 @@ export function SettingsView() {
           {CATEGORIES.map((item) => {
             const Icon = item.icon
             return (
-              <button
+              <BaseButton
                 key={item.id}
                 type="button"
                 className={`settings-nav__item${category === item.id ? ' settings-nav__item--active' : ''}`}
@@ -316,7 +339,7 @@ export function SettingsView() {
                   <span className="settings-nav__label">{item.label}</span>
                   <span className="settings-nav__desc">{item.desc}</span>
                 </span>
-              </button>
+              </BaseButton>
             )
           })}
           {/* 系统三页（运行时 / 换源 / 诊断）已回到侧栏 Dock 一级直达，这里不再重复入口。 */}
@@ -327,7 +350,7 @@ export function SettingsView() {
 
           {category === 'general' ? (
             <>
-              <SettingsSection title="启动与性能" desc="控制应用启动方式，以及推理引擎何时释放内存。">
+              <SettingsSection title="启动与性能" desc="控制应用启动方式，以及内置引擎何时释放内存。">
                 <div className="setting-row">
                   <div className="setting-row__main">
                     <div className="setting-row__label">开机自动启动</div>
@@ -391,12 +414,12 @@ export function SettingsView() {
                   </Field>
                 </div>
                 <div className="settings-inline-note">
-                  <CpuIcon size={15} />
-                  自动卸载只停止推理引擎，不会删除模型或会话；下次对话会重新加载。
+                  <CpuIcon size={14} />
+                  自动卸载只停止内置引擎，不会删除模型或会话；下次对话会重新加载。
                 </div>
               </SettingsSection>
               <div className="settings-callout">
-                <span className="settings-callout__icon"><SparklesIcon size={18} /></span>
+                <span className="settings-callout__icon"><SparklesIcon size={16} /></span>
                 <div><strong>需要重新选择模型？</strong><p>重新引导会检查硬件并推荐模型，不会改动现有会话与设置。</p></div>
                 <Button variant="outline" size="sm" onClick={openOnboarding}>开始引导</Button>
               </div>
@@ -414,7 +437,7 @@ export function SettingsView() {
                 ]).map((item) => {
                   const Icon = item.icon
                   return (
-                    <button
+                    <BaseButton
                       key={item.id}
                       type="button"
                       className={`theme-choice${theme === item.id ? ' theme-choice--active' : ''}`}
@@ -426,17 +449,17 @@ export function SettingsView() {
                         <span><strong><Icon size={14} />{item.label}</strong>{theme === item.id ? <span className="theme-choice__check"><CheckIcon size={12} /></span> : null}</span>
                         <small>{item.desc}</small>
                       </span>
-                    </button>
+                    </BaseButton>
                   )
                 })}
               </div>
-              <div className="settings-inline-note"><MonitorIcon size={15} />跟随系统时，ForU 会随 macOS 的浅色与深色外观自动切换。</div>
+              <div className="settings-inline-note"><MonitorIcon size={14} />跟随系统时，ForU 会随 macOS 的浅色与深色外观自动切换。</div>
             </SettingsSection>
 
             <SettingsSection title="代码块配色" desc="只改代码块底色与语法着色，不影响整体界面；选择后立即生效并保存在本机。">
               <div className="code-themes" role="group" aria-label="代码块配色">
                 {CODE_THEMES.map((item) => (
-                  <button
+                  <BaseButton
                     key={item.id}
                     type="button"
                     className={`code-theme${codeTheme === item.id ? ' code-theme--active' : ''}`}
@@ -457,7 +480,7 @@ export function SettingsView() {
                       {codeTheme === item.id ? <CheckIcon size={12} /> : null}
                     </span>
                     <span className="code-theme__desc">{item.desc}</span>
-                  </button>
+                  </BaseButton>
                 ))}
               </div>
             </SettingsSection>
@@ -471,7 +494,7 @@ export function SettingsView() {
                 ]).map((item) => {
                   const Icon = item.icon
                   return (
-                    <button
+                    <BaseButton
                       key={item.id}
                       type="button"
                       className={`fx-choice${fxLevel === item.id ? ' fx-choice--active' : ''}`}
@@ -480,11 +503,53 @@ export function SettingsView() {
                     >
                       <strong><Icon size={14} />{item.label}</strong>
                       <small>{item.desc}</small>
-                    </button>
+                    </BaseButton>
                   )
                 })}
               </div>
-              <div className="settings-inline-note"><ZapIcon size={15} />完整模式下仅在启动/切换视图时播放一次扫描动画；对话流式渲染不参与任何额外动画。</div>
+              <div className="settings-inline-note"><ZapIcon size={14} />完整模式下仅在启动/切换视图时播放一次扫描动画；对话流式渲染不参与任何额外动画。</div>
+            </SettingsSection>
+
+            <SettingsSection title="对话框季节装饰" desc="四季拥有各自的对话框材质、顶缘轮廓与飘落粒子，纯 CSS 动画，不拦截操作、不参与推理。">
+              <div className="setting-row">
+                <div className="setting-row__main">
+                  <div className="setting-row__label">启用季节装饰</div>
+                  <div className="setting-row__desc">冬霜晶、春瓣脉、夏水波、秋叶纹，随季节切换整套内部框质感；关闭后输入框只剩纯净底色。</div>
+                </div>
+                <Switch
+                  label="启用季节装饰"
+                  checked={seasonalEnabled(seasonalDecor)}
+                  onCheckedChange={(checked) => setSeasonalDecor(checked ? 'auto' : 'off')}
+                />
+              </div>
+              {seasonalEnabled(seasonalDecor) ? (
+                <div className="fx-choices" role="group" aria-label="季节">
+                  {([
+                    { id: 'auto' as const, label: '跟随日期', desc: '冬雪 / 春樱 / 夏光 / 秋叶', icon: SparklesIcon },
+                    ...SEASON_OPTIONS.map((item) => ({ ...item, icon: ZapIcon as typeof ZapIcon })),
+                  ] satisfies Array<{ id: SeasonalPreference; label: string; desc: string; icon: typeof ZapIcon }>).map((item) => {
+                    const Icon = item.icon
+                    return (
+                      <BaseButton
+                        key={item.id}
+                        type="button"
+                        className={`fx-choice${seasonalDecor === item.id ? ' fx-choice--active' : ''}`}
+                        aria-pressed={seasonalDecor === item.id}
+                        onClick={() => setSeasonalDecor(item.id)}
+                      >
+                        <strong><Icon size={14} />{item.label}</strong>
+                        <small>{item.desc}</small>
+                      </BaseButton>
+                    )
+                  })}
+                </div>
+              ) : null}
+              <div className="settings-inline-note"><SparklesIcon size={14} />精简特效只保留当前季节的静态内部框与顶缘轮廓；关闭特效或系统开启「减少动态效果」时自动收起飘落粒子。</div>
+            </SettingsSection>
+            <SettingsSection title="快捷键" desc="集中查看全局与输入快捷键，也可按 ⌘? 随时呼出。">
+              <Button variant="outline" size="sm" onClick={() => setShortcutsOpen(true)}>
+                <KeyboardIcon size={14} /> 查看快捷键一览
+              </Button>
             </SettingsSection>
             </>
           ) : null}
@@ -500,16 +565,15 @@ export function SettingsView() {
                   <Switch label="允许模型思考" checked={settings.thinkingEnabled}
                     onCheckedChange={(checked) => update({ thinkingEnabled: checked })} />
                 </div>
-                <div className="settings-inline-note"><SparklesIcon size={15} />此开关优先级高于行为模式与思考等级；也可在输入框工具栏快速切换。</div>
+                <div className="settings-inline-note"><SparklesIcon size={14} />此开关优先级高于参数策略与思考等级；也可在输入框工具栏快速切换。</div>
               </SettingsSection>
 
               <SettingsSection title="推理性能" desc="对所有模式生效；缩短 prompt 是降低首字延迟最直接的方法。">
                 <Field label="上下文消息数" hint={`最近 ${settings.contextMessages} 条（4-60）`}>
-                  <input className="input" aria-label="上下文消息数" type="number" min={4} max={60} step={2}
-                    value={settings.contextMessages}
-                    onChange={(event) => update({ contextMessages: Math.min(60, Math.max(4, Number(event.target.value) || 20)) })} />
+                  <ClampedNumberInput label="上下文消息数" value={settings.contextMessages} min={4} max={60} step={2}
+                    onValue={(contextMessages) => update({ contextMessages })} />
                 </Field>
-                <div className="settings-inline-note"><SparklesIcon size={15} />默认 20 条。MLX 会自动缓存未变化的历史前缀，因此多轮对话不会重复 prefill；需要超长上下文时再调高。</div>
+                <div className="settings-inline-note"><SparklesIcon size={14} />默认 20 条。MLX 会自动缓存未变化的历史前缀，因此多轮对话不会重复 prefill；需要超长上下文时再调高。</div>
                 <div className="setting-row">
                   <div className="setting-row__main">
                     <div className="setting-row__label">极速模式 <Badge tone="warning">实验性</Badge></div>
@@ -532,7 +596,7 @@ export function SettingsView() {
                 desc="仅对内置 llama.cpp（GGUF）生效。加载策略已改为按模型设置，见下方说明。"
               >
                 <div className="settings-inline-note settings-inline-note--accent">
-                  <SparklesIcon size={15} />
+                  <SparklesIcon size={14} />
                   <span>
                     <strong>大模型加载不动？</strong> 请在「模型库」点某个模型的「加载」按钮，
                     在弹窗里把「加载策略」选为<strong>低内存</strong>。该设置只作用于这一个模型——
@@ -541,9 +605,8 @@ export function SettingsView() {
                 </div>
                 <div className="settings-fields-grid">
                   <Field label="GPU 卸载层数" hint="全局默认 1–999 层，清空恢复 99（全部卸载）。旧设置里残留的 0 会被忽略；需要纯 CPU 请在单个模型的加载弹窗里设置">
-                    {/* key 让外部保存/重置时同步草稿，但不打断正在输入的「04」。 */}
+                    {/* 组件内部已在失焦时同步外部值，无需动态 key（会重建 input 打断焦点）。 */}
                     <ClampedNumberInput
-                      key={settings.llamaGpuLayers > 0 ? settings.llamaGpuLayers : 99}
                       label="GPU 卸载层数"
                       value={settings.llamaGpuLayers > 0 ? settings.llamaGpuLayers : 99}
                       min={1}
@@ -563,34 +626,35 @@ export function SettingsView() {
                   </Field>
                 </div>
                 <div className="settings-inline-note">
-                  <SparklesIcon size={15} />
+                  <SparklesIcon size={14} />
                   MoE 专家层 CPU 卸载、逐层词嵌入覆盖、mmap/lazy 等「低内存」参数已移到每个模型的加载弹窗，
-                  按模型独立保存；采样参数也可在上方「生成参数」中设置（需切到自定义模式）。
+                  按模型独立保存；采样参数也可在上方「生成参数」中设置（需切到自定义策略）。
                 </div>
               </SettingsSection>
 
-              <SettingsSection title="行为模式" desc="决定生成参数与系统提示词是否发送给模型。">
-                <div className="behavior-choices" role="radiogroup" aria-label="行为模式">
-                  <button type="button" role="radio" aria-checked={settings.behaviorMode === 'native'}
+              <SettingsSection title="参数策略" desc="决定采样参数与系统提示词是否覆盖模型默认；与「会话模式」「审批权限」是相互独立的维度。">
+                <div className="behavior-choices" role="radiogroup" aria-label="参数策略">
+                  <BaseButton type="button" role="radio" aria-checked={settings.behaviorMode === 'native'}
                     className={`behavior-choice${settings.behaviorMode === 'native' ? ' behavior-choice--active' : ''}`}
                     onClick={() => update({ behaviorMode: 'native' })}>
                     <span className="behavior-choice__radio" />
                     <span><strong>原生默认 <Badge tone="accent">推荐</Badge></strong><small>沿用模型自带的采样参数与系统默认值；输入框的思考开关、联网搜索仍按全局开关生效。</small></span>
-                  </button>
-                  <button type="button" role="radio" aria-checked={settings.behaviorMode === 'custom'}
+                  </BaseButton>
+                  <BaseButton type="button" role="radio" aria-checked={settings.behaviorMode === 'custom'}
                     className={`behavior-choice${settings.behaviorMode === 'custom' ? ' behavior-choice--active' : ''}`}
                     onClick={() => update({ behaviorMode: 'custom' })}>
                     <span className="behavior-choice__radio" />
                     <span><strong>自定义参数</strong><small>使用下方参数与系统提示词，覆盖模型默认行为。</small></span>
-                  </button>
+                  </BaseButton>
                 </div>
                 {settings.behaviorMode === 'native' ? (
-                  <div className="settings-inline-note"><SparklesIcon size={15} />不覆盖采样参数与系统提示词；但输入框的「思考」「搜索」开关始终生效（默认关闭思考以加快首字响应）。</div>
+                  <div className="settings-inline-note"><SparklesIcon size={14} />不覆盖采样参数与系统提示词；但输入框的「思考」「搜索」开关始终生效（默认关闭思考以加快首字响应）。</div>
                 ) : null}
               </SettingsSection>
 
-              <SettingsSection title="生成参数" desc={settings.behaviorMode === 'native' ? '参数会保留，但仅在自定义模式下发送。' : '以下设置会应用于新的对话请求。'}
+              <SettingsSection title="生成参数" desc={settings.behaviorMode === 'native' ? '参数会保留，但仅在自定义策略下发送。' : '以下设置会应用于新的对话请求。'}
                 action={<Badge tone={settings.behaviorMode === 'native' ? 'neutral' : 'success'}>{settings.behaviorMode === 'native' ? '当前未生效' : '已生效'}</Badge>}>
+                <div className={`settings-inactive-wrap${settings.behaviorMode === 'native' ? ' settings-inactive-wrap--off' : ''}`}>
                 <div className="settings-fields-grid">
                   <Field label="温度" hint={settings.temperature.toFixed(2)}>
                     <input className="range" aria-label="温度" type="range" min={0} max={2} step={0.05} value={settings.temperature}
@@ -601,25 +665,29 @@ export function SettingsView() {
                       onChange={(event) => update({ topP: Number(event.target.value) })} />
                   </Field>
                   <Field label="最大输出 tokens" hint="单次回复上限">
-                    <input className="input" aria-label="最大输出 tokens" type="number" min={64} max={32768} step={64} value={settings.maxTokens}
-                      onChange={(event) => update({ maxTokens: Math.max(64, Number(event.target.value) || 64) })} />
+                    <ClampedNumberInput label="最大输出 tokens" value={settings.maxTokens} min={64} max={32768} step={64}
+                      onValue={(maxTokens) => update({ maxTokens })} />
                   </Field>
                   <Field label="上下文长度 num_ctx" hint={settings.numCtx === 0 ? '沿用模型默认' : `${settings.numCtx} tokens`}>
-                    <input className="input" aria-label="上下文长度 num_ctx" type="number" min={0} max={262144} step={1024} value={settings.numCtx}
-                      onChange={(event) => update({ numCtx: Math.max(0, Number(event.target.value) || 0) })} />
+                    <ClampedNumberInput label="上下文长度 num_ctx" value={settings.numCtx} min={0} max={262144} step={1024}
+                      onValue={(numCtx) => update({ numCtx })} />
                   </Field>
                   <Field label="Top K" hint={settings.topK === 0 ? '沿用模型默认' : `候选数 ${settings.topK}`}>
-                    <input className="input" aria-label="Top K" type="number" min={0} max={100000} step={1} value={settings.topK}
-                      onChange={(event) => update({ topK: Math.max(0, Number(event.target.value) || 0) })} />
+                    <ClampedNumberInput label="Top K" value={settings.topK} min={0} max={100000} step={1}
+                      onValue={(topK) => update({ topK })} />
                   </Field>
                   <Field label="Min P" hint={settings.minP == null ? '沿用模型默认' : `阈值 ${settings.minP.toFixed(2)}`}>
-                    <input className="input" aria-label="Min P" type="number" min={0} max={1} step={0.01}
-                      value={settings.minP ?? 0.05}
-                      onChange={(event) => update({ minP: Number(event.target.value) })} />
+                    <ClampedNumberInput label="Min P" value={settings.minP ?? 0.05} min={0} max={1} step={0.01}
+                      onValue={(minP) => update({ minP })} />
+                    {settings.minP != null ? (
+                      <div className="field-actions">
+                        <Button variant="ghost" size="sm" onClick={() => update({ minP: null })}>恢复默认</Button>
+                      </div>
+                    ) : null}
                   </Field>
                   <Field label="随机种子" hint={settings.seed === 0 ? '每次随机' : `固定 ${settings.seed}`}>
-                    <input className="input" aria-label="随机种子" type="number" min={0} step={1} value={settings.seed}
-                      onChange={(event) => update({ seed: Math.max(0, Number(event.target.value) || 0) })} />
+                    <ClampedNumberInput label="随机种子" value={settings.seed} min={0} max={Number.MAX_SAFE_INTEGER} step={1}
+                      onValue={(seed) => update({ seed })} />
                   </Field>
                 </div>
                 <div className="settings-fields-grid">
@@ -627,16 +695,31 @@ export function SettingsView() {
                     <input className="range" aria-label="存在惩罚" type="range" min={-2} max={2} step={0.05}
                       value={settings.presencePenalty ?? 0}
                       onChange={(event) => update({ presencePenalty: Number(event.target.value) })} />
+                    {settings.presencePenalty != null ? (
+                      <div className="field-actions">
+                        <Button variant="ghost" size="sm" onClick={() => update({ presencePenalty: null })}>恢复默认</Button>
+                      </div>
+                    ) : null}
                   </Field>
                   <Field label="频率惩罚" hint={settings.frequencyPenalty === null ? '沿用模型默认' : settings.frequencyPenalty.toFixed(2)}>
                     <input className="range" aria-label="频率惩罚" type="range" min={-2} max={2} step={0.05}
                       value={settings.frequencyPenalty ?? 0}
                       onChange={(event) => update({ frequencyPenalty: Number(event.target.value) })} />
+                    {settings.frequencyPenalty != null ? (
+                      <div className="field-actions">
+                        <Button variant="ghost" size="sm" onClick={() => update({ frequencyPenalty: null })}>恢复默认</Button>
+                      </div>
+                    ) : null}
                   </Field>
                   <Field label="重复惩罚" hint={settings.repeatPenalty === null ? '沿用模型默认（Ollama）' : settings.repeatPenalty.toFixed(2)}>
                     <input className="range" aria-label="重复惩罚" type="range" min={0} max={2} step={0.05}
                       value={settings.repeatPenalty ?? 1}
                       onChange={(event) => update({ repeatPenalty: Number(event.target.value) })} />
+                    {settings.repeatPenalty != null ? (
+                      <div className="field-actions">
+                        <Button variant="ghost" size="sm" onClick={() => update({ repeatPenalty: null })}>恢复默认</Button>
+                      </div>
+                    ) : null}
                   </Field>
                 </div>
                 <Field label="停止序列" hint="每行一个，命中即结束生成；留空沿用模型默认">
@@ -646,22 +729,23 @@ export function SettingsView() {
                 </Field>
                 <Field label="额外请求参数（JSON）" hint="逃生舱：透传后端支持的其它字段，非法 JSON 将被忽略">
                   <textarea className="textarea" aria-label="额外请求参数" rows={3} value={settings.extraBodyJson}
+                    aria-invalid={!!extraBodyError}
                     placeholder={'例如：{"min_p": 0.05, "typical_p": 0.9}'}
-                    onChange={(event) => update({ extraBodyJson: event.target.value })} />
-                </Field>
-                <Field label="思考等级" hint="全局默认；原生模式下也生效">
-                  <select className="input" aria-label="思考等级" value={settings.reasoningEffort}
-                    onChange={(event) => update({ reasoningEffort: event.target.value as AppSettings['reasoningEffort'] })}>
-                    <option value="auto">模型默认（跟随模型）</option>
-                    <option value="off">关闭（回复最快）</option>
-                    <option value="low">低（快速思考）</option>
-                    <option value="medium">中（均衡）</option>
-                    <option value="high">高（深度思考）</option>
-                  </select>
+                    onChange={(event) => {
+                      const value = event.target.value
+                      try {
+                        if (value.trim()) JSON.parse(value)
+                        setExtraBodyError('')
+                      } catch {
+                        setExtraBodyError('JSON 格式有误，保存后将被忽略')
+                      }
+                      update({ extraBodyJson: value })
+                    }} />
+                  {extraBodyError ? <div className="field-error" role="alert">{extraBodyError}</div> : null}
                 </Field>
                 <Field label="系统提示词" hint={settings.behaviorMode === 'native' ? '仅自定义模式注入' : '对每个会话生效'}>
                   <RoleSelector
-                    currentRoleId={ROLE_PRESETS.find((r) => r.prompt === settings.systemPrompt)?.id ?? null}
+                    currentRoleId={globalRoleId}
                     emptyLabel={settings.systemPrompt.trim() ? '自定义提示词' : '选择角色'}
                     onSelect={(prompt) => update({ systemPrompt: prompt })}
                   />
@@ -673,15 +757,26 @@ export function SettingsView() {
                     <span className="setting-row__desc">清空后完全不注入系统提示词。</span>
                   </div>
                 </Field>
+                </div>
+                <Field label="思考等级" hint="全局默认；原生模式下也生效">
+                  <select className="input" aria-label="思考等级" value={settings.reasoningEffort}
+                    onChange={(event) => update({ reasoningEffort: event.target.value as AppSettings['reasoningEffort'] })}>
+                    <option value="auto">模型默认（跟随模型）</option>
+                    <option value="off">关闭（回复最快）</option>
+                    <option value="low">低（快速思考）</option>
+                    <option value="medium">中（均衡）</option>
+                    <option value="high">高（深度思考）</option>
+                  </select>
+                </Field>
               </SettingsSection>
             </>
           ) : null}
 
           {category === 'service' ? (
             <>
-              <SettingsSection title="当前推理引擎" desc="查看正在使用的模型与后端服务。">
+              <SettingsSection title="当前内置引擎" desc="查看正在使用的模型与后端服务。">
                 <div className={`settings-engine${engineReady ? ' settings-engine--ready' : ''}`}>
-                  <span className="settings-engine__icon"><CpuIcon size={22} /></span>
+                  <span className="settings-engine__icon"><CpuIcon size={20} /></span>
                   <div className="settings-engine__text">
                     <span>当前模型</span>
                     <strong title={engine.modelName ?? engine.modelId ?? undefined}>{engine.modelName ?? engine.modelId ?? '尚未加载模型'}</strong>
@@ -706,12 +801,12 @@ export function SettingsView() {
                   ) : visibleProviders.map((provider) => {
                     const running = isProviderRunning(provider.id)
                     return (
-                      <button type="button" className="settings-service-row" key={provider.id} data-provider-settings={provider.id} onClick={() => setView('models')} aria-label={`管理 ${provider.name}`}>
-                        <span className="settings-service-row__icon"><ServerIcon size={15} /></span>
+                      <BaseButton type="button" className="settings-service-row" key={provider.id} data-provider-settings={provider.id} onClick={() => setView('models')} aria-label={`管理 ${provider.name}`}>
+                        <span className="settings-service-row__icon"><ServerIcon size={14} /></span>
                         <span className="settings-service-row__text"><strong>{provider.name}</strong><small title={provider.baseUrl}>{provider.baseUrl}</small></span>
                         <span className={`settings-service-row__state${running ? ' is-running' : ''}`}><span />{running ? '运行中' : '未运行'}</span>
                         <ChevronRightIcon size={14} className="settings-service-row__chevron" />
-                      </button>
+                      </BaseButton>
                     )
                   })}
                 </div>
@@ -740,12 +835,11 @@ export function SettingsView() {
                     </select>
                   </Field>
                   <Field label="注入结果条数" hint="每次搜索提供给模型的条数">
-                    <input className="input" aria-label="注入结果条数" type="number" min={1} max={10} step={1}
-                      value={settings.searchResultCount}
-                      onChange={(event) => update({ searchResultCount: Math.min(10, Math.max(1, Number(event.target.value) || 5)) })} />
+                    <ClampedNumberInput label="注入结果条数" value={settings.searchResultCount} min={1} max={10} step={1}
+                      onValue={(searchResultCount) => update({ searchResultCount })} />
                   </Field>
                 </div>
-                <div className="settings-inline-note"><CheckIcon size={15} />搜索结果仅在本机处理并随对话发送给当前模型，不上传聊天记录；网络不通时会自动回退到必应。</div>
+                <div className="settings-inline-note"><CheckIcon size={14} />搜索结果仅在本机处理并随对话发送给当前模型，不上传聊天记录；网络不通时会自动回退到必应。</div>
               </SettingsSection>
 
               <SettingsSection title="附件检索" desc="从文本附件中检索相关内容，补充到对话上下文。">
@@ -757,9 +851,9 @@ export function SettingsView() {
                   <Switch label="启用附件检索" checked={settings.ragEnabled}
                     onCheckedChange={(checked) => update({ ragEnabled: checked })} />
                 </div>
-                <div className="settings-inline-note"><CheckIcon size={15} />检索数据保存在本机 SQLite，不会调用云端服务。</div>
+                <div className="settings-inline-note"><CheckIcon size={14} />检索数据保存在本机 SQLite，不会调用云端服务。</div>
               </SettingsSection>
-              <SettingsSection title="快捷提示词" desc="显示在对话空态页和输入框，方便快速开始。"
+              <SettingsSection title="快捷提示词" desc="显示在对话空态页与「+」菜单的技能视图，方便快速开始。"
                 action={<Badge tone="neutral">{prompts.length} 条</Badge>}>
                 {prompts.length > 0 ? (
                   <div className="settings-prompt-list" role="list" aria-label="快捷提示词预览">
@@ -786,75 +880,24 @@ export function SettingsView() {
               >
                 <div className="settings-fields-grid">
                   <Field label="最多工具轮次" hint="2-24；越大越能连续读文件、改代码并验证，但耗时更长">
-                    <input
-                      className="input"
-                      aria-label="最多工具轮次"
-                      type="number"
-                      min={2}
-                      max={24}
-                      value={settings.agentMaxRounds}
-                      onChange={(event) =>
-                        update({ agentMaxRounds: Math.min(24, Math.max(2, Number(event.target.value) || 10)) })
-                      }
-                    />
+                    <ClampedNumberInput label="最多工具轮次" value={settings.agentMaxRounds} min={2} max={24} step={1}
+                      onValue={(agentMaxRounds) => update({ agentMaxRounds })} />
                   </Field>
                   <Field label="单次读取上限" hint="KB；超出时模型会用 offset/limit 分段读取">
-                    <input
-                      className="input"
-                      aria-label="单次读取上限 KB"
-                      type="number"
-                      min={8}
-                      max={2048}
-                      value={settings.agentMaxReadKb}
-                      onChange={(event) =>
-                        update({ agentMaxReadKb: Math.min(2048, Math.max(8, Number(event.target.value) || 256)) })
-                      }
-                    />
+                    <ClampedNumberInput label="单次读取上限 KB" value={settings.agentMaxReadKb} min={8} max={2048} step={1}
+                      onValue={(agentMaxReadKb) => update({ agentMaxReadKb })} />
                   </Field>
                   <Field label="命令超时" hint="秒；执行构建、测试时的硬上限">
-                    <input
-                      className="input"
-                      aria-label="命令超时秒数"
-                      type="number"
-                      min={5}
-                      max={600}
-                      value={settings.agentShellTimeoutSecs}
-                      onChange={(event) =>
-                        update({
-                          agentShellTimeoutSecs: Math.min(600, Math.max(5, Number(event.target.value) || 60)),
-                        })
-                      }
-                    />
+                    <ClampedNumberInput label="命令超时秒数" value={settings.agentShellTimeoutSecs} min={5} max={600} step={1}
+                      onValue={(agentShellTimeoutSecs) => update({ agentShellTimeoutSecs })} />
                   </Field>
                   <Field label="清单文件上限" hint="工作区清单最多列出多少个文件，超出后用工具继续浏览">
-                    <input
-                      className="input"
-                      aria-label="清单文件上限"
-                      type="number"
-                      min={50}
-                      max={5000}
-                      value={settings.agentMaxIndexFiles}
-                      onChange={(event) =>
-                        update({
-                          agentMaxIndexFiles: Math.min(5000, Math.max(50, Number(event.target.value) || 400)),
-                        })
-                      }
-                    />
+                    <ClampedNumberInput label="清单文件上限" value={settings.agentMaxIndexFiles} min={50} max={5000} step={1}
+                      onValue={(agentMaxIndexFiles) => update({ agentMaxIndexFiles })} />
                   </Field>
                   <Field label="审批超时" hint="秒；等待你确认写文件/执行命令的时限，超时按拒绝处理">
-                    <input
-                      className="input"
-                      aria-label="审批超时秒数"
-                      type="number"
-                      min={30}
-                      max={900}
-                      value={settings.agentApprovalTimeoutSecs}
-                      onChange={(event) =>
-                        update({
-                          agentApprovalTimeoutSecs: Math.min(900, Math.max(30, Number(event.target.value) || 300)),
-                        })
-                      }
-                    />
+                    <ClampedNumberInput label="审批超时秒数" value={settings.agentApprovalTimeoutSecs} min={30} max={900} step={1}
+                      onValue={(agentApprovalTimeoutSecs) => update({ agentApprovalTimeoutSecs })} />
                   </Field>
                 </div>
                 <Field label="追加忽略目录" hint="逗号分隔；与内置的 node_modules / .git / target / dist 等合并">
@@ -932,33 +975,42 @@ export function SettingsView() {
                   />
                 </Field>
                 <Field
-                  label="子智能体服务商"
-                  hint="留空 = 子智能体跟随主对话模型；填写模型库里已配置的服务商 id（例如 ollama），就能让调查任务跑在另一个模型上"
+                  label="子智能体外部服务"
+                  hint="留空 = 子智能体跟随主对话模型；选一个已配置的外部服务，就能让调查任务跑在另一个模型上"
                 >
-                  <input
+                  <select
                     className="input"
-                    aria-label="子智能体服务商"
-                    placeholder="例如：ollama"
-                    spellCheck={false}
+                    aria-label="子智能体外部服务"
                     value={settings.agentSubagentProvider}
                     onChange={(event) => update({ agentSubagentProvider: event.target.value })}
-                  />
+                  >
+                    <option value="">跟随主对话模型</option>
+                    {providers.map((provider) => (
+                      <option key={provider.id} value={provider.id}>{provider.name}（{provider.id}）</option>
+                    ))}
+                  </select>
                 </Field>
                 <Field
                   label="子智能体模型"
-                  hint="与服务商同时填写才生效；通过该服务商的 OpenAI 兼容协议或 Ollama 协议调用，主对话模型不受影响"
+                  hint="与子智能体外部服务同时填写才生效；通过该外部服务的 OpenAI 兼容协议或 Ollama 协议调用，主对话模型不受影响"
                 >
                   <input
                     className="input"
                     aria-label="子智能体模型"
+                    list="subagent-model-options"
                     placeholder="例如：qwen2.5:7b"
                     spellCheck={false}
                     value={settings.agentSubagentModel}
                     onChange={(event) => update({ agentSubagentModel: event.target.value })}
                   />
+                  <datalist id="subagent-model-options">
+                    {ollamaModels.map((model) => (
+                      <option key={model.id} value={model.id} />
+                    ))}
+                  </datalist>
                 </Field>
                 <div className="settings-inline-note">
-                  <CheckIcon size={15} />
+                  <CheckIcon size={14} />
                   智能体的读写都被限制在会话选择的工作区内；覆盖或修改文件前会自动备份到本机数据目录。
                 </div>
               </SettingsSection>
@@ -1025,7 +1077,7 @@ export function SettingsView() {
 
               <SettingsSection title="API 服务"
                 desc="对外提供 OpenAI 兼容接口，供 Cline / Cursor 等客户端调用本机模型。"
-                action={<Badge tone={settings.apiEnabled ? 'success' : 'neutral'}>{settings.apiEnabled ? '运行中' : '未开启'}</Badge>}>
+                action={<Badge tone={settings.apiEnabled ? 'success' : 'neutral'}>{settings.apiEnabled ? '已启用' : '未开启'}</Badge>}>
                 <div className="setting-row">
                   <div className="setting-row__main">
                     <div className="setting-row__label">启用 API 服务</div>
@@ -1037,39 +1089,55 @@ export function SettingsView() {
                 {settings.apiEnabled ? (
                   <>
                     <Field label="端口" hint="1024-65535；保存后自动重启监听">
-                      <input className="input mono" aria-label="API 端口" type="number" value={settings.apiPort}
-                        onChange={(event) => update({ apiPort: Math.max(1024, Math.min(65535, Number(event.target.value) || 13300)) })} />
+                      <ClampedNumberInput label="API 端口" value={settings.apiPort} min={1024} max={65535} step={1} className="input mono"
+                        onValue={(apiPort) => update({ apiPort })} />
                     </Field>
                     <Field label="API Key" hint="仅显示掩码；点击「复制」时才从系统钥匙串读取真实 Key。首次使用需显式生成；已有 Key 不会被覆盖。">
                       <div className="embed-config">
-                        <input className="input mono" readOnly aria-label="API Key" value={settings.apiKey} placeholder={settings.apiKey ? '' : '尚未设置 — 请点击「生成 Key」'} />
-                        {settings.apiKey ? (
-                          <Button variant="outline"
-                            onClick={() => void configClient.secretGet('user', 'apiKey')
-                              .then((key) => navigator.clipboard.writeText(key))
-                              .then(() => toast('success', 'API Key 已复制'))
-                              .catch(() => toast('error', '读取或复制失败，请确认系统凭据可用'))}>
-                            <CopyIcon size={14} />复制
-                          </Button>
+                        {freshApiKey ? (
+                          <>
+                            <input className="input mono" readOnly aria-label="新生成的 API Key" value={freshApiKey} />
+                            <Button variant="outline"
+                              onClick={() => void navigator.clipboard.writeText(freshApiKey)
+                                .then(() => toast('success', 'API Key 已复制'))
+                                .catch(() => toast('error', '复制失败，请手动选择复制'))}>
+                              <CopyIcon size={14} />复制
+                            </Button>
+                            <Button variant="ghost" onClick={() => setFreshApiKey('')}>已保存</Button>
+                          </>
                         ) : (
-                          <Button variant="outline"
-                            onClick={() => void configClient.apiKeyGenerate()
-                              .then(async (key) => {
-                                await navigator.clipboard.writeText(key)
-                                await load()
-                                toast('success', 'API Key 已生成并复制到剪贴板')
-                              })
-                              .catch((error: unknown) => {
-                                // P3.1-D：优先用结构化 code 精确提示（含 permission_denied）。
-                                const code = errorCode(error)
-                                const hint = credentialErrorMessage(code)
-                                  ?? (code === 'prior_configuration_exists'
-                                    ? '检测到曾配置记录，请用恢复包恢复，避免旧客户端失效'
-                                    : '生成失败，请确认系统凭据服务可用')
-                                toast('error', hint)
-                              })}>
-                            生成 Key
-                          </Button>
+                          <>
+                            <input className="input mono" readOnly aria-label="API Key" value={settings.apiKey} placeholder={settings.apiKey ? '' : '尚未设置 — 请点击「生成 Key」'} />
+                            {settings.apiKey ? (
+                              <Button variant="outline"
+                                onClick={() => void configClient.secretGet('user', 'apiKey')
+                                  .then((key) => navigator.clipboard.writeText(key))
+                                  .then(() => toast('success', 'API Key 已复制'))
+                                  .catch(() => toast('error', '读取或复制失败，请确认系统凭据可用'))}>
+                                <CopyIcon size={14} />复制
+                              </Button>
+                            ) : (
+                              <Button variant="outline"
+                                onClick={() => void configClient.apiKeyGenerate()
+                                  .then(async (key) => {
+                                    // 只显示一次明文，不再静默写入剪贴板。
+                                    setFreshApiKey(key)
+                                    await load()
+                                    toast('success', 'API Key 已生成，请妥善保存')
+                                  })
+                                  .catch((error: unknown) => {
+                                    // P3.1-D：优先用结构化 code 精确提示（含 permission_denied）。
+                                    const code = errorCode(error)
+                                    const hint = credentialErrorMessage(code)
+                                      ?? (code === 'prior_configuration_exists'
+                                        ? '检测到曾配置记录，请用恢复包恢复，避免旧客户端失效'
+                                        : '生成失败，请确认系统凭据服务可用')
+                                    toast('error', hint)
+                                  })}>
+                                生成 Key
+                              </Button>
+                            )}
+                          </>
                         )}
                       </div>
                     </Field>
@@ -1084,16 +1152,16 @@ export function SettingsView() {
                         </Button>
                       </div>
                     </Field>
-                    <div className="settings-inline-note"><CheckIcon size={15} />Base URL：http://127.0.0.1:{settings.apiPort}/v1 · 模型名称：{apiModelId || '尚未加载'} · 引擎未加载时首个请求会自动加载上次模型。</div>
+                    <div className="settings-inline-note"><CheckIcon size={14} />Base URL：http://127.0.0.1:{settings.apiPort}/v1 · 模型名称：{apiModelId || '尚未加载'} · 内置引擎未加载时首个请求会自动加载上次模型。</div>
                   </>
                 ) : null}
 
                 <div className="cli-guide">
                   <div className="cli-guide__head">
-                    <ServerIcon size={15} />
+                    <ServerIcon size={14} />
                     <div className="cli-guide__head-text">
                       <strong>在终端使用 foru 命令</strong>
-                      <span>像 Ollama 一样，从命令行启动服务或一键接入 AI Agent</span>
+                      <span>像 Ollama 一样，从命令行启动内置引擎并接入 AI Agent</span>
                     </div>
                     <Badge tone={cliStatus?.installed ? 'success' : 'neutral'}>
                       {cliStatus?.installed ? '已安装' : cliStatus === null ? '检测中' : '未安装'}
@@ -1129,32 +1197,32 @@ export function SettingsView() {
                       <div className="cli-guide__cmd">
                         <div className="cli-guide__cmd-head">
                           <strong>在终端直接跑模型</strong>
-                          <button type="button" className="cli-guide__copy" onClick={() => void copyCliCommand('foru run 1', 'run')}>
+                          <BaseButton type="button" className="cli-guide__copy" onClick={() => void copyCliCommand('foru run 1', 'run')}>
                             {cliCopied === 'run' ? '已复制' : '复制'}
-                          </button>
+                          </BaseButton>
                         </div>
                         <code>foru run 1</code>
-                        <p>像 ollama run 一样直接在终端对话：<code>foru run &lt;模型&gt;</code> 或省略参数弹出选择菜单。进入后流式输出、多轮对话；思考模型的推理过程会以暗色显示并计时，<code>/think off</code> 可隐藏、<code>--no-think</code> 可默认关闭。<code>/help</code> 查看命令，左右方向键移动光标、上下方向键翻历史，<code>/use</code> 切换模型，<code>/status</code> / <code>/unload</code> / <code>/stop</code> 查看或停止服务端模型，<code>/bye</code> 或 Ctrl+D 退出（服务保持运行）。服务未起时会自动后台拉起并显示模型加载进度，退出后继续常驻，不重复加载模型。</p>
+                        <p>像 ollama run 一样直接在终端对话：<code>foru run &lt;模型&gt;</code> 或省略参数弹出选择菜单。进入后流式输出、多轮对话；思考模型的推理过程会以暗色显示并计时，<code>/think off</code> 可隐藏、<code>--no-think</code> 可默认关闭。<code>/help</code> 查看命令，左右方向键移动光标、上下方向键翻历史，<code>/use</code> 切换模型，<code>/status</code> / <code>/unload</code> / <code>/stop</code> 查看或停止内置引擎模型，<code>/bye</code> 或 Ctrl+D 退出（内置引擎保持运行）。内置引擎未起时会自动后台拉起并显示模型加载进度，退出后继续常驻，不重复加载模型。</p>
                       </div>
 
                       <div className="cli-guide__cmd">
                         <div className="cli-guide__cmd-head">
-                          <strong>启动 API 服务</strong>
-                          <button type="button" className="cli-guide__copy" onClick={() => void copyCliCommand('foru serve', 'serve')}>
+                          <strong>启动内置引擎 API 服务</strong>
+                          <BaseButton type="button" className="cli-guide__copy" onClick={() => void copyCliCommand('foru serve', 'serve')}>
                             {cliCopied === 'serve' ? '已复制' : '复制'}
-                          </button>
+                          </BaseButton>
                         </div>
                         <code>foru serve</code>
-                        <p>纯终端可用：<code>foru models</code> 列出本机模型 → <code>foru use 1</code> 选择模型 → <code>foru serve</code> 启动。也可直接 <code>foru serve --model 1</code> 一步完成。仅监听 127.0.0.1，Ctrl+C 停止；若端口上已有 ForU 服务，会打印地址和 Key 并退出（带 <code>--model</code> 时还会切换模型）。需要第二个实例用 <code>--port 13301</code>。</p>
-                        <div className="cli-guide__hint">其他命令：<code>foru status</code> 查看服务状态与当前加载的模型 · <code>foru unload</code> 只卸载模型 · <code>foru stop</code> 停止服务并释放内存 · <code>foru models</code> 模型库 · <code>foru env</code> 导出环境变量 · <code>foru help</code> 全部帮助</div>
+                        <p>纯终端可用：<code>foru models</code> 列出本机模型 → <code>foru use 1</code> 选择模型 → <code>foru serve</code> 启动。也可直接 <code>foru serve --model 1</code> 一步完成。仅监听 127.0.0.1，Ctrl+C 停止；若端口上已有 ForU 内置引擎服务，会打印地址和 Key 并退出（带 <code>--model</code> 时还会切换模型）。需要第二个实例用 <code>--port 13301</code>。</p>
+                        <div className="cli-guide__hint">其他命令：<code>foru status</code> 查看内置引擎状态与当前加载的模型 · <code>foru unload</code> 只卸载模型 · <code>foru stop</code> 停止内置引擎并释放内存 · <code>foru models</code> 模型库 · <code>foru env</code> 导出环境变量 · <code>foru help</code> 全部帮助</div>
                       </div>
 
                       <div className="cli-guide__cmd">
                         <div className="cli-guide__cmd-head">
                           <strong>不用 launch，直接运行 Agent</strong>
-                          <button type="button" className="cli-guide__copy" onClick={() => void copyCliCommand('eval "$(foru env)"', 'env')}>
+                          <BaseButton type="button" className="cli-guide__copy" onClick={() => void copyCliCommand('eval "$(foru env)"', 'env')}>
                             {cliCopied === 'env' ? '已复制' : '复制'}
-                          </button>
+                          </BaseButton>
                         </div>
                         <code>eval "$(foru env)"</code>
                         <p>把本机服务的 Key / Base URL / 模型名导入当前终端，之后直接敲 <code>codex</code> / <code>kimi</code> 等即可。Codex、Pi、OpenCode、MiMo 的配置已内联 Key，无需这一步。</p>
@@ -1163,21 +1231,21 @@ export function SettingsView() {
                       <div className="cli-guide__cmd">
                         <div className="cli-guide__cmd-head">
                           <strong>一键配置并启动 AI Agent</strong>
-                          <button type="button" className="cli-guide__copy" onClick={() => void copyCliCommand('foru launch qwen', 'launch')}>
+                          <BaseButton type="button" className="cli-guide__copy" onClick={() => void copyCliCommand('foru launch qwen', 'launch')}>
                             {cliCopied === 'launch' ? '已复制' : '复制'}
-                          </button>
+                          </BaseButton>
                         </div>
                         <code>foru launch &lt;agent&gt;</code>
                         <p>不带 <code>--model</code> 时，会先弹出一个本机模型编号菜单让你选择，再写配置、等服务与模型都加载完成后启动 Agent（类似 Ollama）。脚本里可加 <code>--yes</code> 沿用当前模型；只写配置用 <code>--config-only</code>，列出全部用 <code>foru agents</code>。配置写到各 Agent 真实读取的位置（OpenCode / MiMo / Muse / Goose 用 <code>~/.config/&lt;agent&gt;</code>），已有配置先备份再尽量合并保留。MiMo 启动后可用 <code>mimo models</code> 确认本地模型已出现。</p>
                         <div className="cli-guide__agents">
                           {cliAgents.length > 0 ? cliAgents.map((agent) => (
-                            <button key={agent.key} type="button" className="cli-guide__agent"
+                            <BaseButton key={agent.key} type="button" className="cli-guide__agent"
                               title={`复制：foru launch ${agent.key}`}
                               onClick={() => void copyCliCommand(`foru launch ${agent.key}`, agent.key)}>
                               <span className="cli-guide__agent-name">{agent.display}</span>
                               <code>foru launch {agent.key}</code>
                               {cliCopied === agent.key ? <span className="cli-guide__agent-copied">已复制</span> : null}
-                            </button>
+                            </BaseButton>
                           )) : <span className="cli-guide__hint">正在读取 Agent 列表…</span>}
                         </div>
                         <div className="cli-guide__hint">接入方式：Claude Code / Codex / Gemini CLI / Muse Code 通过内置协议网关；其余 8 个直连 OpenAI 兼容接口。所有 Agent 的读写文件、执行命令都依赖本地模型具备原生工具调用能力。</div>
@@ -1224,35 +1292,12 @@ export function SettingsView() {
                 desc="并发数与限速对所有下载任务生效；未完成的任务会保留在磁盘上，重启后可继续。"
               >
                 <Field label="同时下载数" hint="1-8；默认 3。调高会更快塞满带宽，但单个任务进度会更慢">
-                  <input
-                    className="input"
-                    aria-label="同时下载数"
-                    type="number"
-                    min={1}
-                    max={8}
-                    value={settings.downloadConcurrency}
-                    onChange={(event) =>
-                      update({
-                        downloadConcurrency: Math.min(8, Math.max(1, Number(event.target.value) || 3)),
-                      })
-                    }
-                  />
+                  <ClampedNumberInput label="同时下载数" value={settings.downloadConcurrency} min={1} max={8} step={1}
+                    onValue={(downloadConcurrency) => update({ downloadConcurrency })} />
                 </Field>
                 <Field label="下载限速" hint="KB/s，0 表示不限速；所有任务共享这一份带宽预算">
-                  <input
-                    className="input"
-                    aria-label="下载限速 KB/s"
-                    type="number"
-                    min={0}
-                    max={1024 * 1024}
-                    step={128}
-                    value={settings.downloadRateLimitKbps}
-                    onChange={(event) =>
-                      update({
-                        downloadRateLimitKbps: Math.max(0, Math.min(1024 * 1024, Number(event.target.value) || 0)),
-                      })
-                    }
-                  />
+                  <ClampedNumberInput label="下载限速 KB/s" value={settings.downloadRateLimitKbps} min={0} max={1024 * 1024} step={128}
+                    onValue={(downloadRateLimitKbps) => update({ downloadRateLimitKbps })} />
                 </Field>
                 <div className="setting-row">
                   <div className="setting-row__main">

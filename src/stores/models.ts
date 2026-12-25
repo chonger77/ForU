@@ -19,7 +19,7 @@ import { useUiStore } from './ui'
 import { useChatStore } from './chat'
 import { useSettingsStore } from './settings'
 
-/** 纯外部 API 服务商的退避探测计数（无启动命令且未运行时，降低轮询频率）。 */
+/** 纯外部 API 外部服务的退避探测计数（无启动命令且未运行时，降低轮询频率）。 */
 const passiveProbeSkip: Record<string, number> = {}
 /**
  * 模型切换令牌：抢占式切换时递增。只有最后一次请求有权写入 busyId/引擎状态，
@@ -144,6 +144,8 @@ export interface DownloadItem {
    * 这类任务禁止「重试」，否则会把文件名当 URL 请求必然失败。
    */
   reqReliable?: boolean
+  /** 正在清理未完成文件：行保持可见直到 purge 完成，失败可重试。 */
+  removing?: boolean
 }
 
 /** 下载任务本地持久化 key。仅记录元数据，真实字节在后端 models 目录的 .part/.seg。 */
@@ -244,23 +246,27 @@ const idleEngine: EngineStatus = {
 interface ModelsState {
   local: ModelRecord[]
   external: ExternalModels | null
+  /** 外部服务模型列表读取失败的错误：保留旧数据，不让列表悄悄清空。 */
+  externalError: string | null
   catalog: CatalogModel[]
   recommendedId: string | null
   usableGb: number
   engine: EngineStatus
   activeId: string | null
   busyId: string | null
+  /** 引擎停止进行中：所有停止入口据此禁用，避免双击重复发 IPC。 */
+  engineBusy: boolean
   loading: boolean
   /** 外部服务状态：用于在对话主界面直观展示"当前用的是哪个服务"。 */
   services: { ollama: ServiceStatus | null; lmstudio: ServiceStatus | null }
   serviceBusy: 'ollama' | 'lmstudio' | null
-  /** 服务商注册中心（内置预设 + 自定义）。 */
+  /** 外部服务注册中心（内置预设 + 自定义）。 */
   providers: ProviderConfig[]
   providerBusy: string | null
   providerModelsById: Record<string, ModelRecord[]>
   providerStatusById: Record<string, ProviderServiceStatus | null>
   loadProviders: () => Promise<void>
-  /** 对运行中的服务商静默拉取模型（不弹 toast）。 */
+  /** 对运行中的外部服务静默拉取模型（不弹 toast）。 */
   autoPullRunningModels: (providers?: ProviderConfig[], statuses?: Record<string, ProviderServiceStatus | null>) => Promise<void>
   /** 统一同步所有服务状态（轮询/聚焦时调用）。 */
   syncAllServices: (thorough?: boolean) => Promise<void>
@@ -340,12 +346,14 @@ function toTarget(model: ModelRecord): SwitchTarget {
 export const useModelsStore = create<ModelsState>((set, get) => ({
   local: [],
   external: null,
+  externalError: null,
   catalog: [],
   recommendedId: null,
   usableGb: 0,
   engine: idleEngine,
   activeId: null,
   busyId: null,
+  engineBusy: false,
   loading: false,
   services: { ollama: null, lmstudio: null },
   serviceBusy: null,
@@ -367,7 +375,7 @@ export const useModelsStore = create<ModelsState>((set, get) => ({
     try {
       const providers = await ipc.providerList()
       set({ providers })
-      // 并行探测每个服务商的运行状态，用于列表中的启停按钮。
+      // 并行探测每个外部服务的运行状态，用于列表中的启停按钮。
       const statuses: Record<string, ProviderServiceStatus | null> = {}
       await Promise.all(
         providers.map(async (p) => {
@@ -382,11 +390,11 @@ export const useModelsStore = create<ModelsState>((set, get) => ({
       // 对已在运行的服务，自动拉取其模型列表——用户无需手动点「一键拉取」。
       await get().autoPullRunningModels(providers, statuses)
     } catch (error) {
-      useUiStore.getState().toast('error', `读取服务商失败：${errorMessage(error)}`)
+      useUiStore.getState().toast('error', `读取外部服务失败：${errorMessage(error)}`)
     }
   },
 
-  /** 对运行中的服务商静默拉取模型（不弹 toast），用于启动后与轮询时自动填充列表。 */
+  /** 对运行中的外部服务静默拉取模型（不弹 toast），用于启动后与轮询时自动填充列表。 */
   autoPullRunningModels: async (
     providers?: ProviderConfig[],
     statuses?: Record<string, ProviderServiceStatus | null>,
@@ -394,7 +402,7 @@ export const useModelsStore = create<ModelsState>((set, get) => ({
     const list = providers ?? get().providers
     const statusMap = statuses ?? get().providerStatusById
     const currentModels = get().providerModelsById
-    // 有已保存凭据的服务商不参与自动拉取：provider_models 需要读取真实 Key，
+    // 有已保存凭据的外部服务不参与自动拉取：provider_models 需要读取真实 Key，
     // 自动路径会触发 Keychain 授权弹窗。用户主动点击「拉取模型」时再读取。
     const running = list.filter((p) => statusMap[p.id]?.running && !p.hasSecret)
     if (running.length === 0) return
@@ -427,7 +435,7 @@ export const useModelsStore = create<ModelsState>((set, get) => ({
     }
   },
 
-  /** 统一同步所有服务状态（供定时轮询与窗口聚焦时调用）：刷新服务商状态 + 内置服务状态 + 自动拉取模型。 */
+  /** 统一同步所有服务状态（供定时轮询与窗口聚焦时调用）：刷新外部服务状态 + 内置服务状态 + 自动拉取模型。 */
   syncAllServices: async (thorough = false) => {
     if (serviceSyncTask) {
       if (thorough) serviceSyncPending = true
@@ -441,7 +449,7 @@ export const useModelsStore = create<ModelsState>((set, get) => ({
       const statuses: Record<string, ProviderServiceStatus | null> = {}
       await Promise.all(
         providers.map(async (p) => {
-          // 按需探测：无启动命令且从未运行过的纯外部 API 服务商，无需每次轮询都发请求；
+          // 按需探测：无启动命令且从未运行过的纯外部 API 外部服务，无需每次轮询都发请求；
           // 退避到每 4 轮探测一次。窗口聚焦（thorough）或已运行时仍每次探测，保证外部启动能被感知。
           const prev = prevStatuses[p.id]
           const passive = !p.startCmd?.trim() && !prev?.running
@@ -486,7 +494,7 @@ export const useModelsStore = create<ModelsState>((set, get) => ({
       const providers = await ipc.providerSave(config)
       set({ providers })
       await get().syncAllServices(true)
-      useUiStore.getState().toast('success', `已保存服务商「${config.name}」`)
+      useUiStore.getState().toast('success', `已保存外部服务「${config.name}」`)
       return true
     } catch (error) {
       // P3.1-D：provider 密钥写入走 Keychain，拒绝授权时给出准确提示。
@@ -506,7 +514,7 @@ export const useModelsStore = create<ModelsState>((set, get) => ({
         return { providers, providerModelsById, providerStatusById }
       })
       await get().syncAllServices(true)
-      useUiStore.getState().toast('success', '已删除服务商配置')
+      useUiStore.getState().toast('success', '已删除外部服务配置')
       return true
     } catch (error) {
       useUiStore.getState().toast('error', friendlyErrorMessage(error, '删除失败：'))
@@ -566,7 +574,7 @@ export const useModelsStore = create<ModelsState>((set, get) => ({
       set((state) => ({ providerStatusById: { ...state.providerStatusById, [config.id]: st } }))
       // 统一刷新内置服务、provider 与引擎状态，避免三处界面使用不同快照。
       await get().syncAllServices(true)
-      useUiStore.getState().toast('info', `「${config.name}」已卸载驻留模型并停止服务`)
+      useUiStore.getState().toast('info', `「${config.name}」已卸载驻留模型并停止外部服务`)
       const engine = await ipc.engineStatus().catch(() => null)
       if (engine) set({ engine, activeId: engine.modelId })
     } catch (error) {
@@ -618,6 +626,8 @@ export const useModelsStore = create<ModelsState>((set, get) => ({
   },
 
   stopEngine: async () => {
+    if (get().engineBusy) return
+    set({ engineBusy: true })
     // 使进行中的切换失效：用户主动停止后，在途的 switch 返回不得再写回 ready，
     // 否则界面会错误地重新显示「已加载」，与「已停止」相矛盾。
     switchToken += 1
@@ -638,6 +648,8 @@ export const useModelsStore = create<ModelsState>((set, get) => ({
       }
     } catch (error) {
       useUiStore.getState().toast('error', `停止失败：${errorMessage(error)}`)
+    } finally {
+      set({ engineBusy: false })
     }
   },
 
@@ -672,7 +684,7 @@ export const useModelsStore = create<ModelsState>((set, get) => ({
 
     // 使进行中的切换失效，避免一键关停后其它 switch 结果写回「已加载」。
     switchToken += 1
-    // 1) 停推理引擎并回收所有残留模型进程。
+    // 1) 停止内置引擎并回收所有残留模型进程。
     // 必须用 engineStopAll 而非 engineStop：后者只停当前槽位，watchdog 重建 /
     // 多实例遗留的进程会继续占着几 GB 统一内存，表现为「关停了但内存没释放」。
     let reaped = 0
@@ -743,7 +755,7 @@ export const useModelsStore = create<ModelsState>((set, get) => ({
     try {
       const st = await ipc.serviceStop(kind)
       set((state) => ({ services: { ...state.services, [kind]: st } }))
-      // 停止服务已主动卸载驻留模型，同步刷新状态与引擎显示。
+      // 停止外部服务已主动卸载驻留模型，同步刷新状态与内置引擎显示。
       await Promise.all([get().refreshExternal(), get().syncAllServices(true)])
       const engine = await ipc.engineStatus().catch(() => null)
       // 清空 activeId，否则模型菜单里旧模型仍被勾选、输入框仍显示已卸载的模型名。
@@ -820,8 +832,8 @@ export const useModelsStore = create<ModelsState>((set, get) => ({
         } catch (error) {
           if (seq !== onlineSearchSeq) return
           const message = errorMessage(error)
+          // 搜索失败只走内联错误区：这里再弹 toast 会与页面内的错误提示双报。
           set({ online: [], onlineError: message })
-          useUiStore.getState().toast('error', `在线搜索失败：${message}`)
         } finally {
           if (seq === onlineSearchSeq) set({ onlineLoading: false })
         }
@@ -861,9 +873,10 @@ export const useModelsStore = create<ModelsState>((set, get) => ({
   refreshExternal: async () => {
     try {
       const external = await ipc.externalModels()
-      set({ external })
+      set({ external, externalError: null })
     } catch (error) {
-      set({ external: null })
+      // 刷新失败保留旧数据，不悄悄清空已暂存列表；错误通过 externalError 暴露给界面。
+      set({ externalError: errorMessage(error) })
       console.warn('external models unavailable', error)
     }
   },
@@ -1262,7 +1275,26 @@ export const useModelsStore = create<ModelsState>((set, get) => ({
 
   removeDownload: async (taskId) => {
     const item = get().downloads[taskId]
-    if (!item) return
+    if (!item || item.removing) return
+    // 行先标记为「清理中」，不乐观删除：purge 失败时用户仍看得到这一行并可以重试。
+    set((state) => ({
+      downloads: { ...state.downloads, [taskId]: { ...item, removing: true } },
+    }))
+    // 删除任务 = 放弃这次下载：先取消后端并等它退出，再删掉它留下的未完成文件，
+    // 否则几 GB 的 .part / .part.segN 会一直占着磁盘（暂停/取消仍保留断点）。
+    try {
+      await ipc.purgeDownload(taskId, item.fileName, item.req.downloadOnly)
+    } catch (error) {
+      set((state) => {
+        const cur = state.downloads[taskId]
+        return cur
+          ? { downloads: { ...state.downloads, [taskId]: { ...cur, removing: false } } }
+          : {}
+      })
+      useUiStore.getState().toast('error', `清理未完成文件失败：${errorMessage(error)}`,
+        { label: '重试', onClick: () => void get().removeDownload(taskId) })
+      return
+    }
     // 加入黑名单：后端 active 列表可能还残留该任务，避免轮询把它重建出来。
     removedTaskIds.add(taskId)
     downloadRequestById.delete(taskId)
@@ -1276,13 +1308,6 @@ export const useModelsStore = create<ModelsState>((set, get) => ({
       delete downloads[taskId]
       return { downloads }
     })
-    // 删除任务 = 放弃这次下载：先取消后端并等它退出，再删掉它留下的未完成文件，
-    // 否则几 GB 的 .part / .part.segN 会一直占着磁盘（暂停/取消仍保留断点）。
-    try {
-      await ipc.purgeDownload(taskId, item.fileName, item.req.downloadOnly)
-    } catch (error) {
-      useUiStore.getState().toast('error', `清理未完成文件失败：${errorMessage(error)}`)
-    }
   },
 
   scan: async () => {

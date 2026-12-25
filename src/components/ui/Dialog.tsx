@@ -2,13 +2,16 @@ import * as RadixDialog from '@radix-ui/react-dialog'
 import { AnimatePresence, motion } from 'motion/react'
 import { useState, type ReactNode } from 'react'
 import { fadeVariants, popVariants, springPop } from '../../motion/presets'
+import { friendlyErrorMessage } from '../../lib/ipc'
+import { useUiStore } from '../../stores/ui'
 import { AlertIcon, CheckIcon, InfoIcon, XIcon } from './icons'
 import { Button, IconButton } from './primitives'
 
 type DialogTone = 'neutral' | 'info' | 'success' | 'warning' | 'danger'
 
 const toneIcons: Record<DialogTone, ReactNode> = {
-  neutral: <InfoIcon size={20} />,
+  // neutral 为常规确认/表单弹窗，不抢视觉；info 才显示信息图标。
+  neutral: null,
   info: <InfoIcon size={20} />,
   success: <CheckIcon size={20} />,
   warning: <AlertIcon size={20} />,
@@ -58,7 +61,12 @@ export function Dialog({
               />
             </RadixDialog.Overlay>
             <div className="dialog-layer">
-              <RadixDialog.Content asChild>
+              <RadixDialog.Content
+                asChild
+                onEscapeKeyDown={(event) => { if (closeDisabled) event.preventDefault() }}
+                onPointerDownOutside={(event) => { if (closeDisabled) event.preventDefault() }}
+                onInteractOutside={(event) => { if (closeDisabled) event.preventDefault() }}
+              >
                 <motion.div
                   className={`dialog dialog--${tone}`}
                   style={{ maxWidth: width, transformOrigin: 'center center' }}
@@ -145,6 +153,10 @@ export function ConfirmDialog({
     try {
       await onConfirm()
       handleOpenChange(false)
+    } catch (error) {
+      // 失败时保持弹窗打开，并给出兜底错误提示（调用方可能只抛错未 toast）。
+      console.error('[ConfirmDialog] 确认操作失败', error)
+      useUiStore.getState().toast('error', friendlyErrorMessage(error, '操作失败：'))
     } finally {
       setPending(false)
     }

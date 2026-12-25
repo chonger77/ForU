@@ -1,8 +1,9 @@
-import { useEffect, useState } from 'react'
-import { errorMessage, ipc, startDownload } from '../lib/ipc'
+import { useEffect, useMemo, useState } from 'react'
+import { errorMessage, ipc, startTopBarDrag } from '../lib/ipc'
 import type { CatalogModel, HwInfo, ModelRecord } from '../lib/types'
-import { formatBytes, formatGb } from '../lib/utils'
+import { formatBytes, formatGb, speedText } from '../lib/utils'
 import { useModelsStore } from '../stores/models'
+import { useRuntimeStore } from '../stores/runtime'
 import { useUiStore } from '../stores/ui'
 import {
   ArrowRightIcon,
@@ -11,7 +12,8 @@ import {
   DownloadIcon,
   SparklesIcon,
 } from '../components/ui/icons'
-import { Badge, Button, ProgressBar, Spinner } from '../components/ui/primitives'
+import { Badge, Button, ProgressBar } from '../components/ui/primitives'
+import { BaseButton } from "../components/ui/BaseButton"
 
 type Choice =
   | { kind: 'local'; model: ModelRecord }
@@ -31,72 +33,84 @@ export function OnboardingView() {
   const refreshExternal = useModelsStore((s) => s.refreshExternal)
   const loadCatalog = useModelsStore((s) => s.loadCatalog)
   const switchTo = useModelsStore((s) => s.switchTo)
+  const storeStartDownload = useModelsStore((s) => s.startDownload)
+  const storeCancelDownload = useModelsStore((s) => s.cancelDownload)
+  const downloads = useModelsStore((s) => s.downloads)
+  const hfPreferMirror = useRuntimeStore((s) => s.config.hfPreferMirror)
 
   const [step, setStep] = useState(0)
   const [hw, setHw] = useState<HwInfo | null>(null)
+  const [hwFailed, setHwFailed] = useState(false)
   const [choice, setChoice] = useState<Choice | null>(null)
   const [finishing, setFinishing] = useState(false)
-  const [download, setDownload] = useState<{
-    taskId: string | null
-    fileName: string
-    percent: number
-    status: 'running' | 'done' | 'error'
-    message?: string
-  } | null>(null)
+  /** 刚发起、store 尚未收到 starting 事件的文件名。 */
+  const [startingFileName, setStartingFileName] = useState<string | null>(null)
+
+  // 下载状态直接来自全局 store：关闭引导页不会丢失进度，
+  // 回到模型库「解析下载」仍可继续查看 / 暂停 / 重试。
+  const download = useMemo(() => {
+    const fileName = choice?.kind === 'catalog' ? choice.model.file : ''
+    if (!fileName) return null
+    const item = Object.values(downloads).find((d) => d.fileName === fileName)
+    if (item) {
+      return {
+        taskId: item.taskId,
+        fileName: item.fileName,
+        percent: item.percent,
+        status: item.status === 'done'
+          ? 'done' as const
+          : item.status === 'error' || item.status === 'cancelled'
+            ? 'error' as const
+            : 'running' as const,
+        message: item.message,
+        speedBps: item.speedBps,
+        etaSecs: item.etaSecs,
+      }
+    }
+    if (startingFileName === fileName) {
+      return {
+        taskId: null,
+        fileName,
+        percent: 0,
+        status: 'running' as const,
+        message: '正在准备下载…',
+      }
+    }
+    return null
+  }, [downloads, choice, startingFileName])
 
   useEffect(() => {
-    void ipc.hwProbe().then(setHw).catch(() => setHw(null))
+    void ipc.hwProbe().then((info) => { setHw(info); setHwFailed(false) }).catch(() => setHwFailed(true))
     void refreshLocal()
     void refreshExternal()
     void loadCatalog()
   }, [refreshLocal, refreshExternal, loadCatalog])
+
+  // 全局下载队列出现对应条目后，撤掉「正在准备下载」的本地占位。
+  useEffect(() => {
+    if (!startingFileName) return
+    if (Object.values(downloads).some((d) => d.fileName === startingFileName)) {
+      setStartingFileName(null)
+    }
+  }, [downloads, startingFileName])
 
   const recommended = catalog.find((model) => model.id === recommendedId)
 
   const downloadModel = async (model: CatalogModel) => {
     if (download && download.status === 'running') return
     setChoice({ kind: 'catalog', model })
-    setDownload({ taskId: null, fileName: model.file, percent: 0, status: 'running' })
-    try {
-      await startDownload(
-        {
-          repo: model.repo,
-          file: model.file,
-          expectedSha256: model.expectedSha256,
-          preferMirror: true,
-        },
-        (event) => {
-          if (event.event === 'started') {
-            setDownload((prev) => prev && { ...prev, taskId: event.data.taskId })
-          } else if (event.event === 'progress') {
-            setDownload((prev) => prev && { ...prev, percent: event.data.percent })
-          } else if (event.event === 'verifying') {
-            setDownload((prev) => prev && { ...prev, percent: 100 })
-          } else if (event.event === 'done') {
-            setDownload((prev) => prev && { ...prev, percent: 100, status: 'done' })
-            toast('success', '下载完成，已加入模型库')
-            void refreshLocal().then(() => {
-              const stem = model.file.replace(/\.gguf$/i, '')
-              const found = useModelsStore
-                .getState()
-                .local.find(
-                  (item) =>
-                    item.id === event.data.modelId ||
-                    item.name === stem ||
-                    item.name.startsWith(stem),
-                )
-              if (found) setChoice({ kind: 'local', model: found })
-            })
-          } else if (event.event === 'error') {
-            setDownload((prev) => prev && { ...prev, status: 'error', message: event.data.message })
-          } else if (event.event === 'cancelled') {
-            setDownload((prev) => prev && { ...prev, status: 'error', message: '已取消' })
-          }
-        },
-      )
-    } catch (error) {
-      setDownload((prev) => prev && { ...prev, status: 'error', message: errorMessage(error) })
-    }
+    setStartingFileName(model.file)
+    await storeStartDownload({
+      repo: model.repo,
+      file: model.file,
+      expectedSha256: model.expectedSha256,
+      preferMirror: hfPreferMirror,
+    })
+  }
+
+  const cancelDownload = () => {
+    if (!download?.taskId) return
+    void storeCancelDownload(download.taskId)
   }
 
   const finish = async () => {
@@ -104,6 +118,12 @@ export function OnboardingView() {
     try {
       if (choice && choice.kind !== 'catalog') {
         await switchTo(choice.model)
+      } else if (choice?.kind === 'catalog' && download?.status === 'done') {
+        // 名称匹配失败时按文件名前缀兜底找一次；找不到也不阻塞进入应用，
+        // 用户在模型库里再点加载即可。
+        const stem = choice.model.file.replace(/\.gguf$/i, '')
+        const found = useModelsStore.getState().local.find((item) => item.name.startsWith(stem))
+        if (found) await switchTo(found)
       }
       await ipc.completeOnboarding()
       close()
@@ -115,6 +135,9 @@ export function OnboardingView() {
   }
 
   const skip = async () => {
+    if (download && download.status === 'running') {
+      toast('info', '下载已在模型库后台继续，可在「解析下载」查看进度')
+    }
     try {
       await ipc.completeOnboarding()
     } catch {
@@ -131,7 +154,7 @@ export function OnboardingView() {
         : undefined
 
   return (
-    <div className="onboarding">
+    <div className="onboarding" data-tauri-drag-region onMouseDown={startTopBarDrag}>
       <div className="onboarding__panel">
         <div className="onboarding__header">
           <div className="onboarding__title">欢迎使用 ForU</div>
@@ -146,7 +169,7 @@ export function OnboardingView() {
               key={label}
               className={`step${index === step ? ' step--active' : ''}${index < step ? ' step--done' : ''}`}
             >
-              <span className="step__num">{index < step ? <CheckIcon size={10} /> : index + 1}</span>
+              <span className="step__num">{index < step ? <CheckIcon size={12} /> : index + 1}</span>
               <span>{label}</span>
               {index < 2 ? <span className="step__line" /> : null}
             </div>
@@ -174,17 +197,26 @@ export function OnboardingView() {
                   <div className="hw-item__value">{hw ? `${hw.recommendedTierGb} GB` : '—'}</div>
                 </div>
               </div>
-              <div className="panel-empty" style={{ marginTop: 'var(--space-3)' }}>
-                预算 = 物理内存 − 系统预留 4 GB − 界面预算 {hw ? `${hw.memBudgetMib} MiB` : '220 MiB'} −
-                其他应用占用。模型加载前会再次校验，内存不足会给出可执行建议。
-              </div>
+              {hwFailed ? (
+                <div className="onboarding-note" style={{ marginTop: 'var(--space-3)' }} role="alert">
+                  硬件信息读取失败，可继续下一步（模型加载前会再次校验内存）。
+                  <Button size="sm" variant="ghost" onClick={() => void ipc.hwProbe().then((info) => { setHw(info); setHwFailed(false) }).catch(() => setHwFailed(true))}>
+                    重新读取
+                  </Button>
+                </div>
+              ) : (
+                <div className="onboarding-note" style={{ marginTop: 'var(--space-3)' }}>
+                  预算 = 物理内存 − 系统预留 4 GB − 界面预算 {hw ? `${hw.memBudgetMib} MiB` : '220 MiB'} −
+                  其他应用占用。模型加载前会再次校验，内存不足会给出可执行建议。
+                </div>
+              )}
               <div className="capability-row" style={{ marginTop: 'var(--space-3)' }}>
                 <span className="chip">
-                  <CpuIcon size={11} />
+                  <CpuIcon size={12} />
                   {hw?.arch ?? '检测中'}
                 </span>
                 <span className="chip">
-                  <SparklesIcon size={11} />
+                  <SparklesIcon size={12} />
                   推理在独立子进程
                 </span>
               </div>
@@ -220,30 +252,32 @@ export function OnboardingView() {
                               ? '下载完成'
                               : download.status === 'error'
                                 ? download.message
-                                : `${download.percent.toFixed(0)}%`}
+                                : `${download.percent.toFixed(0)}%${download.speedBps ? ` · ${speedText(download.speedBps)}` : ''}${download.etaSecs ? ` · 剩余约 ${Math.ceil(download.etaSecs)} 秒` : ''}`}
                           </span>
                         </div>
                       </div>
                     ) : null}
                   </div>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    disabled={download?.status === 'running'}
-                    onClick={() => void downloadModel(recommended)}
-                  >
-                    {download?.status === 'running' && choice?.kind === 'catalog' ? (
-                      <Spinner size={12} />
-                    ) : (
+                  {download?.status === 'running' && choice?.kind === 'catalog' ? (
+                    <Button size="sm" variant="outline" onClick={cancelDownload}>
+                      取消下载
+                    </Button>
+                  ) : (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={download?.status === 'running'}
+                      onClick={() => void downloadModel(recommended)}
+                    >
                       <DownloadIcon size={12} />
-                    )}
-                    下载
-                  </Button>
+                      下载
+                    </Button>
+                  )}
                 </div>
               ) : null}
 
               {local.map((model) => (
-                <button
+                <BaseButton
                   key={model.id}
                   type="button"
                   className={`choice-card${choice?.kind === 'local' && choice.model.id === model.id ? ' choice-card--active' : ''}`}
@@ -259,13 +293,13 @@ export function OnboardingView() {
                     </div>
                   </div>
                   {choice?.kind === 'local' && choice.model.id === model.id ? (
-                    <CheckIcon size={15} />
+                    <CheckIcon size={14} />
                   ) : null}
-                </button>
+                </BaseButton>
               ))}
 
               {(external?.ollama ?? []).map((model) => (
-                <button
+                <BaseButton
                   key={`ollama-${model.id}`}
                   type="button"
                   className={`choice-card${choice?.kind === 'ollama' && choice.model.id === model.id ? ' choice-card--active' : ''}`}
@@ -277,13 +311,13 @@ export function OnboardingView() {
                     <div className="choice-card__desc">Ollama 本地服务</div>
                   </div>
                   {choice?.kind === 'ollama' && choice.model.id === model.id ? (
-                    <CheckIcon size={15} />
+                    <CheckIcon size={14} />
                   ) : null}
-                </button>
+                </BaseButton>
               ))}
 
               {(external?.lmstudio ?? []).map((model) => (
-                <button
+                <BaseButton
                   key={`lmstudio-${model.id}`}
                   type="button"
                   className={`choice-card${choice?.kind === 'lmstudio' && choice.model.id === model.id ? ' choice-card--active' : ''}`}
@@ -295,12 +329,12 @@ export function OnboardingView() {
                     <div className="choice-card__desc">LM Studio 本地服务</div>
                   </div>
                   {choice?.kind === 'lmstudio' && choice.model.id === model.id ? (
-                    <CheckIcon size={15} />
+                    <CheckIcon size={14} />
                   ) : null}
-                </button>
+                </BaseButton>
               ))}
 
-              {!recommended && local.length === 0 && (external?.ollama ?? []).length === 0 ? (
+              {!recommended && local.length === 0 && (external?.ollama ?? []).length === 0 && (external?.lmstudio ?? []).length === 0 ? (
                 <div className="panel-empty">暂无可用模型。可以稍后在「模型库」中下载或导入。</div>
               ) : null}
             </div>
@@ -323,8 +357,8 @@ export function OnboardingView() {
                       : choice?.model.name ?? '稍后在模型库中选择'}
                   </span>
                 </div>
-                <div className="panel-empty">
-                  点击「开始使用」后会启动推理引擎（首次加载可能需要一些时间）。可以随时在右上角切换模型或停止引擎。
+                <div className="onboarding-note">
+                  点击「开始使用」后会启动内置引擎（首次加载可能需要一些时间）。可以随时在右上角切换模型或停止内置引擎。
                 </div>
               </div>
               <div className="capability-row" style={{ marginTop: 'var(--space-3)' }}>

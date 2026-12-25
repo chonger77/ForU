@@ -867,7 +867,7 @@ pub struct AppSettings {
     /// 留空 = 子智能体跟随主对话模型，不额外构造适配器。
     #[serde(default)]
     pub agent_subagent_provider: String,
-    /// 子智能体的模型名（走上面服务商的 OpenAI 兼容协议 / Ollama 协议）。
+    /// 子智能体的模型名（走上面外部服务的 OpenAI 兼容协议 / Ollama 协议）。
     #[serde(default)]
     pub agent_subagent_model: String,
     /// 同时进行的下载任务数（1-8）。
@@ -1383,6 +1383,8 @@ pub struct RuntimeInfo {
     pub note: String,
     /// 是否可以由应用内一键安装/更新（llama.cpp 需外部安装）。
     pub can_install: bool,
+    /// 外部服务的安装方式（homebrew | standalone | unknown），其余运行时为空串。
+    pub install_method: String,
 }
 
 /// 运行时中心「可安装版本」的一个候选项。
@@ -1430,5 +1432,7 @@ pub struct ServiceProbeResult {
     pub id: String,
     pub reachable: bool,
     pub model_count: i64,
+    /** 运行中服务回报的版本（如 Ollama /api/version），读不到时为空串。 */
+    pub version: String,
     pub message: String,
 }

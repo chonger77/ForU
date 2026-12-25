@@ -28,15 +28,6 @@ MLX_LM_VERSION="${MLX_LM_VERSION:-0.32.2}"
 MLX_VLM_VERSION="${MLX_VLM_VERSION:-0.8.4}"
 MLX_PYTHON_VERSION="${MLX_PYTHON_VERSION:-3.12}"
 
-mirror_to_dev_target() {
-  local dev_target="$HOME/.foru/build-target/debug/engine"
-  if [[ -d "$HOME/.foru/build-target/debug" ]]; then
-    mkdir -p "$dev_target"
-    cp -R "$ENGINE_ROOT"/. "$dev_target"/
-    echo "==> 已镜像内置引擎到 dev 运行目录：$dev_target"
-  fi
-}
-
 # 从 llama-server --version 输出提取构建号（形如 "build 13358" → b13358）。
 # @rpath 依赖同目录 dylib，故二进制必须在原位执行；探测失败返回空串。
 detect_llama_build() {
@@ -93,18 +84,21 @@ prepare_llama() {
   mkdir -p "$RESOURCES"
   local tmp
   tmp="$(mktemp -d)"
-  trap 'rm -rf "${tmp:-}"' RETURN
-  curl -fL --http1.1 --retry 5 --retry-all-errors --max-time 300 -o "$tmp/llama.tar.gz" "$url"
-  tar -xzf "$tmp/llama.tar.gz" -C "$tmp"
-  local src="$tmp/llama-${LLAMA_TAG}"
+  # 在子 shell 内设 EXIT trap，避免 RETURN trap 泄漏到函数外。
+  (
+    trap 'rm -rf "$tmp"' EXIT
+    curl -fL --http1.1 --retry 5 --retry-all-errors --max-time 300 -o "$tmp/llama.tar.gz" "$url"
+    tar -xzf "$tmp/llama.tar.gz" -C "$tmp"
+    src="$tmp/llama-${LLAMA_TAG}"
 
-  # llama-server（主程序）+ 所有 @rpath 依赖 + LICENSE。
-  cp "$src/llama-server" "$RESOURCES/"
-  cp "$src"/*.dylib "$RESOURCES/"
-  if [[ -f "$src/LICENSE" ]]; then
-    cp "$src/LICENSE" "$RESOURCES/"
-  fi
-  chmod +x "$LLAMA_BIN"
+    # llama-server（主程序）+ 所有 @rpath 依赖 + LICENSE。
+    cp "$src/llama-server" "$RESOURCES/"
+    cp "$src"/*.dylib "$RESOURCES/"
+    if [[ -f "$src/LICENSE" ]]; then
+      cp "$src/LICENSE" "$RESOURCES/"
+    fi
+    chmod +x "$LLAMA_BIN"
+  )
 
   # 版本标记：运行时中心从内置资源目录读它，避免显示「版本未知」。
   printf '%s\n' "$LLAMA_TAG" > "$RESOURCES/version.txt"
@@ -183,4 +177,3 @@ SH
 
 prepare_llama
 prepare_mlx
-mirror_to_dev_target

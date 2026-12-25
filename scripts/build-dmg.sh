@@ -123,12 +123,8 @@ if ! /usr/bin/hdiutil detach "$MOUNT_POINT" -force >/dev/null 2>&1; then
 fi
 
 mkdir -p "$(dirname "$OUTPUT_DMG")"
-# 覆盖已有产物前先备份（与 package.sh 的策略一致），方便用户直接重跑本脚本刷新布局。
-if [[ -f "$OUTPUT_DMG" ]]; then
-  OUT_DIR="$(dirname "$OUTPUT_DMG")"
-  mkdir -p "$OUT_DIR/.previous"
-  mv "$OUTPUT_DMG" "$OUT_DIR/.previous/$(basename "$OUTPUT_DMG").bak-$(date +%Y%m%d-%H%M%S)"
-fi
+# package.sh 已把旧 dmg 备份到 release/.previous；独立重跑本脚本时直接覆盖刷新。
+rm -f "$OUTPUT_DMG"
 if ! /usr/bin/hdiutil convert "$RDM_DMG" -format UDZO -o "$OUTPUT_DMG" >/dev/null; then
   echo "错误：DMG 压缩失败" >&2
   exit 1
@@ -142,11 +138,8 @@ fi
 if [[ "$LAYOUT_OK" == "1" ]]; then
   echo "    DMG 布局已设置：背景图 + ForU / Applications 图标位置"
 else
-  echo "    注意：当前环境无法驱动 Finder 写入背景布局（常见于无 GUI 会话/CI）。" >&2
-  if [[ -n "${LAYOUT_ERR:-}" ]]; then
-    echo "    原因：$(printf '%s' "$LAYOUT_ERR" | head -n 1)" >&2
-  fi
-  echo "    DMG 内已包含 Applications 链接，拖入安装仍可用，只是没有背景图。" >&2
-  echo "    在桌面会话中重新运行本脚本即可获得完整布局。" >&2
+  echo "    注意：当前环境无法驱动 Finder 写入背景布局（常见于无 GUI 会话/CI）；" >&2
+  [[ -n "${LAYOUT_ERR:-}" ]] && echo "    原因：$(printf '%s' "$LAYOUT_ERR" | head -n 1)" >&2
+  echo "    DMG 仍含 Applications 链接，拖入安装可用；在桌面会话重跑可补全布局。" >&2
 fi
 echo "    DMG 已生成：$OUTPUT_DMG"

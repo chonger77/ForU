@@ -695,7 +695,7 @@ export interface AppSettings {
   agentBuiltinTools: boolean
   /** 自动诊断命令；留空 = 按项目类型自动检测。 */
   agentDiagnoseCommand: string
-  /** 子智能体使用的服务商 id；与 agentSubagentModel 同时非空才生效，留空跟随主模型。 */
+  /** 子智能体使用的外部服务 id；与 agentSubagentModel 同时非空才生效，留空跟随主模型。 */
   agentSubagentProvider: string
   /** 子智能体的模型名。 */
   agentSubagentModel: string
@@ -748,7 +748,7 @@ export interface ServiceStatus {
   running: boolean
   /** 可执行的启动命令或 App 路径。 */
   launchHint: string | null
-  /** 停止服务时的结果提示（例如驻留模型卸载失败，权重可能仍占用内存）。 */
+  /** 停止内置引擎时的结果提示（例如驻留模型卸载失败，权重可能仍占用内存）。 */
   message?: string | null
 }
 
@@ -819,7 +819,7 @@ export interface WorktreeOutcome {
   worktree?: WorktreeInfo | null
 }
 
-/** 模型服务商配置：内置预设 + 用户自定义。 */
+/** 模型外部服务配置：内置预设 + 用户自定义。 */
 export interface ProviderConfig {
   id: string
   name: string
@@ -835,12 +835,12 @@ export interface ProviderConfig {
   builtin: boolean
   /** 用户是否实际添加或配置过；未配置的内置预设仅在添加服务时展示。 */
   configured: boolean
-  /** 数据库是否登记过该服务商的凭据引用（不含明文，由后端只读 SQLite 计算）。 */
+  /** 数据库是否登记过该外部服务的凭据引用（不含明文，由后端只读 SQLite 计算）。 */
   hasSecret?: boolean
   createdAt: number
 }
 
-/** 自定义服务商服务的运行状态。 */
+/** 自定义外部服务服务的运行状态。 */
 export interface ProviderServiceStatus {
   id: string
   running: boolean
@@ -1462,6 +1462,8 @@ export interface RuntimeInfo {
   sizeBytes: number
   note: string
   canInstall: boolean
+  /** 外部服务的安装方式（homebrew | standalone | unknown），其余运行时为空串。 */
+  installMethod: string
 }
 
 /** 运行时中心「可安装版本」候选项，来自 GitHub releases.atom 实时解析。 */
@@ -1508,6 +1510,8 @@ export interface ServiceProbeResult {
   id: string
   reachable: boolean
   modelCount: number
+  /** 运行中服务回报的版本（如 Ollama /api/version），读不到时为空串。 */
+  version: string
   message: string
 }
 

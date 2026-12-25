@@ -56,18 +56,26 @@ for key in CFBundleIdentifier CFBundleShortVersionString CFBundleExecutable LSMi
 done
 
 echo "==> [3] 内置引擎资源"
-if [[ -x "$APP_PATH/Contents/Resources/resources/engine/llama/llama-server" ]]; then
+LLAMA_DIR="$APP_PATH/Contents/Resources/resources/engine/llama"
+if [[ -x "$LLAMA_DIR/llama-server" ]]; then
   echo "  ✅ llama-server 存在且可执行"
-  n_dylib="$(find "$APP_PATH/Contents/Resources/resources/engine/llama" -maxdepth 1 -name '*.dylib' | wc -l | tr -d ' ')"
-  if [[ "$n_dylib" -ge 5 ]]; then
-    echo "  ✅ 依赖 dylib（$n_dylib 个）"
-  else
-    echo "  ❌ 依赖 dylib 不足（仅 $n_dylib 个）"
+  # 逐个核对 @rpath 依赖是否都在同目录（不依赖 dylib 数量的魔法数字）。
+  declared=0
+  missing=0
+  while IFS= read -r dep; do
+    [[ -n "$dep" ]] || continue
+    declared=$((declared + 1))
+    if [[ ! -f "$LLAMA_DIR/$(basename "$dep")" ]]; then
+      echo "  ❌ 缺少 @rpath 依赖：$(basename "$dep")"
+      missing=1
+    fi
+  done < <(otool -L "$LLAMA_DIR/llama-server" 2>/dev/null | awk '/@rpath/ {print $1}')
+  if [[ "$missing" == "1" ]]; then
     FAIL=1
-  fi
-  # llama-server 自身链接完整性（@rpath dylib 是否都能解析）。
-  if otool -L "$APP_PATH/Contents/Resources/resources/engine/llama/llama-server" 2>/dev/null | grep -q '@rpath'; then
-    echo "  ✅ llama-server 使用 @rpath（与资源目录 dylib 配套）"
+  elif [[ "$declared" -gt 0 ]]; then
+    echo "  ✅ @rpath 依赖完整（$declared 个，均与资源目录配套）"
+  else
+    echo "  ⚠️  未读到 @rpath 依赖（otool 不可用或二进制无 @rpath 依赖）"
   fi
 else
   echo "  ⚠️  未内置 llama-server（构建时引擎资源缺失；app 仍可用但无法本地推理）"
@@ -191,7 +199,7 @@ echo ""
 if [[ "$FAIL" == "0" ]]; then
   echo "==> 验证通过。产物状态：$STATE"
   if [[ "$STATE" == "A" ]]; then
-    echo "    提示：状态 A 仅供本机使用。分发请走 scripts/notarize.sh（见 docs/P2.1_RELEASE_PIPELINE.md）。"
+    echo "    提示：状态 A 仅供本机使用。分发请走 scripts/notarize.sh。"
   fi
   exit 0
 else

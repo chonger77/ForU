@@ -1,5 +1,5 @@
 /**
- * P3.2 B6：Task 安全恢复面板。
+ * Task 安全恢复面板。
  *
  * 流程：选择 Checkpoint → 生成服务端预览（只读）→ 用户逐一勾选 → 二次确认 → 执行 → 结果 + 历史。
  * 安全判定全部由服务端完成；本组件不自行判断可否恢复，冲突文件默认不勾选。
@@ -25,7 +25,7 @@ import {
   toExecuteItems,
 } from '../../lib/taskRestore'
 import { ConfirmDialog } from '../ui/Dialog'
-import { Button } from '../ui/primitives'
+import { Button, EmptyState } from '../ui/primitives'
 import {
   AlertIcon,
   CheckIcon,
@@ -34,6 +34,7 @@ import {
   ClockIcon,
   RefreshIcon,
 } from '../ui/icons'
+import { BaseButton } from "../ui/BaseButton"
 
 const PAGE_SIZE = 120
 
@@ -88,7 +89,7 @@ export function RestoreResultRow({ result }: { result: RestoreFileResult }) {
   return (
     <li className={`task-restore__row task-restore__row--${ok ? 'restorable' : 'conflict'}`}>
       <div className="task-restore__row-main">
-        {ok ? <CheckIcon size={13} /> : <AlertIcon size={13} />}
+        {ok ? <CheckIcon size={12} /> : <AlertIcon size={12} />}
         <span className="task-restore__path" title={result.filePath}>
           {result.filePath}
         </span>
@@ -115,6 +116,7 @@ export function TaskRestorePanel({ taskId }: TaskRestorePanelProps) {
   const [loadingPreview, setLoadingPreview] = useState(false)
   const [executing, setExecuting] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [historyError, setHistoryError] = useState<string | null>(null)
   const [execution, setExecution] = useState<RestoreExecution | null>(null)
   const [history, setHistory] = useState<RestoreRecord[]>([])
   const [confirmOpen, setConfirmOpen] = useState(false)
@@ -132,11 +134,12 @@ export function TaskRestorePanel({ taskId }: TaskRestorePanelProps) {
   }, [taskId])
 
   const loadHistory = useCallback(async () => {
+    setHistoryError(null)
     try {
       setHistory(await ipc.taskRestoreHistory(taskId, PAGE_SIZE, null))
     } catch (e) {
-      // 历史加载失败不阻断恢复主流程。
-      setError(errorMessage(e))
+      // 历史加载失败不覆盖主流程错误，单独在历史区展示。
+      setHistoryError(errorMessage(e))
     }
   }, [taskId])
 
@@ -184,16 +187,17 @@ export function TaskRestorePanel({ taskId }: TaskRestorePanelProps) {
       const exec = await ipc.taskRestoreExecute(taskId, checkpointId, items)
       setExecution(exec)
       setConfirmOpen(false)
-      // 恢复后刷新预览与历史；文件已变化，旧预览不再有效。
+      // 文件已变化，旧预览不再有效；但必须保留执行结果明细，
+      // 不能调用会立刻 setExecution(null) 的 doPreview()。
+      setPreview(null)
       void loadHistory()
-      void doPreview()
     } catch (e) {
       setError(errorMessage(e))
       setConfirmOpen(false)
     } finally {
       setExecuting(false)
     }
-  }, [preview, selected, taskId, checkpointId, loadHistory, doPreview])
+  }, [preview, selected, taskId, checkpointId, loadHistory])
 
   const selectedCount = selected.size
   const confirmDescription = useMemo(
@@ -204,7 +208,7 @@ export function TaskRestorePanel({ taskId }: TaskRestorePanelProps) {
 
   return (
     <section className="task-restore">
-      <button
+      <BaseButton
         type="button"
         className="task-restore__toggle"
         onClick={() => setOpen((v) => !v)}
@@ -212,16 +216,16 @@ export function TaskRestorePanel({ taskId }: TaskRestorePanelProps) {
       >
         {open ? <ChevronDownIcon size={14} /> : <ChevronRightIcon size={14} />}
         <RefreshIcon size={14} />
-        安全恢复（B6）
+        安全恢复
         {history.length > 0 ? (
           <span className="task-restore__count">{history.length}</span>
         ) : null}
-      </button>
+      </BaseButton>
 
       {open ? (
         <div className="task-restore__body">
           <p className="task-restore__hint muted">
-            恢复基于三方 Hash 校验（A 快照 / B Agent 最近写入 / C 当前文件）。冲突文件默认跳过，绝不自动覆盖或删除快照外新增文件。
+            恢复基于三方 Hash 校验：A = 检查点快照，B = Agent 最近写入，C = 当前文件。冲突文件默认跳过，绝不自动覆盖或删除快照外新增文件。
           </p>
 
           <div className="task-restore__controls">
@@ -250,7 +254,7 @@ export function TaskRestorePanel({ taskId }: TaskRestorePanelProps) {
           </div>
 
           {error ? (
-            <div className="task-restore__error">
+            <div className="task-restore__error" role="alert">
               <AlertIcon size={14} /> {error}
             </div>
           ) : null}
@@ -270,6 +274,21 @@ export function TaskRestorePanel({ taskId }: TaskRestorePanelProps) {
                 <span className="task-restore__badge task-restore__badge--skip">
                   跳过 {preview.skippedCount}
                 </span>
+                <BaseButton
+                  type="button"
+                  className="task-restore__select-all"
+                  disabled={!preview.decisions.some(isSelectable)}
+                  onClick={() => {
+                    const selectable = preview.decisions.filter(isSelectable).map((d) => d.filePath)
+                    const allSelected = selectable.length > 0 && selectable.every((p) => selected.has(p))
+                    setSelected(new Set(allSelected ? [] : selectable))
+                  }}
+                >
+                  {preview.decisions.filter(isSelectable).length > 0
+                    && preview.decisions.filter(isSelectable).every((d) => selected.has(d.filePath))
+                    ? '取消全选'
+                    : '全选可恢复项'}
+                </BaseButton>
               </div>
               <p className="task-restore__note muted">{preview.note}</p>
               {preview.decisions.length > 0 ? (
@@ -284,9 +303,7 @@ export function TaskRestorePanel({ taskId }: TaskRestorePanelProps) {
                   ))}
                 </ul>
               ) : (
-                <div className="empty-state task-restore__empty">
-                  <div className="empty-state__desc">该检查点没有可预览的文件。</div>
-                </div>
+                <EmptyState compact className="task-restore__empty" title="该检查点没有可预览的文件" />
               )}
               <div className="task-restore__actions">
                 <Button
@@ -301,7 +318,7 @@ export function TaskRestorePanel({ taskId }: TaskRestorePanelProps) {
           ) : null}
 
           {executing ? (
-            <div className="task-restore__progress">正在执行恢复，请稍候…</div>
+            <div className="task-restore__progress" role="status">正在执行恢复，请稍候…</div>
           ) : null}
 
           {execution ? (
@@ -315,17 +332,28 @@ export function TaskRestorePanel({ taskId }: TaskRestorePanelProps) {
                   <RestoreResultRow key={r.filePath} result={r} />
                 ))}
               </ul>
+              <div className="task-restore__actions">
+                <Button variant="outline" onClick={() => void doPreview()} disabled={!checkpointId || loadingPreview}>
+                  {loadingPreview ? '分析中…' : '重新分析并生成新预览'}
+                </Button>
+              </div>
             </div>
           ) : null}
 
-          <button
+          <BaseButton
             type="button"
             className="task-restore__history-toggle"
+            aria-expanded={historyOpen}
             onClick={() => setHistoryOpen((v) => !v)}
           >
-            <ClockIcon size={13} />
+            <ClockIcon size={12} />
             恢复历史（{history.length}）
-          </button>
+          </BaseButton>
+          {historyError ? (
+            <div className="task-restore__error" role="alert">
+              <AlertIcon size={14} /> 恢复历史加载失败：{historyError}
+            </div>
+          ) : null}
           {historyOpen ? (
             history.length > 0 ? (
               <ul className="task-restore__list task-restore__history">
@@ -345,9 +373,7 @@ export function TaskRestorePanel({ taskId }: TaskRestorePanelProps) {
                 ))}
               </ul>
             ) : (
-              <div className="empty-state task-restore__empty">
-                <div className="empty-state__desc">还没有恢复记录。</div>
-              </div>
+              <EmptyState compact className="task-restore__empty" title="还没有恢复记录" />
             )
           ) : null}
         </div>

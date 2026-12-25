@@ -14,6 +14,7 @@ function info(version: string, latest: string): RuntimeInfo {
     sizeBytes: 0,
     note: '',
     canInstall: true,
+    installMethod: '',
   }
 }
 

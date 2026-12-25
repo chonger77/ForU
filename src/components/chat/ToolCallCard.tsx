@@ -2,9 +2,9 @@ import { useEffect, useRef, useState } from 'react'
 import type { ToolCallEntry } from '../../lib/types'
 import { toolCategoryLabel, toolCategoryOf, toolDisplayName } from '../../lib/agentTools'
 import { errorMessage, ipc } from '../../lib/ipc'
-import { useChatStore } from '../../stores/chat'
 import { useUiStore } from '../../stores/ui'
 import { ChevronRightIcon, SearchIcon, WrenchIcon } from '../ui/icons'
+import { BaseButton } from "../ui/BaseButton"
 
 interface SearchHit {
   title: string
@@ -335,16 +335,6 @@ export function ToolCallCard({ call }: { call: ToolCallEntry }) {
       : `${Math.max(1, Math.round(call.durationMs))}ms`
     : ''
 
-  // 单步撤销：写/改/删文件成功后可用备份恢复；新建文件则删除。
-  const canUndo =
-    !running &&
-    !failed &&
-    (call.name === 'write_file' || call.name === 'edit_file' || call.name === 'delete_file') &&
-    typeof result.path === 'string' &&
-    result.path.length > 0
-  const [undoBusy, setUndoBusy] = useState(false)
-  const [undone, setUndone] = useState(false)
-
   // 命令实时输出：结果到达前持续展示（取消时也保留已产出的部分日志）。
   const live = call.liveOutput
   const liveText = live
@@ -353,47 +343,29 @@ export function ToolCallCard({ call }: { call: ToolCallEntry }) {
         .join('\n')
     : ''
   const liveRef = useRef<HTMLPreElement | null>(null)
+  /** 用户上滑查看历史输出时暂停强拉滚底，滚回底部附近自动恢复跟随。 */
+  const liveStickRef = useRef(true)
   useEffect(() => {
     const node = liveRef.current
-    if (node) node.scrollTop = node.scrollHeight
+    if (node && liveStickRef.current) node.scrollTop = node.scrollHeight
   }, [liveText])
-
-  const undo = async () => {
-    const sessionId = useChatStore.getState().currentId
-    if (!sessionId || !result.path) return
-    setUndoBusy(true)
-    try {
-      const outcome = await ipc.agentUndoBatch(sessionId, [{
-        path: result.path,
-        backup: typeof result.backup === 'string' ? result.backup : null,
-        action: call.name === 'write_file' && result.action === 'created' ? 'created' : 'edited',
-      }])
-      if (outcome.errors.length > 0) {
-        useUiStore.getState().toast('error', outcome.errors[0])
-      } else {
-        setUndone(true)
-        useUiStore.getState().toast(
-          'success',
-          outcome.deleted > 0 ? '已删除这次新建的文件' : '已恢复这次修改前的文件内容',
-        )
-      }
-    } catch (error) {
-      useUiStore.getState().toast('error', `撤销失败：${errorMessage(error)}`)
-    } finally {
-      setUndoBusy(false)
-    }
+  const onLiveScroll = () => {
+    const node = liveRef.current
+    if (!node) return
+    liveStickRef.current = node.scrollHeight - node.scrollTop - node.clientHeight <= 24
   }
 
   return (
     <div className={`tool-card tool-card--agent tool-card--cat-${category}${failed ? ' tool-card--error' : ''}${running ? ' tool-card--running' : ''}`}>
-      <button
+      <BaseButton
         type="button"
         className="tool-card__head"
-        aria-expanded={expanded}
+        disabled={!hasBody}
+        aria-expanded={hasBody ? expanded : undefined}
         onClick={() => hasBody && setExpanded((v) => !v)}
       >
         <span className={`tool-card__icon${running ? ' tool-card__icon--spin' : ''}`}>
-          {hits ? <SearchIcon size={13} /> : <WrenchIcon size={13} />}
+          {hits ? <SearchIcon size={12} /> : <WrenchIcon size={12} />}
         </span>
         <span className="tool-card__label">{label}</span>
         {categoryText ? <span className="tool-card__kind" title={`操作类别：${toolCategoryLabel(category)}`}>{categoryText}</span> : null}
@@ -418,26 +390,12 @@ export function ToolCallCard({ call }: { call: ToolCallEntry }) {
             className={`tool-card__chevron${expanded ? ' spin-180' : ''}`}
           />
         ) : null}
-      </button>
+      </BaseButton>
 
       {liveText ? (
-        <pre className="tool-card__live" ref={liveRef}>
+        <pre className="tool-card__live" ref={liveRef} onScroll={onLiveScroll}>
           {liveText}
         </pre>
-      ) : null}
-
-      {canUndo || undone ? (
-        <div className="tool-card__actions">
-          <button
-            type="button"
-            className="tool-card__undo"
-            disabled={undoBusy || undone}
-            onClick={() => void undo()}
-            title={undone ? '这次修改已撤销' : '用操作前的备份恢复这个文件'}
-          >
-            {undone ? '已撤销' : undoBusy ? '撤销中…' : '撤销'}
-          </button>
-        </div>
       ) : null}
 
       {!expanded && result.error ? (

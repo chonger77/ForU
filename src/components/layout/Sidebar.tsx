@@ -3,9 +3,10 @@ import { useVirtualizer } from '@tanstack/react-virtual'
 import { save } from '@tauri-apps/plugin-dialog'
 import { errorMessage, ipc, startWindowDrag } from '../../lib/ipc'
 import { timeAgo } from '../../lib/utils'
+import { createNewSession } from '../../lib/newSession'
 import { useChatStore } from '../../stores/chat'
 import { useModelsStore } from '../../stores/models'
-import { useUiStore } from '../../stores/ui'
+import { pushEscHandler, useUiStore } from '../../stores/ui'
 import {
   ActivityIcon,
   BoxIcon,
@@ -33,6 +34,7 @@ import { AnimatedBadge } from '../../motion'
 import { ConfirmDialog, Dialog } from '../ui/Dialog'
 import { SessionContextMenu } from './SessionContextMenu'
 import { Tooltip } from '../ui/Tooltip'
+import { BaseButton } from "../ui/BaseButton"
 
 /** 最近会话默认只展示前 N 条，其余折叠在「查看更多」里。 */
 const RECENT_LIMIT = 8
@@ -43,7 +45,7 @@ const GROUP_PREVIEW = 6
 const estimateRowSize = () => 36
 
 /** 底部 Dock 六个图标统一描边与尺寸，避免不同图标视觉密度忽轻忽重。 */
-const DOCK_ICON = { size: 17, strokeWidth: 1.6 } as const
+const DOCK_ICON = { size: 16, strokeWidth: 1.6 } as const
 
 type Session = ReturnType<typeof useChatStore.getState>['sessions'][number]
 
@@ -56,7 +58,7 @@ type Session = ReturnType<typeof useChatStore.getState>['sessions'][number]
  *   → 新对话（主按钮，整行）
  *   → 搜索（整行，常驻）
  *   → 批量操作条（仅多选态出现）
- *   → 最近 / 分组 两个分区
+ *   → 普通对话 / 分组 两个分区
  *   → 底部 6 图标 Dock
  *
  * 分组父行 hover 直接给「在此新建对话」按钮，其余操作收进 ⋯ 菜单。
@@ -74,26 +76,32 @@ export function Sidebar({
   const folderTags = useChatStore((s) => s.folderTags)
   const currentId = useChatStore((s) => s.currentId)
   const selectSession = useChatStore((s) => s.selectSession)
-  const createSession = useChatStore((s) => s.createSession)
   const forkSession = useChatStore((s) => s.forkSession)
   const renameSession = useChatStore((s) => s.renameSession)
   const deleteSession = useChatStore((s) => s.deleteSession)
   const deleteSessions = useChatStore((s) => s.deleteSessions)
   const loadSessions = useChatStore((s) => s.loadSessions)
+  const loadMoreSessions = useChatStore((s) => s.loadMoreSessions)
+  const sessionsHasMore = useChatStore((s) => s.sessionsHasMore)
   const tagSessionFolder = useChatStore((s) => s.tagSessionFolder)
   const untagSessionFolder = useChatStore((s) => s.untagSessionFolder)
   const renameFolder = useChatStore((s) => s.renameFolder)
   const deleteFolder = useChatStore((s) => s.deleteFolder)
-  const setPendingFolderTag = useChatStore((s) => s.setPendingFolderTag)
 
   const setSidebarHover = useUiStore((s) => s.setSidebarHover)
+  const sidebarOpen = useUiStore((s) => s.sidebarOpen)
   const toggleSidebar = useUiStore((s) => s.toggleSidebar)
   const setView = useUiStore((s) => s.setView)
   const view = useUiStore((s) => s.view)
   const toast = useUiStore((s) => s.toast)
   const searchFocusTick = useUiStore((s) => s.searchFocusTick)
   const selectMode = useUiStore((s) => s.selectMode)
-  const setSelectMode = useUiStore((s) => s.setSelectMode)
+  const selectedSessionIds = useUiStore((s) => s.selectedSessionIds)
+  const enterSelectMode = useUiStore((s) => s.enterSelectMode)
+  const exitSelectMode = useUiStore((s) => s.exitSelectMode)
+  const toggleSessionSelected = useUiStore((s) => s.toggleSessionSelected)
+  // 保留 Set 视图便于 O(1) 查表；唯一数据源仍是 ui store。
+  const selected = new Set(selectedSessionIds)
   // 底部 Dock 角标：进行中的下载数与引擎异常状态。
   const activeDownloads = useModelsStore((s) => {
     let n = 0
@@ -117,15 +125,33 @@ export function Sidebar({
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(() => new Set())
   /** 文件夹级操作：更多菜单、增删改、以及「加载更多」的展开状态。 */
   const [groupMenu, setGroupMenu] = useState<string | null>(null)
+  const [pendingDissolveGroup, setPendingDissolveGroup] = useState<string | null>(null)
   const [renaming, setRenaming] = useState<string | null>(null)
   const [renameDraft, setRenameDraft] = useState('')
   const [showAllGroups, setShowAllGroups] = useState<Set<string>>(() => new Set())
-  /** 「最近」标题行右侧直接放多选 / 排序两个图标，点击即生效，不再经过弹框。 */
+  /** 「普通对话」标题行右侧直接放多选 / 排序两个图标，点击即生效，不再经过弹框。 */
   const [asc, setAsc] = useState(false)
   const [renameId, setRenameId] = useState<string | null>(null)
   const [renameText, setRenameText] = useState('')
+  const [renameBusy, setRenameBusy] = useState(false)
+  const [renameError, setRenameError] = useState('')
+
+  const submitRename = async () => {
+    if (!renameId || renameBusy) return
+    const title = renameText.trim()
+    if (!title) { setRenameError('标题不能为空'); return }
+    setRenameBusy(true)
+    setRenameError('')
+    try {
+      await renameSession(renameId, title)
+      setRenameId(null)
+    } catch (error) {
+      setRenameError(`重命名失败：${errorMessage(error)}`)
+    } finally {
+      setRenameBusy(false)
+    }
+  }
   const [deleteId, setDeleteId] = useState<string | null>(null)
-  const [selected, setSelected] = useState<Set<string>>(new Set())
   const [batchDeleteOpen, setBatchDeleteOpen] = useState(false)
   // 会话操作菜单：右击会话行或点「⋯」都会打开同一份菜单。
   const [menu, setMenu] = useState<{ session: Session; at: { x: number; y: number } | null } | null>(null)
@@ -136,6 +162,21 @@ export function Sidebar({
     setSearchOpen(true)
     window.setTimeout(() => searchRef.current?.focus(), 0)
   }, [searchFocusTick])
+
+  // 分组 ⋯ 菜单：外部点击或 Esc 关闭，避免菜单悬空不消失。
+  useEffect(() => {
+    if (!groupMenu) return
+    const onDown = (event: MouseEvent) => {
+      if (event.target instanceof Element && event.target.closest('.rail-menu, .rail-group__actions')) return
+      setGroupMenu(null)
+    }
+    window.addEventListener('mousedown', onDown)
+    const popEsc = pushEscHandler(() => { setGroupMenu(null); return true })
+    return () => {
+      window.removeEventListener('mousedown', onDown)
+      popEsc()
+    }
+  }, [groupMenu])
 
   // 搜索交给后端 FTS：本地只保留最近 300 条，第 301 条之后的会话必须靠后端检索。
   useEffect(() => {
@@ -181,7 +222,7 @@ export function Sidebar({
   }, [ordered])
 
   const displayOrdered = query ? ordered : clustered
-  // 已归入分组的会话不再出现在「最近」：同一条会话双重占位是列表噪音的主因。
+  // 已归入分组的会话不再出现在「普通对话」：同一条会话双重占位是列表噪音的主因。
   const ungrouped = useMemo(
     () => displayOrdered.filter((session) => !folderTags[session.id]),
     [displayOrdered, folderTags],
@@ -222,13 +263,23 @@ export function Sidebar({
     getItemKey,
   })
 
-  /** 收起态下点击任意条目：执行动作后立即收起悬浮侧栏。 */
+  /** 收起态下点击任意条目：动作成功（未被离开守卫拦截）才收起悬浮侧栏。 */
   const dismiss = () => { if (flyout) setSidebarHover(false) }
-  const navigate = <T extends () => void>(action: T) => { action(); dismiss() }
+  const navigate = <T extends () => boolean | void>(action: T) => {
+    const ok = action() !== false
+    if (ok) dismiss()
+    return ok
+  }
 
   // 点击历史会话必须切回对话视图，否则停留在模型/设置/诊断页。
-  const pickSession = (id: string) => navigate(() => { setView('chat'); void selectSession(id) })
-  const startNew = () => navigate(() => { setView('chat'); void createSession() })
+  const pickSession = (id: string) => navigate(() => {
+    if (!setView('chat')) return false
+    void selectSession(id)
+  })
+  const startNew = () => navigate(() => {
+    if (!setView('chat')) return false
+    void createNewSession()
+  })
 
   const toggleGroup = (name: string) => setExpandedGroups((prev) => {
     const next = new Set(prev)
@@ -246,10 +297,9 @@ export function Sidebar({
   const newChatInGroup = async (name: string) => {
     setGroupMenu(null)
     setExpandedGroups((prev) => new Set(prev).add(name))
-    setPendingFolderTag(name)
-    navigate(() => { setView('chat') })
-    const id = await createSession()
-    if (id) tagSessionFolder(id, name)
+    if (!navigate(() => setView('chat'))) return
+    // 分组标签以用户点击的分组为准，不被目录名自动标签覆盖。
+    await createNewSession({ groupName: name })
   }
 
   const startRename = (name: string) => {
@@ -263,17 +313,6 @@ export function Sidebar({
     const next = renameDraft.trim()
     setRenaming(null)
     if (next && next !== from) renameFolder(from, next)
-  }
-
-  const exitSelectMode = () => { setSelectMode(false); setSelected(new Set()) }
-
-  const toggleSelected = (id: string) => {
-    setSelected((prev) => {
-      const next = new Set(prev)
-      if (next.has(id)) next.delete(id)
-      else next.add(id)
-      return next
-    })
   }
 
   const exportOne = async (id: string) => {
@@ -292,6 +331,25 @@ export function Sidebar({
     }
   }
 
+  const exportSelected = async () => {
+    const ids = [...selected]
+    if (ids.length === 0) return
+    try {
+      const target = await save({
+        defaultPath: `ForU-对话导出-${ids.length}个.md`,
+        filters: [{ name: 'Markdown', extensions: ['md'] }],
+      })
+      if (!target) return
+      const exported = await ipc.exportSessionsBatchSave(ids, target)
+      toast(exported === ids.length ? 'success' : 'info',
+        exported === ids.length
+          ? `已将 ${exported} 个对话合并导出到单个文件`
+          : `已导出 ${exported}/${ids.length} 个对话，部分会话读取失败`)
+    } catch (error) {
+      toast('error', `批量导出失败：${errorMessage(error)}`)
+    }
+  }
+
   const openRename = (id: string, title: string) => { setRenameId(id); setRenameText(title) }
 
   const renderSession = (session: Session, nested = false) => (
@@ -300,39 +358,35 @@ export function Sidebar({
       className={`rail-item${session.id === currentId ? ' rail-item--active' : ''}${
         selectMode && selected.has(session.id) ? ' rail-item--selected' : ''
       }${nested ? ' rail-item--nested' : ''}`}
-      role="button"
-      tabIndex={0}
-      aria-current={session.id === currentId ? 'true' : undefined}
-      aria-pressed={selectMode ? selected.has(session.id) : undefined}
-      title={`${session.title}${session.lastMessage ? ` — ${session.lastMessage}` : ''}`}
-      onClick={() => { if (selectMode) toggleSelected(session.id); else pickSession(session.id) }}
       onContextMenu={(event) => {
         if (selectMode) return
         event.preventDefault()
         menuAnchorRef.current = event.currentTarget
         setMenu({ session, at: { x: event.clientX, y: event.clientY } })
       }}
-      onKeyDown={(event) => {
-        if (event.target instanceof HTMLElement && event.target.closest('button, input, textarea, select, a')) return
-        if (event.key === 'Enter' || event.key === ' ') {
-          event.preventDefault()
-          if (selectMode) toggleSelected(session.id)
-          else pickSession(session.id)
-        }
-      }}
     >
-      {selectMode ? (
-        <span className={`checkbox${selected.has(session.id) ? ' checkbox--checked' : ''}`}>
-          {selected.has(session.id) ? <CheckIcon size={11} /> : null}
-        </span>
-      ) : null}
-      {session.parentSessionId ? <BranchIcon size={12} className="rail-item__branch" /> : null}
-      <span className="rail-item__title">{session.title}</span>
-      {/* 时间与「⋯」共用右侧同一个位置：悬浮时时间淡出、按钮淡入。 */}
+      <BaseButton
+        type="button"
+        className="rail-item__main"
+        aria-current={session.id === currentId ? 'true' : undefined}
+        aria-pressed={selectMode ? selected.has(session.id) : undefined}
+        title={`${session.title}${session.lastMessage ? ` — ${session.lastMessage}` : ''}`}
+        onClick={() => { if (selectMode) toggleSessionSelected(session.id); else pickSession(session.id) }}
+      >
+        {selectMode ? (
+          <span className={`checkbox${selected.has(session.id) ? ' checkbox--checked' : ''}`}>
+            {selected.has(session.id) ? <CheckIcon size={12} /> : null}
+          </span>
+        ) : null}
+        {session.parentSessionId ? <BranchIcon size={12} className="rail-item__branch" /> : null}
+        <span className="rail-item__title">{session.title}</span>
+      </BaseButton>
+      {/* 时间与「⋯」共用右侧同一个位置：悬浮时时间淡出、按钮淡入；
+          「⋯」是主按钮的兄弟控件，不再产生嵌套 button。 */}
       <span className="rail-item__tail">
         <span className="rail-item__time">{timeAgo(session.updatedAt)}</span>
         {!selectMode ? (
-          <button
+          <BaseButton
             type="button"
             className="rail-item__more"
             aria-label={`${session.title} 的更多操作`}
@@ -343,8 +397,8 @@ export function Sidebar({
               setMenu({ session, at: null })
             }}
           >
-            <MoreIcon size={13} />
-          </button>
+            <MoreIcon size={12} />
+          </BaseButton>
         ) : null}
       </span>
     </div>
@@ -354,18 +408,18 @@ export function Sidebar({
     <aside
       className={`rail${flyout ? ' rail--flyout' : ''}${closing ? ' rail--closing' : ''}`}
       onAnimationEnd={(event) => {
-        if (closing && event.animationName.includes('v10-fly-out')) onExitEnd?.()
+        if (closing && event.animationName.includes('fly-out')) onExitEnd?.()
       }}
     >
-      <div className="rail__chrome" data-tauri-drag-region onMouseDown={startWindowDrag}>
-        <span className="rail__chrome-drag" aria-hidden />
+      <div className="rail__chrome" data-tauri-drag-region>
+        {/* 搜索与收起/展开按钮同在顶栏左端一组，收起态展开按钮也在同一区域。 */}
         {/* 搜索：平时是图标，点开后在原位向左展开成输入框，不另起一行。 */}
         <div className={`rail__searchbox${searchOpen ? ' rail__searchbox--open' : ''}${flyout ? ' rail__searchbox--flyout' : ''}`}>
           {searchOpen ? (
             <span className="rail__searchbox-icon" aria-hidden><SearchIcon size={16} /></span>
           ) : (
             <Tooltip label="搜索会话（⌘K）">
-              <button
+              <BaseButton
                 type="button"
                 className="rail__searchbox-icon"
                 aria-label="搜索会话"
@@ -375,7 +429,7 @@ export function Sidebar({
                 }}
               >
                 <SearchIcon size={16} />
-              </button>
+              </BaseButton>
             </Tooltip>
           )}
           {searchOpen ? (
@@ -389,19 +443,20 @@ export function Sidebar({
                 onChange={(event) => setQuery(event.target.value)}
                 onKeyDown={(event) => { if (event.key === 'Escape') closeSearch() }}
               />
-              <button type="button" className="rail__searchbox-clear" aria-label="关闭搜索" onClick={closeSearch}>
+              <BaseButton type="button" className="rail__searchbox-clear" aria-label="关闭搜索" onClick={closeSearch}>
                 <XIcon size={12} />
-              </button>
+              </BaseButton>
             </>
           ) : null}
         </div>
         {!flyout ? (
           <Tooltip label="收起侧栏（⌘B）">
-            <IconButton label="收起侧栏" className="rail__chrome-btn" onClick={toggleSidebar}>
+            <IconButton label="收起侧栏" aria-expanded={sidebarOpen} className="rail__chrome-btn" onClick={toggleSidebar}>
               <PanelLeftIcon size={16} />
             </IconButton>
           </Tooltip>
         ) : null}
+        <span className="rail__chrome-drag" aria-hidden />
       </div>
 
       {/* 品牌行：红绿灯下方、新对话上方，图标与名称同属一条拖拽区。 */}
@@ -414,11 +469,11 @@ export function Sidebar({
 
       {/* 主操作区：新对话独占一行。 */}
       <div className="rail__actions">
-        <button type="button" className="rail__new" onClick={startNew}>
-          <ChatPlusIcon size={15} />
+        <BaseButton type="button" className="rail__new" onClick={startNew}>
+          <ChatPlusIcon size={14} />
           <span>新对话</span>
           <kbd>⌘N</kbd>
-        </button>
+        </BaseButton>
       </div>
 
       {/* 批量操作条：只在多选态出现，独占一行，替代把控件塞回标题行的做法。 */}
@@ -430,9 +485,9 @@ export function Sidebar({
             <IconButton
               label="导出所选"
               disabled={selected.size === 0}
-              onClick={() => { void (async () => { for (const id of selected) await exportOne(id) })() }}
+              onClick={() => void exportSelected()}
             >
-              <DownloadIcon size={13} />
+              <DownloadIcon size={12} />
             </IconButton>
           </Tooltip>
           <Tooltip label="删除所选">
@@ -442,7 +497,7 @@ export function Sidebar({
           </Tooltip>
           <Tooltip label="退出多选">
             <IconButton label="退出多选" onClick={exitSelectMode}>
-              <XIcon size={13} />
+              <XIcon size={12} />
             </IconButton>
           </Tooltip>
         </div>
@@ -451,28 +506,28 @@ export function Sidebar({
       <div className="rail__scroll">
         <section className="rail-section">
           <div className="rail-section__head">
-            <button
+            <BaseButton
               type="button"
               className="rail-section__toggle"
               aria-expanded={recentOpen}
               onClick={() => setRecentOpen((v) => !v)}
             >
               <ChevronDownIcon size={12} className={`rail-section__chevron${recentOpen ? '' : ' is-collapsed'}`} />
-              <span className="rail-section__title">最近</span>
-            </button>
+              <span className="rail-section__title">普通对话</span>
+            </BaseButton>
             <div className="rail-section__actions">
               <Tooltip label="多选会话">
-                <button
+                <BaseButton
                   type="button"
                   className="rail-icon-btn"
                   aria-label="多选会话"
-                  onClick={() => { setSelectMode(true); setSelected(new Set()) }}
+                  onClick={enterSelectMode}
                 >
                   <MultiSelectIcon size={14} />
-                </button>
+                </BaseButton>
               </Tooltip>
               <Tooltip label={asc ? '排序：最早在前，点击改为最新在前' : '排序：最新在前，点击改为最早在前'}>
-                <button
+                <BaseButton
                   type="button"
                   className="rail-icon-btn"
                   aria-label="切换会话排序"
@@ -480,7 +535,7 @@ export function Sidebar({
                   onClick={() => setAsc((v) => !v)}
                 >
                   <SortIcon size={14} />
-                </button>
+                </BaseButton>
               </Tooltip>
             </div>
           </div>
@@ -507,12 +562,18 @@ export function Sidebar({
                 rows.map((row) => <div key={row.session.id}>{renderSession(row.session)}</div>)
               )}
               {hiddenCount > 0 ? (
-                <button type="button" className="rail-more" onClick={() => setShowAllRecent(true)}>
+                <BaseButton type="button" className="rail-more" onClick={() => setShowAllRecent(true)}>
                   查看更多（{hiddenCount}）
-                </button>
+                </BaseButton>
               ) : null}
               {showAllRecent && !query && ungrouped.length > RECENT_LIMIT ? (
-                <button type="button" className="rail-more" onClick={() => setShowAllRecent(false)}>收起</button>
+                <BaseButton type="button" className="rail-more" onClick={() => setShowAllRecent(false)}>收起</BaseButton>
+              ) : null}
+              {/* 首屏已加载的 300 条之外还有更多会话时，翻页拉取，避免 300 条硬截断。 */}
+              {sessionsHasMore ? (
+                <BaseButton type="button" className="rail-more" onClick={() => void loadMoreSessions()}>
+                  加载更多会话
+                </BaseButton>
               ) : null}
             </div>
           ) : null}
@@ -545,7 +606,7 @@ export function Sidebar({
                         }}
                       />
                     ) : (
-                      <button
+                      <BaseButton
                         type="button"
                         className="rail-group__toggle"
                         title={group.name}
@@ -559,45 +620,47 @@ export function Sidebar({
                         />
                         <FolderIcon size={14} className="rail-group__icon" />
                         <span className="rail-group__name">{group.name}</span>
-                      </button>
+                      </BaseButton>
                     )}
 
                     {/* 父行直接给「在此新建对话」，其余次级操作收进 ⋯ 菜单。 */}
                     <div className="rail-group__actions">
-                      <button
+                      <BaseButton
                         type="button"
                         className="rail-icon-btn"
                         aria-label={`在 ${group.name} 中新建对话`}
                         title="在此新建对话"
                         onClick={() => void newChatInGroup(group.name)}
                       >
-                        <PlusIcon size={13} />
-                      </button>
-                      <button
+                        <PlusIcon size={12} />
+                      </BaseButton>
+                      <BaseButton
                         type="button"
                         className="rail-icon-btn"
                         aria-label={`${group.name} 的更多操作`}
+                        aria-haspopup="menu"
+                        aria-expanded={groupMenu === group.name}
                         title="更多操作"
                         onClick={() => setGroupMenu(groupMenu === group.name ? null : group.name)}
                       >
-                        <MoreIcon size={13} />
-                      </button>
+                        <MoreIcon size={12} />
+                      </BaseButton>
                     </div>
                   </div>
 
                   {groupMenu === group.name ? (
                     <div className="rail-menu" role="menu">
-                      <button type="button" role="menuitem" onClick={() => startRename(group.name)}>
+                      <BaseButton type="button" role="menuitem" onClick={() => startRename(group.name)}>
                         重命名分组
-                      </button>
-                      <button
+                      </BaseButton>
+                      <BaseButton
                         type="button"
                         role="menuitem"
                         className="rail-menu__danger"
-                        onClick={() => { deleteFolder(group.name); setGroupMenu(null) }}
+                        onClick={() => { setPendingDissolveGroup(group.name); setGroupMenu(null) }}
                       >
                         解散分组
-                      </button>
+                      </BaseButton>
                     </div>
                   ) : null}
 
@@ -606,13 +669,13 @@ export function Sidebar({
                     <div className="rail-group__children">
                       {(showAllGroups.has(group.name) ? group.items : group.items.slice(0, GROUP_PREVIEW)).map((session) => renderSession(session, true))}
                       {group.items.length > GROUP_PREVIEW && !showAllGroups.has(group.name) ? (
-                        <button
+                        <BaseButton
                           type="button"
                           className="rail-more"
                           onClick={() => setShowAllGroups((prev) => new Set(prev).add(group.name))}
                         >
                           加载更多（{group.items.length - GROUP_PREVIEW}）
-                        </button>
+                        </BaseButton>
                       ) : null}
                     </div>
                   ) : null}
@@ -628,7 +691,7 @@ export function Sidebar({
         <Tooltip label={dockTaskCounts.approval > 0
           ? `Agent 任务 · ${dockTaskCounts.approval} 项待审批`
           : dockTaskCounts.running > 0 ? `Agent 任务 · ${dockTaskCounts.running} 项执行中` : 'Agent 任务'}>
-          <button
+          <BaseButton
             type="button"
             className={`rail-dock__btn${view === 'tasks' ? ' rail-dock__btn--active' : ''}`}
             aria-label="Agent 任务"
@@ -645,10 +708,10 @@ export function Sidebar({
                 {dockTaskCounts.running > 9 ? '9+' : dockTaskCounts.running}
               </AnimatedBadge>
             ) : null}
-          </button>
+          </BaseButton>
         </Tooltip>
         <Tooltip label={activeDownloads > 0 ? `模型库 · ${activeDownloads} 项下载中` : '模型库'}>
-          <button
+          <BaseButton
             type="button"
             className={`rail-dock__btn${view === 'models' ? ' rail-dock__btn--active' : ''}`}
             aria-label="模型库"
@@ -657,10 +720,10 @@ export function Sidebar({
           >
             <BoxIcon {...DOCK_ICON} />
             {activeDownloads > 0 ? <AnimatedBadge value={activeDownloads} className="rail-dock__badge">{activeDownloads > 9 ? '9+' : activeDownloads}</AnimatedBadge> : null}
-          </button>
+          </BaseButton>
         </Tooltip>
         <Tooltip label={engineState === 'error' || dockHealth.runtimes ? '运行时中心 · 有异常待处理' : '运行时中心'}>
-          <button
+          <BaseButton
             type="button"
             className={`rail-dock__btn${view === 'runtimes' ? ' rail-dock__btn--active' : ''}`}
             aria-label="运行时中心"
@@ -669,10 +732,10 @@ export function Sidebar({
           >
             <WrenchIcon {...DOCK_ICON} />
             {engineState === 'error' || dockHealth.runtimes ? <span className="rail-dock__dot" aria-hidden /> : null}
-          </button>
+          </BaseButton>
         </Tooltip>
         <Tooltip label={dockHealth.mirrors ? '网络与换源 · 有异常待处理' : '网络与换源'}>
-          <button
+          <BaseButton
             type="button"
             className={`rail-dock__btn${view === 'mirrors' ? ' rail-dock__btn--active' : ''}`}
             aria-label="网络与换源"
@@ -681,13 +744,13 @@ export function Sidebar({
           >
             <GlobeIcon {...DOCK_ICON} />
             {dockHealth.mirrors ? <span className="rail-dock__dot" aria-hidden /> : null}
-          </button>
+          </BaseButton>
         </Tooltip>
 
         <span className="rail-dock__divider" aria-hidden />
 
         <Tooltip label={dockHealth.diagnostics ? '诊断中心 · 有新问题' : '诊断中心'}>
-          <button
+          <BaseButton
             type="button"
             className={`rail-dock__btn${view === 'diagnostics' ? ' rail-dock__btn--active' : ''}`}
             aria-label="诊断中心"
@@ -696,10 +759,10 @@ export function Sidebar({
           >
             <ActivityIcon {...DOCK_ICON} />
             {dockHealth.diagnostics ? <span className="rail-dock__dot" aria-hidden /> : null}
-          </button>
+          </BaseButton>
         </Tooltip>
         <Tooltip label="偏好设置（⌘,）">
-          <button
+          <BaseButton
             type="button"
             className={`rail-dock__btn${view === 'settings' ? ' rail-dock__btn--active' : ''}`}
             aria-label="偏好设置"
@@ -707,31 +770,47 @@ export function Sidebar({
             onClick={() => navigate(() => setView('settings'))}
           >
             <SettingsIcon {...DOCK_ICON} />
-          </button>
+          </BaseButton>
         </Tooltip>
       </nav>
 
       <Dialog
         open={renameId !== null}
-        onOpenChange={(open) => { if (!open) setRenameId(null) }}
+        onOpenChange={(open) => { if (!open) { setRenameId(null); setRenameError('') } }}
         title="重命名会话"
         footer={
           <>
-            <Button variant="ghost" onClick={() => setRenameId(null)}>取消</Button>
-            <Button variant="primary" onClick={() => { if (renameId) void renameSession(renameId, renameText); setRenameId(null) }}>保存</Button>
+            <Button variant="ghost" disabled={renameBusy} onClick={() => { setRenameId(null); setRenameError('') }}>取消</Button>
+            <Button variant="primary" loading={renameBusy} onClick={() => void submitRename()}>保存</Button>
           </>
         }
       >
         <input
           className="input"
+          aria-label="会话标题"
           value={renameText}
           autoFocus
-          onChange={(event) => setRenameText(event.target.value)}
+          onChange={(event) => { setRenameText(event.target.value); setRenameError('') }}
           onKeyDown={(event) => {
-            if (event.key === 'Enter' && renameId) { void renameSession(renameId, renameText); setRenameId(null) }
+            if (event.key === 'Enter') { event.preventDefault(); void submitRename() }
           }}
         />
+        {renameError ? <div className="field-error">{renameError}</div> : null}
       </Dialog>
+
+      <ConfirmDialog
+        open={pendingDissolveGroup !== null}
+        onOpenChange={(open) => { if (!open) setPendingDissolveGroup(null) }}
+        title="解散分组？"
+        description={`将移除「${pendingDissolveGroup ?? ''}」分组标签，组内对话会保留在「普通对话」列表中，不会删除。`}
+        confirmText="解散分组"
+        destructive={false}
+        tone="warning"
+        onConfirm={async () => {
+          if (pendingDissolveGroup) deleteFolder(pendingDissolveGroup)
+          setPendingDissolveGroup(null)
+        }}
+      />
 
       <ConfirmDialog
         open={deleteId !== null}
@@ -739,7 +818,7 @@ export function Sidebar({
         title="删除会话"
         description="会话及其消息会从本机数据库中移除，该操作不可撤销。"
         confirmText="删除"
-        onConfirm={() => { if (deleteId) void deleteSession(deleteId) }}
+        onConfirm={async () => { if (deleteId) await deleteSession(deleteId) }}
       />
 
       <ConfirmDialog
@@ -748,8 +827,10 @@ export function Sidebar({
         title="批量删除会话"
         description={`将删除所选的 ${selected.size} 个会话及其全部消息，该操作不可撤销。`}
         confirmText={`删除 ${selected.size} 个`}
-        onConfirm={() => {
-          void deleteSessions([...selected]).then(() => { setBatchDeleteOpen(false); exitSelectMode() })
+        onConfirm={async () => {
+          await deleteSessions([...selected])
+          setBatchDeleteOpen(false)
+          exitSelectMode()
         }}
       />
 

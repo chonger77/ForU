@@ -7,6 +7,15 @@
     <link rel="apple-touch-icon" href="/favicon.png" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>ForU</title>
+    <script>
+      // 首屏主题初始化：React 挂载前先按偏好设 data-theme，避免浅色用户闪一下深色。
+      try {
+        var pref = localStorage.getItem('foru-theme') || localStorage.getItem('local-llm-theme')
+        var resolved = pref === 'dark' ? 'dark' : pref === 'light' ? 'light'
+          : window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
+        document.documentElement.setAttribute('data-theme', resolved)
+      } catch (e) { /* 忽略 */ }
+    </script>
   </head>
   <body>
     <div id="root"></div>

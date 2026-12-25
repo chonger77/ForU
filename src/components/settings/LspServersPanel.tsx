@@ -4,6 +4,8 @@ import type { LspServerConfig, LspServerStatus } from '../../lib/types'
 import { AlertIcon, CheckIcon, PlusIcon, RefreshIcon, TrashIcon, WrenchIcon } from '../ui/icons'
 import { Badge, Button, Field } from '../ui/primitives'
 import { Switch } from '../ui/Switch'
+import { ConfirmDialog } from '../ui/Dialog'
+import { useUiStore } from '../../stores/ui'
 
 function parseArgs(raw: string): string[] {
   const out: string[] = []
@@ -33,6 +35,7 @@ export function LspServersPanel() {
   const [statuses, setStatuses] = useState<LspServerStatus[]>([])
   const [draft, setDraft] = useState(EMPTY_DRAFT)
   const [busy, setBusy] = useState(false)
+  const [pendingDelete, setPendingDelete] = useState<string | null>(null)
   const [error, setError] = useState('')
 
   const load = useCallback(async () => {
@@ -49,20 +52,24 @@ export function LspServersPanel() {
     queueMicrotask(() => { void load() })
   }, [load])
 
-  const persist = async (next: LspServerConfig[]) => {
+  const persist = async (next: LspServerConfig[]): Promise<boolean> => {
     setBusy(true)
     setError('')
     try {
       setStatuses(await ipc.lspSaveServers(next))
       setServers(next)
+      return true
     } catch (cause) {
       setError(errorMessage(cause))
+      return false
     } finally {
       setBusy(false)
     }
   }
 
-  const addServer = () => {
+  const toast = useUiStore((s) => s.toast)
+
+  const addServer = async () => {
     const name = draft.name.trim()
     const command = draft.command.trim()
     const languages = draft.languageIds.split(/[,\s，]+/).map((item) => item.trim()).filter(Boolean)
@@ -74,11 +81,15 @@ export function LspServersPanel() {
       setError(`服务器「${name}」已存在，请先删除再重新添加。`)
       return
     }
-    void persist([
+    const ok = await persist([
       ...servers,
       { name, languageIds: languages, command, args: parseArgs(draft.args), enabled: true },
     ])
-    setDraft(EMPTY_DRAFT)
+    // 保存失败时保留用户填写的草稿，避免输入内容凭空丢失。
+    if (ok) {
+      setDraft(EMPTY_DRAFT)
+      toast('success', `已添加 LSP 服务器「${name}」`)
+    }
   }
 
   const refresh = async () => {
@@ -98,7 +109,7 @@ export function LspServersPanel() {
   return (
     <div className="mcp-panel">
       <div className="settings-inline-note">
-        <WrenchIcon size={15} />
+        <WrenchIcon size={14} />
         <span>
           LSP 让「跳转定义 / 查引用 / 看类型 / 实时错误」从文本猜测变成语义级结果。
           语言服务器需本机自行安装（如 rust-analyzer、pyright、gopls、typescript-language-server）；
@@ -146,7 +157,7 @@ export function LspServersPanel() {
                       size="sm"
                       aria-label={`删除 ${server.name}`}
                       disabled={busy}
-                      onClick={() => void persist(servers.filter((item) => item.name !== server.name))}
+                      onClick={() => setPendingDelete(server.name)}
                     >
                       <TrashIcon size={14} />
                     </Button>
@@ -205,7 +216,7 @@ export function LspServersPanel() {
           />
         </Field>
         <div className="mcp-panel__buttons">
-          <Button variant="outline" size="sm" disabled={busy} onClick={addServer}>
+          <Button variant="outline" size="sm" disabled={busy} onClick={() => void addServer()}>
             <PlusIcon size={14} />添加服务器
           </Button>
           <Button variant="ghost" size="sm" disabled={busy} onClick={() => void refresh()}>
@@ -215,6 +226,19 @@ export function LspServersPanel() {
       </div>
 
       {error ? <div className="mcp-panel__error"><AlertIcon size={14} />{error}</div> : null}
+
+      <ConfirmDialog
+        open={pendingDelete !== null}
+        onOpenChange={(next) => { if (!next) setPendingDelete(null) }}
+        title="删除语言服务器"
+        description={`删除「${pendingDelete ?? ''}」的配置？此操作不可撤销，重新添加需要重新填写命令与参数。`}
+        confirmText="删除"
+        onConfirm={async () => {
+          if (!pendingDelete) return
+          await persist(servers.filter((item) => item.name !== pendingDelete))
+          setPendingDelete(null)
+        }}
+      />
     </div>
   )
 }

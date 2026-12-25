@@ -156,6 +156,34 @@ pub async fn diagnostics_export(state: State<'_, AppState>) -> AppResult<Diagnos
     })
 }
 
+/// 在文件管理器中定位已导出的诊断包。只接受 diagnostics 目录内的文件，防止任意路径打开。
+#[tauri::command]
+pub async fn diagnostics_reveal_export(state: State<'_, AppState>, path: String) -> AppResult<()> {
+    let root = state.paths.diagnostics_dir.canonicalize()?;
+    let target = std::path::PathBuf::from(path.trim()).canonicalize()?;
+    if !target.starts_with(&root) || !target.is_file() {
+        return Err(crate::error::AppError::Config("只能定位本应用导出的诊断包".into()));
+    }
+    #[cfg(target_os = "macos")]
+    std::process::Command::new("/usr/bin/open")
+        .arg("-R")
+        .arg(target)
+        .spawn()
+        .map_err(|e| crate::error::AppError::Io(format!("打开 Finder 失败: {e}")))?;
+    #[cfg(target_os = "windows")]
+    std::process::Command::new("explorer")
+        .arg("/select,")
+        .arg(target)
+        .spawn()
+        .map_err(|e| crate::error::AppError::Io(format!("打开资源管理器失败: {e}")))?;
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    std::process::Command::new("xdg-open")
+        .arg(root)
+        .spawn()
+        .map_err(|e| crate::error::AppError::Io(format!("打开文件管理器失败: {e}")))?;
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn diagnostics_logs(state: State<'_, AppState>) -> AppResult<Vec<String>> {
     let mut logs = state.engine.log_tail();
