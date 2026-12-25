@@ -231,6 +231,24 @@ scripts/                   开发、打包、发布辅助脚本
 | `cargo test --manifest-path src-tauri/Cargo.toml` | Rust 测试 |
 | `pnpm build:app` | 构建 macOS 安装包（`.app` 与 `.dmg`） |
 
+### 清理可再生的构建产物
+
+以下路径全部是构建或下载产物（均已被 `.gitignore` 忽略），删除后可由对应命令重新生成，**不要**把它们提交进仓库：
+
+| 路径 | 大小量级 | 重新生成方式 |
+| --- | --- | --- |
+| `src-tauri/target/` | 数 GB（`tauri dev` 的 debug 缓存） | `pnpm tauri dev` / `cargo` 自动重建 |
+| `~/.foru/build-target/` | 数 GB（`package.sh` 的 release 缓存，项目目录之外） | `pnpm build:app` 自动重建 |
+| `release/` | 约 1.3G（打包出的 `.app` 与 `.dmg`） | `pnpm build:app` |
+| `dist/` | 前端构建输出 | `pnpm build` |
+| `src-tauri/gen/schemas/` | Tauri 能力与 ACL Schema | `pnpm tauri dev` / `cargo` 自动重建 |
+
+```bash
+rm -rf src-tauri/target "$HOME/.foru/build-target" release dist src-tauri/gen/schemas
+```
+
+> ⚠️ `src-tauri/resources/engine/` 里的 `llama/`、`mlx/` 也未进 Git，但由 `scripts/prepare-engines.sh` 下载/重建（需联网，MLX 还需 `uv`），删之前请确认愿意重新下载；`resources/engine/onnx/onnx_bridge.py` 是源码，**不可删**。`~/.foru/models/` 与 `~/.foru/runtime/` 是用户模型与运行时数据，**不可删**。
+
 ## 🖥️ 支持的平台
 
 | 平台 | 状态 |
